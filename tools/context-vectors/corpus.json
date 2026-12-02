@@ -1,0 +1,2016 @@
+{
+  "go_version": "go1.26.4",
+  "generator": "tools/context-vectors/main.go",
+  "cases": [
+    {
+      "name": "attr/boolean",
+      "category": "attr",
+      "template": "<input disabled {{.K}}>",
+      "data": {
+        "K": "checked"
+      },
+      "expect": {
+        "output": "<input disabled checked>"
+      }
+    },
+    {
+      "name": "attr/data-attr",
+      "category": "attr",
+      "template": "<div data-x=\"{{.X}}\">",
+      "data": {
+        "X": "<v>"
+      },
+      "expect": {
+        "output": "<div data-x=\"&lt;v&gt;\">"
+      }
+    },
+    {
+      "name": "attr/event-string",
+      "category": "attr",
+      "template": "<div onclick=\"alert('{{.X}}')\"></div>",
+      "data": {
+        "X": "hi"
+      },
+      "expect": {
+        "output": "<div onclick=\"alert('hi')\"></div>"
+      }
+    },
+    {
+      "name": "attr/event-string-breakout",
+      "category": "attr",
+      "template": "<div onclick=\"alert('{{.X}}')\"></div>",
+      "data": {
+        "X": "');alert(1);//"
+      },
+      "expect": {
+        "output": "<div onclick=\"alert('\\u0027);alert(1);\\/\\/')\"></div>"
+      }
+    },
+    {
+      "name": "attr/event-string-plus",
+      "category": "attr",
+      "template": "<div onclick=\"alert('{{.X}}')\"></div>",
+      "data": {
+        "X": "a+b"
+      },
+      "expect": {
+        "output": "<div onclick=\"alert('a\\u002bb')\"></div>"
+      }
+    },
+    {
+      "name": "attr/event-value",
+      "category": "attr",
+      "template": "<button onclick=\"f({{.X}})\">",
+      "data": {
+        "X": "\"x\""
+      },
+      "expect": {
+        "output": "<button onclick=\"f(&#34;\\&#34;x\\&#34;&#34;)\">"
+      }
+    },
+    {
+      "name": "attr/name-empty",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": ""
+      },
+      "expect": {
+        "output": "<div ZgotmplZ=\"x\">"
+      }
+    },
+    {
+      "name": "attr/name-equals",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "a=b"
+      },
+      "expect": {
+        "output": "<div ZgotmplZ=\"x\">"
+      }
+    },
+    {
+      "name": "attr/name-event",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "onload"
+      },
+      "expect": {
+        "output": "<div ZgotmplZ=\"x\">"
+      }
+    },
+    {
+      "name": "attr/name-gt",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "a>b"
+      },
+      "expect": {
+        "output": "<div ZgotmplZ=\"x\">"
+      }
+    },
+    {
+      "name": "attr/name-injection-space",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "class onload"
+      },
+      "expect": {
+        "output": "<div ZgotmplZ=\"x\">"
+      }
+    },
+    {
+      "name": "attr/name-quote",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "a\"b"
+      },
+      "expect": {
+        "output": "<div ZgotmplZ=\"x\">"
+      }
+    },
+    {
+      "name": "attr/name-safe-class",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "class"
+      },
+      "expect": {
+        "output": "<div class=\"x\">"
+      }
+    },
+    {
+      "name": "attr/plain-nil",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": null
+      },
+      "expect": {
+        "output": "<div title=\"\">"
+      }
+    },
+    {
+      "name": "attr/quoted-amp",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "a&b"
+      },
+      "expect": {
+        "output": "<div title=\"a&amp;b\">"
+      }
+    },
+    {
+      "name": "attr/quoted-double-quote",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "\"x\""
+      },
+      "expect": {
+        "output": "<div title=\"&#34;x&#34;\">"
+      }
+    },
+    {
+      "name": "attr/quoted-lt",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "<b>"
+      },
+      "expect": {
+        "output": "<div title=\"&lt;b&gt;\">"
+      }
+    },
+    {
+      "name": "attr/quoted-nul",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "a\u0000b"
+      },
+      "expect": {
+        "output": "<div title=\"a�b\">"
+      }
+    },
+    {
+      "name": "attr/quoted-plain",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "hello"
+      },
+      "expect": {
+        "output": "<div title=\"hello\">"
+      }
+    },
+    {
+      "name": "attr/quoted-plus",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "a+b"
+      },
+      "expect": {
+        "output": "<div title=\"a&#43;b\">"
+      }
+    },
+    {
+      "name": "attr/quoted-single-quote",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "'x'"
+      },
+      "expect": {
+        "output": "<div title=\"&#39;x&#39;\">"
+      }
+    },
+    {
+      "name": "attr/single-quoted",
+      "category": "attr",
+      "template": "<div title='{{.X}}'>",
+      "data": {
+        "X": "\"x\""
+      },
+      "expect": {
+        "output": "<div title='&#34;x&#34;'>"
+      }
+    },
+    {
+      "name": "attr/style-expression",
+      "category": "attr",
+      "template": "<div style=\"color:{{.X}}\">",
+      "data": {
+        "X": "expression(alert(1))"
+      },
+      "expect": {
+        "output": "<div style=\"color:ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "attr/style-plain",
+      "category": "attr",
+      "template": "<div style=\"color:{{.X}}\">",
+      "data": {
+        "X": "red"
+      },
+      "expect": {
+        "output": "<div style=\"color:red\">"
+      }
+    },
+    {
+      "name": "attr/unquoted-backtick",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a`b"
+      },
+      "expect": {
+        "output": "<div class=a&#96;b>"
+      }
+    },
+    {
+      "name": "attr/unquoted-empty",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": ""
+      },
+      "expect": {
+        "output": "<div class=ZgotmplZ>"
+      }
+    },
+    {
+      "name": "attr/unquoted-equals",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a=b"
+      },
+      "expect": {
+        "output": "<div class=a&#61;b>"
+      }
+    },
+    {
+      "name": "attr/unquoted-lt",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a<b"
+      },
+      "expect": {
+        "output": "<div class=a&lt;b>"
+      }
+    },
+    {
+      "name": "attr/unquoted-plain",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "cls"
+      },
+      "expect": {
+        "output": "<div class=cls>"
+      }
+    },
+    {
+      "name": "attr/unquoted-plus",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a+b"
+      },
+      "expect": {
+        "output": "<div class=a&#43;b>"
+      }
+    },
+    {
+      "name": "attr/unquoted-quote",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a\"b"
+      },
+      "expect": {
+        "output": "<div class=a&#34;b>"
+      }
+    },
+    {
+      "name": "attr/unquoted-space",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a b"
+      },
+      "expect": {
+        "output": "<div class=a&#32;b>"
+      }
+    },
+    {
+      "name": "branch/if-attr-name",
+      "category": "branch",
+      "template": "<div {{if .C}}class{{else}}id{{end}}=\"x\">",
+      "data": {
+        "C": true
+      },
+      "expect": {
+        "output": "<div class=\"x\">"
+      }
+    },
+    {
+      "name": "branch/if-comment",
+      "category": "branch",
+      "template": "{{if .C}}<!--{{end}}x-->",
+      "data": {
+        "C": true
+      },
+      "expect": {
+        "error_code": "ErrBranchEnd"
+      }
+    },
+    {
+      "name": "branch/if-css-value",
+      "category": "branch",
+      "template": "<style>a{color:{{if .C}}red{{else}}blue{{end}}}</style>",
+      "data": {
+        "C": true
+      },
+      "expect": {
+        "output": "<style>a{color:red}</style>"
+      }
+    },
+    {
+      "name": "branch/if-href-ambig",
+      "category": "branch",
+      "template": "<a href=\"{{if .C}}/p/{{else}}/s?q={{end}}{{.X}}\">",
+      "data": {
+        "C": true,
+        "X": "y"
+      },
+      "expect": {
+        "error_code": "ErrAmbigContext"
+      }
+    },
+    {
+      "name": "branch/if-href-branch-end",
+      "category": "branch",
+      "template": "{{if .C}}<a href=\"{{end}}{{.X}}",
+      "data": {
+        "C": true,
+        "X": "y"
+      },
+      "expect": {
+        "error_code": "ErrBranchEnd"
+      }
+    },
+    {
+      "name": "branch/if-href-same",
+      "category": "branch",
+      "template": "<a href=\"{{if .C}}/a{{else}}/b{{end}}\">",
+      "data": {
+        "C": true
+      },
+      "expect": {
+        "output": "<a href=\"/a\">"
+      }
+    },
+    {
+      "name": "branch/if-js-string",
+      "category": "branch",
+      "template": "<script>var s=\"{{if .C}}a{{else}}b{{end}}\";</script>",
+      "data": {
+        "C": true
+      },
+      "expect": {
+        "output": "<script>var s=\"a\";</script>"
+      }
+    },
+    {
+      "name": "branch/if-meta-url",
+      "category": "branch",
+      "template": "<meta content=\"0; url={{if .C}}/a{{else}}/b{{end}}\">",
+      "data": {
+        "C": true
+      },
+      "expect": {
+        "output": "<meta content=\"0; url=/a\">"
+      }
+    },
+    {
+      "name": "branch/if-text-same",
+      "category": "branch",
+      "template": "{{if .C}}<b>{{else}}<i>{{end}}",
+      "data": {
+        "C": true
+      },
+      "expect": {
+        "output": "<b>"
+      }
+    },
+    {
+      "name": "branch/range-script-reentry",
+      "category": "branch",
+      "template": "<script>var x = [{{range .L}}'{{.}},{{end}}]</script>",
+      "data": {
+        "L": [
+          "a",
+          "b"
+        ]
+      },
+      "expect": {
+        "error_code": "ErrBranchEnd"
+      }
+    },
+    {
+      "name": "branch/range-text",
+      "category": "branch",
+      "template": "{{range .L}}<li>{{.}}</li>{{end}}",
+      "data": {
+        "L": [
+          "a",
+          "b"
+        ]
+      },
+      "expect": {
+        "output": "<li>a</li><li>b</li>"
+      }
+    },
+    {
+      "name": "branch/with-href",
+      "category": "branch",
+      "template": "<a href=\"{{with .U}}{{.}}{{end}}\">",
+      "data": {
+        "U": "/x"
+      },
+      "expect": {
+        "output": "<a href=\"/x\">"
+      }
+    },
+    {
+      "name": "comment/action-only",
+      "category": "comment",
+      "template": "a{{.X}}<!--c-->b",
+      "data": {
+        "X": "x"
+      },
+      "expect": {
+        "output": "axb"
+      }
+    },
+    {
+      "name": "comment/between-text",
+      "category": "comment",
+      "template": "a<!--x-->b",
+      "data": {},
+      "expect": {
+        "output": "ab"
+      }
+    },
+    {
+      "name": "comment/conditional",
+      "category": "comment",
+      "template": "<!--[if IE]>x<![endif]-->",
+      "data": {},
+      "expect": {
+        "output": ""
+      }
+    },
+    {
+      "name": "comment/dashes",
+      "category": "comment",
+      "template": "<!-- a -- b -->",
+      "data": {},
+      "expect": {
+        "output": ""
+      }
+    },
+    {
+      "name": "comment/literal-lt-inside",
+      "category": "comment",
+      "template": "<!-- a < b -->",
+      "data": {},
+      "expect": {
+        "output": ""
+      }
+    },
+    {
+      "name": "comment/simple",
+      "category": "comment",
+      "template": "<div><!-- hi --></div>",
+      "data": {},
+      "expect": {
+        "output": "<div></div>"
+      }
+    },
+    {
+      "name": "comment/unclosed",
+      "category": "comment",
+      "template": "<!-- hi",
+      "data": {},
+      "expect": {
+        "error_code": "ErrEndContext"
+      }
+    },
+    {
+      "name": "comment/with-action",
+      "category": "comment",
+      "template": "<div><!-- hi {{.X}} --></div>",
+      "data": {
+        "X": "world"
+      },
+      "expect": {
+        "output": "<div></div>"
+      }
+    },
+    {
+      "name": "css/attr-style-expression",
+      "category": "css",
+      "template": "<div style=\"color:{{.X}}\">",
+      "data": {
+        "X": "expression(alert(1))"
+      },
+      "expect": {
+        "output": "<div style=\"color:ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "css/attr-style-plain",
+      "category": "css",
+      "template": "<div style=\"color:{{.X}}\">",
+      "data": {
+        "X": "red"
+      },
+      "expect": {
+        "output": "<div style=\"color:red\">"
+      }
+    },
+    {
+      "name": "css/attr-style-semicolon",
+      "category": "css",
+      "template": "<div style=\"color:{{.X}}\">",
+      "data": {
+        "X": "red;background:url(javascript:alert(1))"
+      },
+      "expect": {
+        "output": "<div style=\"color:ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "css/attr-style-string",
+      "category": "css",
+      "template": "<div style=\"font-family:'{{.X}}'\">",
+      "data": {
+        "X": "a\"b"
+      },
+      "expect": {
+        "output": "<div style=\"font-family:'a\\22 b'\">"
+      }
+    },
+    {
+      "name": "css/attr-style-url",
+      "category": "css",
+      "template": "<div style=\"background:url({{.X}})\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<div style=\"background:url(#ZgotmplZ)\">"
+      }
+    },
+    {
+      "name": "css/attr-style-url-relative",
+      "category": "css",
+      "template": "<div style=\"background:url({{.X}})\">",
+      "data": {
+        "X": "/a.png"
+      },
+      "expect": {
+        "output": "<div style=\"background:url(/a.png)\">"
+      }
+    },
+    {
+      "name": "css/style-comment",
+      "category": "css",
+      "template": "<style>/* {{.X}} */ a{color:red}</style>",
+      "data": {
+        "X": "yo"
+      },
+      "expect": {
+        "output": "<style>   a{color:red}</style>"
+      }
+    },
+    {
+      "name": "css/style-line-comment",
+      "category": "css",
+      "template": "<style>// {{.X}}\na{color:red}</style>",
+      "data": {
+        "X": "yo"
+      },
+      "expect": {
+        "output": "<style>\na{color:red}</style>"
+      }
+    },
+    {
+      "name": "css/style-string",
+      "category": "css",
+      "template": "<style>a{content:\"{{.X}}\"}</style>",
+      "data": {
+        "X": "x\"y"
+      },
+      "expect": {
+        "output": "<style>a{content:\"x\\22y\"}</style>"
+      }
+    },
+    {
+      "name": "css/style-string-backslash",
+      "category": "css",
+      "template": "<style>a{content:\"{{.X}}\"}</style>",
+      "data": {
+        "X": "a\\b"
+      },
+      "expect": {
+        "output": "<style>a{content:\"a\\\\b\"}</style>"
+      }
+    },
+    {
+      "name": "css/style-string-plain",
+      "category": "css",
+      "template": "<style>a{content:\"{{.X}}\"}</style>",
+      "data": {
+        "X": "hi"
+      },
+      "expect": {
+        "output": "<style>a{content:\"hi\"}</style>"
+      }
+    },
+    {
+      "name": "css/style-url-javascript",
+      "category": "css",
+      "template": "<style>a{background:url({{.X}})}</style>",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<style>a{background:url(#ZgotmplZ)}</style>"
+      }
+    },
+    {
+      "name": "css/style-url-query",
+      "category": "css",
+      "template": "<style>a{background:url(/a?x={{.X}})}</style>",
+      "data": {
+        "X": "a b"
+      },
+      "expect": {
+        "output": "<style>a{background:url(/a?x=a%20b)}</style>"
+      }
+    },
+    {
+      "name": "css/style-url-quoted",
+      "category": "css",
+      "template": "<style>a{background:url(\"{{.X}}\")}</style>",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<style>a{background:url(\"#ZgotmplZ\")}</style>"
+      }
+    },
+    {
+      "name": "css/style-url-relative",
+      "category": "css",
+      "template": "<style>a{background:url({{.X}})}</style>",
+      "data": {
+        "X": "/a.png"
+      },
+      "expect": {
+        "output": "<style>a{background:url(/a.png)}</style>"
+      }
+    },
+    {
+      "name": "css/style-value-braces",
+      "category": "css",
+      "template": "<style>a{color:{{.X}}}</style>",
+      "data": {
+        "X": "red}body{display:none"
+      },
+      "expect": {
+        "output": "<style>a{color:ZgotmplZ}</style>"
+      }
+    },
+    {
+      "name": "css/style-value-calc",
+      "category": "css",
+      "template": "<style>a{width:{{.X}}}</style>",
+      "data": {
+        "X": "calc(1px)"
+      },
+      "expect": {
+        "output": "<style>a{width:ZgotmplZ}</style>"
+      }
+    },
+    {
+      "name": "css/style-value-expression",
+      "category": "css",
+      "template": "<style>a{color:{{.X}}}</style>",
+      "data": {
+        "X": "expression(alert(1))"
+      },
+      "expect": {
+        "output": "<style>a{color:ZgotmplZ}</style>"
+      }
+    },
+    {
+      "name": "css/style-value-plain",
+      "category": "css",
+      "template": "<style>a{color:{{.X}}}</style>",
+      "data": {
+        "X": "red"
+      },
+      "expect": {
+        "output": "<style>a{color:red}</style>"
+      }
+    },
+    {
+      "name": "endcontext/unclosed-attr-quote",
+      "category": "endcontext",
+      "template": "<div title=\"x",
+      "data": {},
+      "expect": {
+        "error_code": "ErrEndContext"
+      }
+    },
+    {
+      "name": "endcontext/unclosed-css-comment",
+      "category": "endcontext",
+      "template": "<style>/* x",
+      "data": {},
+      "expect": {
+        "error_code": "ErrEndContext"
+      }
+    },
+    {
+      "name": "endcontext/unclosed-css-string",
+      "category": "endcontext",
+      "template": "<style>a{content:\"x",
+      "data": {},
+      "expect": {
+        "error_code": "ErrEndContext"
+      }
+    },
+    {
+      "name": "endcontext/unclosed-html-comment",
+      "category": "endcontext",
+      "template": "<!-- x",
+      "data": {},
+      "expect": {
+        "error_code": "ErrEndContext"
+      }
+    },
+    {
+      "name": "endcontext/unclosed-script-regexp",
+      "category": "endcontext",
+      "template": "<script>var r=/x",
+      "data": {},
+      "expect": {
+        "error_code": "ErrEndContext"
+      }
+    },
+    {
+      "name": "endcontext/unclosed-script-string",
+      "category": "endcontext",
+      "template": "<script>var s=\"x",
+      "data": {},
+      "expect": {
+        "error_code": "ErrEndContext"
+      }
+    },
+    {
+      "name": "endcontext/unclosed-tag",
+      "category": "endcontext",
+      "template": "<div",
+      "data": {},
+      "expect": {
+        "error_code": "ErrEndContext"
+      }
+    },
+    {
+      "name": "endcontext/unclosed-textarea",
+      "category": "endcontext",
+      "template": "<textarea>",
+      "data": {},
+      "expect": {
+        "error_code": "ErrEndContext"
+      }
+    },
+    {
+      "name": "endcontext/unclosed-title",
+      "category": "endcontext",
+      "template": "<title>",
+      "data": {},
+      "expect": {
+        "error_code": "ErrEndContext"
+      }
+    },
+    {
+      "name": "endcontext/valid-fragment",
+      "category": "endcontext",
+      "template": "<div>x</div>",
+      "data": {},
+      "expect": {
+        "output": "<div>x</div>"
+      }
+    },
+    {
+      "name": "endcontext/valid-fragment-with-action",
+      "category": "endcontext",
+      "template": "<div>{{.X}}</div>",
+      "data": {
+        "X": "ok"
+      },
+      "expect": {
+        "output": "<div>ok</div>"
+      }
+    },
+    {
+      "name": "js/block-comment",
+      "category": "js",
+      "template": "<script>/* {{.X}} */var b=2;</script>",
+      "data": {
+        "X": "yo"
+      },
+      "expect": {
+        "output": "<script>  var b=2;</script>"
+      }
+    },
+    {
+      "name": "js/event-string",
+      "category": "js",
+      "template": "<button onclick=\"f('{{.X}}')\">",
+      "data": {
+        "X": "a'b"
+      },
+      "expect": {
+        "output": "<button onclick=\"f('a\\u0027b')\">"
+      }
+    },
+    {
+      "name": "js/event-value",
+      "category": "js",
+      "template": "<button onclick=\"f({{.X}})\">",
+      "data": {
+        "X": {
+          "a": 1
+        }
+      },
+      "expect": {
+        "output": "<button onclick=\"f({&#34;a&#34;:1})\">"
+      }
+    },
+    {
+      "name": "js/html-open-comment",
+      "category": "js",
+      "template": "<script><!-- {{.X}}\nvar a=1;</script>",
+      "data": {
+        "X": "yo"
+      },
+      "expect": {
+        "output": "<script>\nvar a=1;</script>"
+      }
+    },
+    {
+      "name": "js/line-comment",
+      "category": "js",
+      "template": "<script>var a=1;// {{.X}}\nvar b=2;</script>",
+      "data": {
+        "X": "yo"
+      },
+      "expect": {
+        "output": "<script>var a=1;\nvar b=2;</script>"
+      }
+    },
+    {
+      "name": "js/regexp-charset",
+      "category": "js",
+      "template": "<script>var r = /[{{.X}}]/;</script>",
+      "data": {
+        "X": "ab"
+      },
+      "expect": {
+        "error_code": "ErrPartialCharset"
+      }
+    },
+    {
+      "name": "js/regexp-partial-escape",
+      "category": "js",
+      "template": "<script>var r = /a\\{{.X}}/;</script>",
+      "data": {
+        "X": "\\"
+      },
+      "expect": {
+        "error_code": "ErrPartialEscape"
+      }
+    },
+    {
+      "name": "js/regexp-simple",
+      "category": "js",
+      "template": "<script>var r = /{{.X}}/;</script>",
+      "data": {
+        "X": "a/b"
+      },
+      "expect": {
+        "output": "<script>var r = /a\\/b/;</script>"
+      }
+    },
+    {
+      "name": "js/script-literal",
+      "category": "js",
+      "template": "<script>var a = 1;</script>",
+      "data": {},
+      "expect": {
+        "output": "<script>var a = 1;</script>"
+      }
+    },
+    {
+      "name": "js/string-backslash",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "a\\b"
+      },
+      "expect": {
+        "output": "<script>var s=\"a\\\\b\";</script>"
+      }
+    },
+    {
+      "name": "js/string-breakout",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "\"</script><b>"
+      },
+      "expect": {
+        "output": "<script>var s=\"\\u0022\\u003c\\/script\\u003e\\u003cb\\u003e\";</script>"
+      }
+    },
+    {
+      "name": "js/string-double-quoted",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "hi"
+      },
+      "expect": {
+        "output": "<script>var s=\"hi\";</script>"
+      }
+    },
+    {
+      "name": "js/string-newline",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "a\nb"
+      },
+      "expect": {
+        "output": "<script>var s=\"a\\nb\";</script>"
+      }
+    },
+    {
+      "name": "js/string-nul",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "a\u0000b"
+      },
+      "expect": {
+        "output": "<script>var s=\"a\\u0000b\";</script>"
+      }
+    },
+    {
+      "name": "js/string-partial-escape",
+      "category": "js",
+      "template": "<script>alert(\"\\{{.X}}\")</script>",
+      "data": {
+        "X": "xA0"
+      },
+      "expect": {
+        "error_code": "ErrPartialEscape"
+      }
+    },
+    {
+      "name": "js/string-plus",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "a+b"
+      },
+      "expect": {
+        "output": "<script>var s=\"a\\u002bb\";</script>"
+      }
+    },
+    {
+      "name": "js/string-single-quoted",
+      "category": "js",
+      "template": "<script>var s='{{.X}}';</script>",
+      "data": {
+        "X": "hi"
+      },
+      "expect": {
+        "output": "<script>var s='hi';</script>"
+      }
+    },
+    {
+      "name": "js/template-literal",
+      "category": "js",
+      "template": "<script>var s = `{{.X}}`;</script>",
+      "data": {
+        "X": "${alert(1)}"
+      },
+      "expect": {
+        "output": "<script>var s = `\\u0024\\u007balert(1)\\u007d`;</script>"
+      }
+    },
+    {
+      "name": "js/type-application-json",
+      "category": "js",
+      "template": "<script type=\"application/json\">{{.X}}</script>",
+      "data": {
+        "X": {
+          "a": "<b>"
+        }
+      },
+      "expect": {
+        "output": "<script type=\"application/json\">{\"a\":\"\\u003cb\\u003e\"}</script>"
+      }
+    },
+    {
+      "name": "js/type-module",
+      "category": "js",
+      "template": "<script type=\"module\">var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "\"</script>"
+      },
+      "expect": {
+        "output": "<script type=\"module\">var s=\"\\u0022\\u003c\\/script\\u003e\";</script>"
+      }
+    },
+    {
+      "name": "js/type-text-plain",
+      "category": "js",
+      "template": "<script type=\"text/plain\">{{.X}}</script>",
+      "data": {
+        "X": "<b>"
+      },
+      "expect": {
+        "output": "<script type=\"text/plain\">&lt;b&gt;</script>"
+      }
+    },
+    {
+      "name": "js/type-text-template",
+      "category": "js",
+      "template": "<script type=\"text/template\">{{.X}}</script>",
+      "data": {
+        "X": "<b>"
+      },
+      "expect": {
+        "output": "<script type=\"text/template\">&lt;b&gt;</script>"
+      }
+    },
+    {
+      "name": "js/value-bool",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": false
+      },
+      "expect": {
+        "output": "<script>var x= false ;</script>"
+      }
+    },
+    {
+      "name": "js/value-int",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": 42
+      },
+      "expect": {
+        "output": "<script>var x= 42 ;</script>"
+      }
+    },
+    {
+      "name": "js/value-list",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": [
+          1,
+          2,
+          3
+        ]
+      },
+      "expect": {
+        "output": "<script>var x=[1,2,3];</script>"
+      }
+    },
+    {
+      "name": "js/value-map",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": {
+          "a": "<b>"
+        }
+      },
+      "expect": {
+        "output": "<script>var x={\"a\":\"\\u003cb\\u003e\"};</script>"
+      }
+    },
+    {
+      "name": "js/value-null",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": null
+      },
+      "expect": {
+        "output": "<script>var x= null ;</script>"
+      }
+    },
+    {
+      "name": "js/value-string",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": "a\"b"
+      },
+      "expect": {
+        "output": "<script>var x=\"a\\\"b\";</script>"
+      }
+    },
+    {
+      "name": "meta/content-not-url",
+      "category": "meta",
+      "template": "<meta content=\"{{.X}}\">",
+      "data": {
+        "X": "<b>"
+      },
+      "expect": {
+        "output": "<meta content=\"&lt;b&gt;\">"
+      }
+    },
+    {
+      "name": "meta/content-url-https",
+      "category": "meta",
+      "template": "<meta content=\"0; url={{.X}}\">",
+      "data": {
+        "X": "https://example.com/"
+      },
+      "expect": {
+        "output": "<meta content=\"0; url=https://example.com/\">"
+      }
+    },
+    {
+      "name": "meta/content-url-javascript",
+      "category": "meta",
+      "template": "<meta content=\"0; url={{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<meta content=\"0; url=#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "meta/content-url-relative",
+      "category": "meta",
+      "template": "<meta content=\"0; url={{.X}}\">",
+      "data": {
+        "X": "/next"
+      },
+      "expect": {
+        "output": "<meta content=\"0; url=/next\">"
+      }
+    },
+    {
+      "name": "meta/content-url-semicolon",
+      "category": "meta",
+      "template": "<meta content=\"5; url={{.X}}\">",
+      "data": {
+        "X": "https://example.com/?a=b"
+      },
+      "expect": {
+        "output": "<meta content=\"5; url=https://example.com/?a=b\">"
+      }
+    },
+    {
+      "name": "meta/content-url-space",
+      "category": "meta",
+      "template": "<meta content=\"0;url = {{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<meta content=\"0;url = #ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "meta/http-equiv-refresh",
+      "category": "meta",
+      "template": "<meta http-equiv=\"refresh\" content=\"0; url={{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<meta http-equiv=\"refresh\" content=\"0; url=#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "meta/property-og-url",
+      "category": "meta",
+      "template": "<meta property=\"og:url\" content=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<meta property=\"og:url\" content=\"javascript:alert(1)\">"
+      }
+    },
+    {
+      "name": "rcdata/textarea-amp",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "a&b"
+      },
+      "expect": {
+        "output": "<textarea>a&amp;b</textarea>"
+      }
+    },
+    {
+      "name": "rcdata/textarea-close-breakout",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "</textarea><script>alert(1)</script>"
+      },
+      "expect": {
+        "output": "<textarea>&lt;/textarea&gt;&lt;script&gt;alert(1)&lt;/script&gt;</textarea>"
+      }
+    },
+    {
+      "name": "rcdata/textarea-literal-lt",
+      "category": "rcdata",
+      "template": "<textarea>a < b</textarea>",
+      "data": {},
+      "expect": {
+        "output": "<textarea>a &lt; b</textarea>"
+      }
+    },
+    {
+      "name": "rcdata/textarea-lt",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "<b>"
+      },
+      "expect": {
+        "output": "<textarea>&lt;b&gt;</textarea>"
+      }
+    },
+    {
+      "name": "rcdata/textarea-plain",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "hi"
+      },
+      "expect": {
+        "output": "<textarea>hi</textarea>"
+      }
+    },
+    {
+      "name": "rcdata/textarea-plus",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "a+b"
+      },
+      "expect": {
+        "output": "<textarea>a&#43;b</textarea>"
+      }
+    },
+    {
+      "name": "rcdata/textarea-quote",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "\"x\""
+      },
+      "expect": {
+        "output": "<textarea>&#34;x&#34;</textarea>"
+      }
+    },
+    {
+      "name": "rcdata/title-close-breakout",
+      "category": "rcdata",
+      "template": "<title>{{.X}}</title>",
+      "data": {
+        "X": "</title><b>"
+      },
+      "expect": {
+        "output": "<title>&lt;/title&gt;&lt;b&gt;</title>"
+      }
+    },
+    {
+      "name": "rcdata/title-literal-lt",
+      "category": "rcdata",
+      "template": "<title>a < b</title>",
+      "data": {},
+      "expect": {
+        "output": "<title>a &lt; b</title>"
+      }
+    },
+    {
+      "name": "rcdata/title-lt",
+      "category": "rcdata",
+      "template": "<title>{{.X}}</title>",
+      "data": {
+        "X": "<b>"
+      },
+      "expect": {
+        "output": "<title>&lt;b&gt;</title>"
+      }
+    },
+    {
+      "name": "rcdata/title-plus",
+      "category": "rcdata",
+      "template": "<title>{{.X}}</title>",
+      "data": {
+        "X": "a+b"
+      },
+      "expect": {
+        "output": "<title>a&#43;b</title>"
+      }
+    },
+    {
+      "name": "srcset/data-url",
+      "category": "srcset",
+      "template": "<img srcset=\"{{.X}}\">",
+      "data": {
+        "X": "data:image/png;base64,xx 1x"
+      },
+      "expect": {
+        "output": "<img srcset=\"#ZgotmplZ,xx 1x\">"
+      }
+    },
+    {
+      "name": "srcset/empty",
+      "category": "srcset",
+      "template": "<img srcset=\"{{.X}}\">",
+      "data": {
+        "X": ""
+      },
+      "expect": {
+        "output": "<img srcset=\"\">"
+      }
+    },
+    {
+      "name": "srcset/javascript",
+      "category": "srcset",
+      "template": "<img srcset=\"{{.X}}\">",
+      "data": {
+        "X": "a.png 1x, javascript:x 2x"
+      },
+      "expect": {
+        "output": "<img srcset=\"a.png 1x,#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "srcset/simple",
+      "category": "srcset",
+      "template": "<img srcset=\"{{.X}}\">",
+      "data": {
+        "X": "a.png 1x, b.png 2x"
+      },
+      "expect": {
+        "output": "<img srcset=\"a.png 1x, b.png 2x\">"
+      }
+    },
+    {
+      "name": "srcset/space",
+      "category": "srcset",
+      "template": "<img srcset=\"{{.X}}\">",
+      "data": {
+        "X": "a b.png 1x"
+      },
+      "expect": {
+        "output": "<img srcset=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "template/call-attr",
+      "category": "template",
+      "template": "{{define \"t\"}}{{.}}{{end}}<a href=\"{{template \"t\" .X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<a href=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "template/call-text",
+      "category": "template",
+      "template": "{{define \"t\"}}<b>{{.}}</b>{{end}}{{template \"t\" .X}}",
+      "data": {
+        "X": "hi"
+      },
+      "expect": {
+        "output": "<b>hi</b>"
+      }
+    },
+    {
+      "name": "template/call-text-context",
+      "category": "template",
+      "template": "{{define \"t\"}}{{.}}{{end}}{{template \"t\" .X}}",
+      "data": {
+        "X": "<b>"
+      },
+      "expect": {
+        "output": "&lt;b&gt;"
+      }
+    },
+    {
+      "name": "text/action-ampersand",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": "a&b"
+      },
+      "expect": {
+        "output": "a&amp;b"
+      }
+    },
+    {
+      "name": "text/action-bool",
+      "category": "text",
+      "template": "{{.OK}}",
+      "data": {
+        "OK": true
+      },
+      "expect": {
+        "output": "true"
+      }
+    },
+    {
+      "name": "text/action-float",
+      "category": "text",
+      "template": "{{.Ratio}}",
+      "data": {
+        "Ratio": 1.5
+      },
+      "expect": {
+        "output": "1.5"
+      }
+    },
+    {
+      "name": "text/action-html-specials",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": "<b>&\"' +"
+      },
+      "expect": {
+        "output": "&lt;b&gt;&amp;&#34;&#39; &#43;"
+      }
+    },
+    {
+      "name": "text/action-int",
+      "category": "text",
+      "template": "{{.Count}}",
+      "data": {
+        "Count": 42
+      },
+      "expect": {
+        "output": "42"
+      }
+    },
+    {
+      "name": "text/action-missing-key",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "B": 1
+      },
+      "expect": {
+        "output": ""
+      }
+    },
+    {
+      "name": "text/action-nul",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": "a\u0000b"
+      },
+      "expect": {
+        "output": "a�b"
+      }
+    },
+    {
+      "name": "text/action-plus",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": "a+b"
+      },
+      "expect": {
+        "output": "a&#43;b"
+      }
+    },
+    {
+      "name": "text/action-quote",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": "\"x\""
+      },
+      "expect": {
+        "output": "&#34;x&#34;"
+      }
+    },
+    {
+      "name": "text/action-safe-html",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": {
+          "__html__": "<b>hi</b>"
+        }
+      },
+      "expect": {
+        "output": "<b>hi</b>"
+      }
+    },
+    {
+      "name": "text/doctype-literal-lt",
+      "category": "text",
+      "template": "<!DOCTYPE html><p>a < b</p>",
+      "data": {},
+      "expect": {
+        "output": "<!DOCTYPE html><p>a &lt; b</p>"
+      }
+    },
+    {
+      "name": "text/literal-ampersand",
+      "category": "text",
+      "template": "Tom & Jerry",
+      "data": {},
+      "expect": {
+        "output": "Tom & Jerry"
+      }
+    },
+    {
+      "name": "text/literal-entities",
+      "category": "text",
+      "template": "&amp; &lt; &#34;",
+      "data": {},
+      "expect": {
+        "output": "&amp; &lt; &#34;"
+      }
+    },
+    {
+      "name": "text/literal-lt",
+      "category": "text",
+      "template": "a < b",
+      "data": {},
+      "expect": {
+        "output": "a &lt; b"
+      }
+    },
+    {
+      "name": "text/literal-lt-in-tag",
+      "category": "text",
+      "template": "<p>a < b</p>",
+      "data": {},
+      "expect": {
+        "output": "<p>a &lt; b</p>"
+      }
+    },
+    {
+      "name": "text/literal-nul",
+      "category": "text",
+      "template": "a\u0000b",
+      "data": {},
+      "expect": {
+        "output": "a\u0000b"
+      }
+    },
+    {
+      "name": "text/literal-plus",
+      "category": "text",
+      "template": "a + b = c",
+      "data": {},
+      "expect": {
+        "output": "a + b = c"
+      }
+    },
+    {
+      "name": "text/literal-quotes",
+      "category": "text",
+      "template": "He said \"hi\" and 'bye'",
+      "data": {},
+      "expect": {
+        "output": "He said \"hi\" and 'bye'"
+      }
+    },
+    {
+      "name": "text/nested-tags",
+      "category": "text",
+      "template": "<div class=\"x\"><span>ok</span></div>",
+      "data": {},
+      "expect": {
+        "output": "<div class=\"x\"><span>ok</span></div>"
+      }
+    },
+    {
+      "name": "text/newline-preserved",
+      "category": "text",
+      "template": "line1\nline2\n",
+      "data": {},
+      "expect": {
+        "output": "line1\nline2\n"
+      }
+    },
+    {
+      "name": "text/plain-action",
+      "category": "text",
+      "template": "Hello, {{.Name}}!",
+      "data": {
+        "Name": "Ada"
+      },
+      "expect": {
+        "output": "Hello, Ada!"
+      }
+    },
+    {
+      "name": "text/unicode",
+      "category": "text",
+      "template": "héllo — 世界 {{.X}}",
+      "data": {
+        "X": "✓"
+      },
+      "expect": {
+        "output": "héllo — 世界 ✓"
+      }
+    },
+    {
+      "name": "url/action-predefined-html",
+      "category": "url",
+      "template": "<div class={{.X | html}}>",
+      "data": {
+        "X": "a"
+      },
+      "expect": {
+        "error_code": "ErrPredefinedEscaper"
+      }
+    },
+    {
+      "name": "url/archive",
+      "category": "url",
+      "template": "<object archive=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<object archive=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/cite",
+      "category": "url",
+      "template": "<blockquote cite=\"{{.X}}\">",
+      "data": {
+        "X": "https://example.com/"
+      },
+      "expect": {
+        "output": "<blockquote cite=\"https://example.com/\">"
+      }
+    },
+    {
+      "name": "url/form-action",
+      "category": "url",
+      "template": "<form action=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<form action=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/href-amp",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "/a?x=1&y=2"
+      },
+      "expect": {
+        "output": "<a href=\"/a?x=1&amp;y=2\">"
+      }
+    },
+    {
+      "name": "url/href-data",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "data:text/html,<b>x</b>"
+      },
+      "expect": {
+        "output": "<a href=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/href-entity-scheme",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "java&#115;cript:alert(1)"
+      },
+      "expect": {
+        "output": "<a href=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/href-fragment",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "#frag"
+      },
+      "expect": {
+        "output": "<a href=\"#frag\">"
+      }
+    },
+    {
+      "name": "url/href-http",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "http://example.com/"
+      },
+      "expect": {
+        "output": "<a href=\"http://example.com/\">"
+      }
+    },
+    {
+      "name": "url/href-https",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "https://example.com/a?b=c"
+      },
+      "expect": {
+        "output": "<a href=\"https://example.com/a?b=c\">"
+      }
+    },
+    {
+      "name": "url/href-javascript",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<a href=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/href-mailto",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "mailto:a@example.com"
+      },
+      "expect": {
+        "output": "<a href=\"mailto:a@example.com\">"
+      }
+    },
+    {
+      "name": "url/href-newline",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "a\nb"
+      },
+      "expect": {
+        "output": "<a href=\"a%0ab\">"
+      }
+    },
+    {
+      "name": "url/href-percent",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "a%zz"
+      },
+      "expect": {
+        "output": "<a href=\"a%25zz\">"
+      }
+    },
+    {
+      "name": "url/href-plus",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "/a+b"
+      },
+      "expect": {
+        "output": "<a href=\"/a&#43;b\">"
+      }
+    },
+    {
+      "name": "url/href-protocol-relative",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "//evil.example/x"
+      },
+      "expect": {
+        "output": "<a href=\"//evil.example/x\">"
+      }
+    },
+    {
+      "name": "url/href-query-only",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "?q=1"
+      },
+      "expect": {
+        "output": "<a href=\"?q=1\">"
+      }
+    },
+    {
+      "name": "url/href-relative-path",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "/p/a?b=c"
+      },
+      "expect": {
+        "output": "<a href=\"/p/a?b=c\">"
+      }
+    },
+    {
+      "name": "url/href-safe-html",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": {
+          "__html__": "javascript:alert(1)"
+        }
+      },
+      "expect": {
+        "output": "<a href=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/href-space",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "a b"
+      },
+      "expect": {
+        "output": "<a href=\"a%20b\">"
+      }
+    },
+    {
+      "name": "url/href-uppercase-javascript",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "JaVaScRiPt:alert(1)"
+      },
+      "expect": {
+        "output": "<a href=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/href-vbscript",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "vbscript:msgbox(1)"
+      },
+      "expect": {
+        "output": "<a href=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/icon",
+      "category": "url",
+      "template": "<link icon=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<link icon=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/src-javascript",
+      "category": "url",
+      "template": "<img src=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      },
+      "expect": {
+        "output": "<img src=\"#ZgotmplZ\">"
+      }
+    },
+    {
+      "name": "url/src-relative",
+      "category": "url",
+      "template": "<img src=\"{{.X}}\">",
+      "data": {
+        "X": "/img/a.png"
+      },
+      "expect": {
+        "output": "<img src=\"/img/a.png\">"
+      }
+    },
+    {
+      "name": "url/urlquery",
+      "category": "url",
+      "template": "<a href=\"{{.X | urlquery}}\">",
+      "data": {
+        "X": "a b"
+      },
+      "expect": {
+        "output": "<a href=\"a&#43;b\">"
+      }
+    },
+    {
+      "name": "url/urlquery-amp",
+      "category": "url",
+      "template": "<a href=\"{{.X | urlquery}}\">",
+      "data": {
+        "X": "a&b"
+      },
+      "expect": {
+        "output": "<a href=\"a%26b\">"
+      }
+    }
+  ]
+}

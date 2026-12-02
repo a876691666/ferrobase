@@ -1,0 +1,1458 @@
+{
+  "go_version": "go1.26.4",
+  "generator": "tools/context-vectors/main.go",
+  "cases": [
+    {
+      "name": "text/plain-action",
+      "category": "text",
+      "template": "Hello, {{.Name}}!",
+      "data": {
+        "Name": "Ada"
+      }
+    },
+    {
+      "name": "text/literal-lt",
+      "category": "text",
+      "template": "a < b",
+      "data": {}
+    },
+    {
+      "name": "text/literal-lt-in-tag",
+      "category": "text",
+      "template": "<p>a < b</p>",
+      "data": {}
+    },
+    {
+      "name": "text/doctype-literal-lt",
+      "category": "text",
+      "template": "<!DOCTYPE html><p>a < b</p>",
+      "data": {}
+    },
+    {
+      "name": "text/literal-ampersand",
+      "category": "text",
+      "template": "Tom & Jerry",
+      "data": {}
+    },
+    {
+      "name": "text/literal-entities",
+      "category": "text",
+      "template": "&amp; &lt; &#34;",
+      "data": {}
+    },
+    {
+      "name": "text/literal-quotes",
+      "category": "text",
+      "template": "He said \"hi\" and 'bye'",
+      "data": {}
+    },
+    {
+      "name": "text/literal-plus",
+      "category": "text",
+      "template": "a + b = c",
+      "data": {}
+    },
+    {
+      "name": "text/literal-nul",
+      "category": "text",
+      "template": "a\u0000b",
+      "data": {}
+    },
+    {
+      "name": "text/action-html-specials",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": "<b>&\"' +"
+      }
+    },
+    {
+      "name": "text/action-quote",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": "\"x\""
+      }
+    },
+    {
+      "name": "text/action-ampersand",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": "a&b"
+      }
+    },
+    {
+      "name": "text/action-plus",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": "a+b"
+      }
+    },
+    {
+      "name": "text/action-nul",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": "a\u0000b"
+      }
+    },
+    {
+      "name": "text/action-int",
+      "category": "text",
+      "template": "{{.Count}}",
+      "data": {
+        "Count": 42
+      }
+    },
+    {
+      "name": "text/action-float",
+      "category": "text",
+      "template": "{{.Ratio}}",
+      "data": {
+        "Ratio": 1.5
+      }
+    },
+    {
+      "name": "text/action-bool",
+      "category": "text",
+      "template": "{{.OK}}",
+      "data": {
+        "OK": true
+      }
+    },
+    {
+      "name": "text/action-safe-html",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "X": {
+          "__html__": "<b>hi</b>"
+        }
+      }
+    },
+    {
+      "name": "text/action-missing-key",
+      "category": "text",
+      "template": "{{.X}}",
+      "data": {
+        "B": 1
+      }
+    },
+    {
+      "name": "text/unicode",
+      "category": "text",
+      "template": "héllo — 世界 {{.X}}",
+      "data": {
+        "X": "✓"
+      }
+    },
+    {
+      "name": "text/newline-preserved",
+      "category": "text",
+      "template": "line1\nline2\n",
+      "data": {}
+    },
+    {
+      "name": "text/nested-tags",
+      "category": "text",
+      "template": "<div class=\"x\"><span>ok</span></div>",
+      "data": {}
+    },
+    {
+      "name": "attr/quoted-plain",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "hello"
+      }
+    },
+    {
+      "name": "attr/quoted-amp",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "a&b"
+      }
+    },
+    {
+      "name": "attr/quoted-lt",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "<b>"
+      }
+    },
+    {
+      "name": "attr/quoted-double-quote",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "\"x\""
+      }
+    },
+    {
+      "name": "attr/quoted-single-quote",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "'x'"
+      }
+    },
+    {
+      "name": "attr/quoted-plus",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "a+b"
+      }
+    },
+    {
+      "name": "attr/quoted-nul",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": "a\u0000b"
+      }
+    },
+    {
+      "name": "attr/single-quoted",
+      "category": "attr",
+      "template": "<div title='{{.X}}'>",
+      "data": {
+        "X": "\"x\""
+      }
+    },
+    {
+      "name": "attr/unquoted-plain",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "cls"
+      }
+    },
+    {
+      "name": "attr/unquoted-space",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a b"
+      }
+    },
+    {
+      "name": "attr/unquoted-empty",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": ""
+      }
+    },
+    {
+      "name": "attr/unquoted-equals",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a=b"
+      }
+    },
+    {
+      "name": "attr/unquoted-backtick",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a`b"
+      }
+    },
+    {
+      "name": "attr/unquoted-quote",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a\"b"
+      }
+    },
+    {
+      "name": "attr/unquoted-plus",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a+b"
+      }
+    },
+    {
+      "name": "attr/unquoted-lt",
+      "category": "attr",
+      "template": "<div class={{.X}}>",
+      "data": {
+        "X": "a<b"
+      }
+    },
+    {
+      "name": "attr/name-safe-class",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "class"
+      }
+    },
+    {
+      "name": "attr/name-injection-space",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "class onload"
+      }
+    },
+    {
+      "name": "attr/name-event",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "onload"
+      }
+    },
+    {
+      "name": "attr/name-empty",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": ""
+      }
+    },
+    {
+      "name": "attr/name-quote",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "a\"b"
+      }
+    },
+    {
+      "name": "attr/name-gt",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "a>b"
+      }
+    },
+    {
+      "name": "attr/name-equals",
+      "category": "attr",
+      "template": "<div {{.K}}=\"x\">",
+      "data": {
+        "K": "a=b"
+      }
+    },
+    {
+      "name": "attr/boolean",
+      "category": "attr",
+      "template": "<input disabled {{.K}}>",
+      "data": {
+        "K": "checked"
+      }
+    },
+    {
+      "name": "attr/style-plain",
+      "category": "attr",
+      "template": "<div style=\"color:{{.X}}\">",
+      "data": {
+        "X": "red"
+      }
+    },
+    {
+      "name": "attr/style-expression",
+      "category": "attr",
+      "template": "<div style=\"color:{{.X}}\">",
+      "data": {
+        "X": "expression(alert(1))"
+      }
+    },
+    {
+      "name": "attr/event-string",
+      "category": "attr",
+      "template": "<div onclick=\"alert('{{.X}}')\"></div>",
+      "data": {
+        "X": "hi"
+      }
+    },
+    {
+      "name": "attr/event-string-breakout",
+      "category": "attr",
+      "template": "<div onclick=\"alert('{{.X}}')\"></div>",
+      "data": {
+        "X": "');alert(1);//"
+      }
+    },
+    {
+      "name": "attr/event-string-plus",
+      "category": "attr",
+      "template": "<div onclick=\"alert('{{.X}}')\"></div>",
+      "data": {
+        "X": "a+b"
+      }
+    },
+    {
+      "name": "attr/event-value",
+      "category": "attr",
+      "template": "<button onclick=\"f({{.X}})\">",
+      "data": {
+        "X": "\"x\""
+      }
+    },
+    {
+      "name": "attr/data-attr",
+      "category": "attr",
+      "template": "<div data-x=\"{{.X}}\">",
+      "data": {
+        "X": "<v>"
+      }
+    },
+    {
+      "name": "attr/plain-nil",
+      "category": "attr",
+      "template": "<div title=\"{{.X}}\">",
+      "data": {
+        "X": null
+      }
+    },
+    {
+      "name": "url/href-https",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "https://example.com/a?b=c"
+      }
+    },
+    {
+      "name": "url/href-http",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "http://example.com/"
+      }
+    },
+    {
+      "name": "url/href-mailto",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "mailto:a@example.com"
+      }
+    },
+    {
+      "name": "url/href-javascript",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/href-uppercase-javascript",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "JaVaScRiPt:alert(1)"
+      }
+    },
+    {
+      "name": "url/href-vbscript",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "vbscript:msgbox(1)"
+      }
+    },
+    {
+      "name": "url/href-data",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "data:text/html,<b>x</b>"
+      }
+    },
+    {
+      "name": "url/href-relative-path",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "/p/a?b=c"
+      }
+    },
+    {
+      "name": "url/href-protocol-relative",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "//evil.example/x"
+      }
+    },
+    {
+      "name": "url/href-query-only",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "?q=1"
+      }
+    },
+    {
+      "name": "url/href-fragment",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "#frag"
+      }
+    },
+    {
+      "name": "url/href-space",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "a b"
+      }
+    },
+    {
+      "name": "url/href-newline",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "a\nb"
+      }
+    },
+    {
+      "name": "url/href-percent",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "a%zz"
+      }
+    },
+    {
+      "name": "url/href-amp",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "/a?x=1&y=2"
+      }
+    },
+    {
+      "name": "url/href-plus",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "/a+b"
+      }
+    },
+    {
+      "name": "url/href-entity-scheme",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": "java&#115;cript:alert(1)"
+      }
+    },
+    {
+      "name": "url/href-safe-html",
+      "category": "url",
+      "template": "<a href=\"{{.X}}\">",
+      "data": {
+        "X": {
+          "__html__": "javascript:alert(1)"
+        }
+      }
+    },
+    {
+      "name": "url/src-javascript",
+      "category": "url",
+      "template": "<img src=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/src-relative",
+      "category": "url",
+      "template": "<img src=\"{{.X}}\">",
+      "data": {
+        "X": "/img/a.png"
+      }
+    },
+    {
+      "name": "url/form-action",
+      "category": "url",
+      "template": "<form action=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/cite",
+      "category": "url",
+      "template": "<blockquote cite=\"{{.X}}\">",
+      "data": {
+        "X": "https://example.com/"
+      }
+    },
+    {
+      "name": "url/archive",
+      "category": "url",
+      "template": "<object archive=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/icon",
+      "category": "url",
+      "template": "<link icon=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "url/urlquery",
+      "category": "url",
+      "template": "<a href=\"{{.X | urlquery}}\">",
+      "data": {
+        "X": "a b"
+      }
+    },
+    {
+      "name": "url/urlquery-amp",
+      "category": "url",
+      "template": "<a href=\"{{.X | urlquery}}\">",
+      "data": {
+        "X": "a&b"
+      }
+    },
+    {
+      "name": "url/action-predefined-html",
+      "category": "url",
+      "template": "<div class={{.X | html}}>",
+      "data": {
+        "X": "a"
+      }
+    },
+    {
+      "name": "js/string-double-quoted",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "hi"
+      }
+    },
+    {
+      "name": "js/string-single-quoted",
+      "category": "js",
+      "template": "<script>var s='{{.X}}';</script>",
+      "data": {
+        "X": "hi"
+      }
+    },
+    {
+      "name": "js/string-breakout",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "\"</script><b>"
+      }
+    },
+    {
+      "name": "js/string-backslash",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "a\\b"
+      }
+    },
+    {
+      "name": "js/string-newline",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "a\nb"
+      }
+    },
+    {
+      "name": "js/string-plus",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "a+b"
+      }
+    },
+    {
+      "name": "js/string-nul",
+      "category": "js",
+      "template": "<script>var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "a\u0000b"
+      }
+    },
+    {
+      "name": "js/template-literal",
+      "category": "js",
+      "template": "<script>var s = `{{.X}}`;</script>",
+      "data": {
+        "X": "${alert(1)}"
+      }
+    },
+    {
+      "name": "js/value-int",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": 42
+      }
+    },
+    {
+      "name": "js/value-string",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": "a\"b"
+      }
+    },
+    {
+      "name": "js/value-null",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": null
+      }
+    },
+    {
+      "name": "js/value-map",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": {
+          "a": "<b>"
+        }
+      }
+    },
+    {
+      "name": "js/value-list",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": [
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "name": "js/value-bool",
+      "category": "js",
+      "template": "<script>var x={{.X}};</script>",
+      "data": {
+        "X": false
+      }
+    },
+    {
+      "name": "js/regexp-simple",
+      "category": "js",
+      "template": "<script>var r = /{{.X}}/;</script>",
+      "data": {
+        "X": "a/b"
+      }
+    },
+    {
+      "name": "js/regexp-charset",
+      "category": "js",
+      "template": "<script>var r = /[{{.X}}]/;</script>",
+      "data": {
+        "X": "ab"
+      }
+    },
+    {
+      "name": "js/regexp-partial-escape",
+      "category": "js",
+      "template": "<script>var r = /a\\{{.X}}/;</script>",
+      "data": {
+        "X": "\\"
+      }
+    },
+    {
+      "name": "js/string-partial-escape",
+      "category": "js",
+      "template": "<script>alert(\"\\{{.X}}\")</script>",
+      "data": {
+        "X": "xA0"
+      }
+    },
+    {
+      "name": "js/line-comment",
+      "category": "js",
+      "template": "<script>var a=1;// {{.X}}\nvar b=2;</script>",
+      "data": {
+        "X": "yo"
+      }
+    },
+    {
+      "name": "js/block-comment",
+      "category": "js",
+      "template": "<script>/* {{.X}} */var b=2;</script>",
+      "data": {
+        "X": "yo"
+      }
+    },
+    {
+      "name": "js/html-open-comment",
+      "category": "js",
+      "template": "<script><!-- {{.X}}\nvar a=1;</script>",
+      "data": {
+        "X": "yo"
+      }
+    },
+    {
+      "name": "js/script-literal",
+      "category": "js",
+      "template": "<script>var a = 1;</script>",
+      "data": {}
+    },
+    {
+      "name": "js/type-application-json",
+      "category": "js",
+      "template": "<script type=\"application/json\">{{.X}}</script>",
+      "data": {
+        "X": {
+          "a": "<b>"
+        }
+      }
+    },
+    {
+      "name": "js/type-text-plain",
+      "category": "js",
+      "template": "<script type=\"text/plain\">{{.X}}</script>",
+      "data": {
+        "X": "<b>"
+      }
+    },
+    {
+      "name": "js/type-text-template",
+      "category": "js",
+      "template": "<script type=\"text/template\">{{.X}}</script>",
+      "data": {
+        "X": "<b>"
+      }
+    },
+    {
+      "name": "js/type-module",
+      "category": "js",
+      "template": "<script type=\"module\">var s=\"{{.X}}\";</script>",
+      "data": {
+        "X": "\"</script>"
+      }
+    },
+    {
+      "name": "js/event-value",
+      "category": "js",
+      "template": "<button onclick=\"f({{.X}})\">",
+      "data": {
+        "X": {
+          "a": 1
+        }
+      }
+    },
+    {
+      "name": "js/event-string",
+      "category": "js",
+      "template": "<button onclick=\"f('{{.X}}')\">",
+      "data": {
+        "X": "a'b"
+      }
+    },
+    {
+      "name": "css/style-string",
+      "category": "css",
+      "template": "<style>a{content:\"{{.X}}\"}</style>",
+      "data": {
+        "X": "x\"y"
+      }
+    },
+    {
+      "name": "css/style-string-plain",
+      "category": "css",
+      "template": "<style>a{content:\"{{.X}}\"}</style>",
+      "data": {
+        "X": "hi"
+      }
+    },
+    {
+      "name": "css/style-string-backslash",
+      "category": "css",
+      "template": "<style>a{content:\"{{.X}}\"}</style>",
+      "data": {
+        "X": "a\\b"
+      }
+    },
+    {
+      "name": "css/style-value-plain",
+      "category": "css",
+      "template": "<style>a{color:{{.X}}}</style>",
+      "data": {
+        "X": "red"
+      }
+    },
+    {
+      "name": "css/style-value-expression",
+      "category": "css",
+      "template": "<style>a{color:{{.X}}}</style>",
+      "data": {
+        "X": "expression(alert(1))"
+      }
+    },
+    {
+      "name": "css/style-value-calc",
+      "category": "css",
+      "template": "<style>a{width:{{.X}}}</style>",
+      "data": {
+        "X": "calc(1px)"
+      }
+    },
+    {
+      "name": "css/style-value-braces",
+      "category": "css",
+      "template": "<style>a{color:{{.X}}}</style>",
+      "data": {
+        "X": "red}body{display:none"
+      }
+    },
+    {
+      "name": "css/style-url-javascript",
+      "category": "css",
+      "template": "<style>a{background:url({{.X}})}</style>",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "css/style-url-relative",
+      "category": "css",
+      "template": "<style>a{background:url({{.X}})}</style>",
+      "data": {
+        "X": "/a.png"
+      }
+    },
+    {
+      "name": "css/style-url-quoted",
+      "category": "css",
+      "template": "<style>a{background:url(\"{{.X}}\")}</style>",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "css/style-url-query",
+      "category": "css",
+      "template": "<style>a{background:url(/a?x={{.X}})}</style>",
+      "data": {
+        "X": "a b"
+      }
+    },
+    {
+      "name": "css/style-comment",
+      "category": "css",
+      "template": "<style>/* {{.X}} */ a{color:red}</style>",
+      "data": {
+        "X": "yo"
+      }
+    },
+    {
+      "name": "css/style-line-comment",
+      "category": "css",
+      "template": "<style>// {{.X}}\na{color:red}</style>",
+      "data": {
+        "X": "yo"
+      }
+    },
+    {
+      "name": "css/attr-style-plain",
+      "category": "css",
+      "template": "<div style=\"color:{{.X}}\">",
+      "data": {
+        "X": "red"
+      }
+    },
+    {
+      "name": "css/attr-style-expression",
+      "category": "css",
+      "template": "<div style=\"color:{{.X}}\">",
+      "data": {
+        "X": "expression(alert(1))"
+      }
+    },
+    {
+      "name": "css/attr-style-string",
+      "category": "css",
+      "template": "<div style=\"font-family:'{{.X}}'\">",
+      "data": {
+        "X": "a\"b"
+      }
+    },
+    {
+      "name": "css/attr-style-url",
+      "category": "css",
+      "template": "<div style=\"background:url({{.X}})\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "css/attr-style-url-relative",
+      "category": "css",
+      "template": "<div style=\"background:url({{.X}})\">",
+      "data": {
+        "X": "/a.png"
+      }
+    },
+    {
+      "name": "css/attr-style-semicolon",
+      "category": "css",
+      "template": "<div style=\"color:{{.X}}\">",
+      "data": {
+        "X": "red;background:url(javascript:alert(1))"
+      }
+    },
+    {
+      "name": "meta/content-url-javascript",
+      "category": "meta",
+      "template": "<meta content=\"0; url={{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "meta/content-url-https",
+      "category": "meta",
+      "template": "<meta content=\"0; url={{.X}}\">",
+      "data": {
+        "X": "https://example.com/"
+      }
+    },
+    {
+      "name": "meta/content-url-relative",
+      "category": "meta",
+      "template": "<meta content=\"0; url={{.X}}\">",
+      "data": {
+        "X": "/next"
+      }
+    },
+    {
+      "name": "meta/http-equiv-refresh",
+      "category": "meta",
+      "template": "<meta http-equiv=\"refresh\" content=\"0; url={{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "meta/content-not-url",
+      "category": "meta",
+      "template": "<meta content=\"{{.X}}\">",
+      "data": {
+        "X": "<b>"
+      }
+    },
+    {
+      "name": "meta/property-og-url",
+      "category": "meta",
+      "template": "<meta property=\"og:url\" content=\"{{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "meta/content-url-space",
+      "category": "meta",
+      "template": "<meta content=\"0;url = {{.X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "meta/content-url-semicolon",
+      "category": "meta",
+      "template": "<meta content=\"5; url={{.X}}\">",
+      "data": {
+        "X": "https://example.com/?a=b"
+      }
+    },
+    {
+      "name": "comment/simple",
+      "category": "comment",
+      "template": "<div><!-- hi --></div>",
+      "data": {}
+    },
+    {
+      "name": "comment/with-action",
+      "category": "comment",
+      "template": "<div><!-- hi {{.X}} --></div>",
+      "data": {
+        "X": "world"
+      }
+    },
+    {
+      "name": "comment/between-text",
+      "category": "comment",
+      "template": "a<!--x-->b",
+      "data": {}
+    },
+    {
+      "name": "comment/unclosed",
+      "category": "comment",
+      "template": "<!-- hi",
+      "data": {}
+    },
+    {
+      "name": "comment/dashes",
+      "category": "comment",
+      "template": "<!-- a -- b -->",
+      "data": {}
+    },
+    {
+      "name": "comment/conditional",
+      "category": "comment",
+      "template": "<!--[if IE]>x<![endif]-->",
+      "data": {}
+    },
+    {
+      "name": "comment/literal-lt-inside",
+      "category": "comment",
+      "template": "<!-- a < b -->",
+      "data": {}
+    },
+    {
+      "name": "comment/action-only",
+      "category": "comment",
+      "template": "a{{.X}}<!--c-->b",
+      "data": {
+        "X": "x"
+      }
+    },
+    {
+      "name": "rcdata/textarea-plain",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "hi"
+      }
+    },
+    {
+      "name": "rcdata/textarea-lt",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "<b>"
+      }
+    },
+    {
+      "name": "rcdata/textarea-plus",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "a+b"
+      }
+    },
+    {
+      "name": "rcdata/textarea-amp",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "a&b"
+      }
+    },
+    {
+      "name": "rcdata/textarea-quote",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "\"x\""
+      }
+    },
+    {
+      "name": "rcdata/textarea-literal-lt",
+      "category": "rcdata",
+      "template": "<textarea>a < b</textarea>",
+      "data": {}
+    },
+    {
+      "name": "rcdata/textarea-close-breakout",
+      "category": "rcdata",
+      "template": "<textarea>{{.X}}</textarea>",
+      "data": {
+        "X": "</textarea><script>alert(1)</script>"
+      }
+    },
+    {
+      "name": "rcdata/title-lt",
+      "category": "rcdata",
+      "template": "<title>{{.X}}</title>",
+      "data": {
+        "X": "<b>"
+      }
+    },
+    {
+      "name": "rcdata/title-plus",
+      "category": "rcdata",
+      "template": "<title>{{.X}}</title>",
+      "data": {
+        "X": "a+b"
+      }
+    },
+    {
+      "name": "rcdata/title-literal-lt",
+      "category": "rcdata",
+      "template": "<title>a < b</title>",
+      "data": {}
+    },
+    {
+      "name": "rcdata/title-close-breakout",
+      "category": "rcdata",
+      "template": "<title>{{.X}}</title>",
+      "data": {
+        "X": "</title><b>"
+      }
+    },
+    {
+      "name": "srcset/simple",
+      "category": "srcset",
+      "template": "<img srcset=\"{{.X}}\">",
+      "data": {
+        "X": "a.png 1x, b.png 2x"
+      }
+    },
+    {
+      "name": "srcset/javascript",
+      "category": "srcset",
+      "template": "<img srcset=\"{{.X}}\">",
+      "data": {
+        "X": "a.png 1x, javascript:x 2x"
+      }
+    },
+    {
+      "name": "srcset/data-url",
+      "category": "srcset",
+      "template": "<img srcset=\"{{.X}}\">",
+      "data": {
+        "X": "data:image/png;base64,xx 1x"
+      }
+    },
+    {
+      "name": "srcset/empty",
+      "category": "srcset",
+      "template": "<img srcset=\"{{.X}}\">",
+      "data": {
+        "X": ""
+      }
+    },
+    {
+      "name": "srcset/space",
+      "category": "srcset",
+      "template": "<img srcset=\"{{.X}}\">",
+      "data": {
+        "X": "a b.png 1x"
+      }
+    },
+    {
+      "name": "endcontext/unclosed-tag",
+      "category": "endcontext",
+      "template": "<div",
+      "data": {}
+    },
+    {
+      "name": "endcontext/unclosed-attr-quote",
+      "category": "endcontext",
+      "template": "<div title=\"x",
+      "data": {}
+    },
+    {
+      "name": "endcontext/unclosed-script-string",
+      "category": "endcontext",
+      "template": "<script>var s=\"x",
+      "data": {}
+    },
+    {
+      "name": "endcontext/unclosed-script-regexp",
+      "category": "endcontext",
+      "template": "<script>var r=/x",
+      "data": {}
+    },
+    {
+      "name": "endcontext/unclosed-css-comment",
+      "category": "endcontext",
+      "template": "<style>/* x",
+      "data": {}
+    },
+    {
+      "name": "endcontext/unclosed-css-string",
+      "category": "endcontext",
+      "template": "<style>a{content:\"x",
+      "data": {}
+    },
+    {
+      "name": "endcontext/unclosed-html-comment",
+      "category": "endcontext",
+      "template": "<!-- x",
+      "data": {}
+    },
+    {
+      "name": "endcontext/unclosed-textarea",
+      "category": "endcontext",
+      "template": "<textarea>",
+      "data": {}
+    },
+    {
+      "name": "endcontext/unclosed-title",
+      "category": "endcontext",
+      "template": "<title>",
+      "data": {}
+    },
+    {
+      "name": "endcontext/valid-fragment",
+      "category": "endcontext",
+      "template": "<div>x</div>",
+      "data": {}
+    },
+    {
+      "name": "endcontext/valid-fragment-with-action",
+      "category": "endcontext",
+      "template": "<div>{{.X}}</div>",
+      "data": {
+        "X": "ok"
+      }
+    },
+    {
+      "name": "branch/if-text-same",
+      "category": "branch",
+      "template": "{{if .C}}<b>{{else}}<i>{{end}}",
+      "data": {
+        "C": true
+      }
+    },
+    {
+      "name": "branch/if-href-same",
+      "category": "branch",
+      "template": "<a href=\"{{if .C}}/a{{else}}/b{{end}}\">",
+      "data": {
+        "C": true
+      }
+    },
+    {
+      "name": "branch/if-href-ambig",
+      "category": "branch",
+      "template": "<a href=\"{{if .C}}/p/{{else}}/s?q={{end}}{{.X}}\">",
+      "data": {
+        "C": true,
+        "X": "y"
+      }
+    },
+    {
+      "name": "branch/if-href-branch-end",
+      "category": "branch",
+      "template": "{{if .C}}<a href=\"{{end}}{{.X}}",
+      "data": {
+        "C": true,
+        "X": "y"
+      }
+    },
+    {
+      "name": "branch/if-attr-name",
+      "category": "branch",
+      "template": "<div {{if .C}}class{{else}}id{{end}}=\"x\">",
+      "data": {
+        "C": true
+      }
+    },
+    {
+      "name": "branch/if-js-string",
+      "category": "branch",
+      "template": "<script>var s=\"{{if .C}}a{{else}}b{{end}}\";</script>",
+      "data": {
+        "C": true
+      }
+    },
+    {
+      "name": "branch/range-text",
+      "category": "branch",
+      "template": "{{range .L}}<li>{{.}}</li>{{end}}",
+      "data": {
+        "L": [
+          "a",
+          "b"
+        ]
+      }
+    },
+    {
+      "name": "branch/range-script-reentry",
+      "category": "branch",
+      "template": "<script>var x = [{{range .L}}'{{.}},{{end}}]</script>",
+      "data": {
+        "L": [
+          "a",
+          "b"
+        ]
+      }
+    },
+    {
+      "name": "branch/with-href",
+      "category": "branch",
+      "template": "<a href=\"{{with .U}}{{.}}{{end}}\">",
+      "data": {
+        "U": "/x"
+      }
+    },
+    {
+      "name": "branch/if-css-value",
+      "category": "branch",
+      "template": "<style>a{color:{{if .C}}red{{else}}blue{{end}}}</style>",
+      "data": {
+        "C": true
+      }
+    },
+    {
+      "name": "branch/if-comment",
+      "category": "branch",
+      "template": "{{if .C}}<!--{{end}}x-->",
+      "data": {
+        "C": true
+      }
+    },
+    {
+      "name": "branch/if-meta-url",
+      "category": "branch",
+      "template": "<meta content=\"0; url={{if .C}}/a{{else}}/b{{end}}\">",
+      "data": {
+        "C": true
+      }
+    },
+    {
+      "name": "template/call-text",
+      "category": "template",
+      "template": "{{define \"t\"}}<b>{{.}}</b>{{end}}{{template \"t\" .X}}",
+      "data": {
+        "X": "hi"
+      }
+    },
+    {
+      "name": "template/call-attr",
+      "category": "template",
+      "template": "{{define \"t\"}}{{.}}{{end}}<a href=\"{{template \"t\" .X}}\">",
+      "data": {
+        "X": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "template/call-text-context",
+      "category": "template",
+      "template": "{{define \"t\"}}{{.}}{{end}}{{template \"t\" .X}}",
+      "data": {
+        "X": "<b>"
+      }
+    }
+  ]
+}
