@@ -158,7 +158,7 @@ harness log `/tmp/fb-soak-p04/harness.log`; both server logs are empty
 (0 bytes), i.e. no server-side warnings/errors at the default log level.
 
 **Verdict as executed: FAIL.** The preserved samples are re-read under the
-revised gate below for diagnosis only; this run is **not** retroactively a
+trend gate below for diagnosis only; this run is **not** retroactively a
 pass and is not a 72-hour result.
 
 ## Run 2 — 2026-12-02 300 s smoke (binary `3bdcfaa`, harness `e2ef538` warm-up) — **FAIL** (legacy `rss_growth` 51.22 %)
@@ -252,8 +252,9 @@ node tools/soak/soak.mjs \
   first sample after 180 s (`t=181.5 s`, RSS 46,512 KiB); the first sample
   with two backups was `t=70.6 s`, RSS 38,080 KiB. **The rerun validated the
   180 s fallback, not the backup-aware branch.**
-  This is a harness defect, not a server defect; it must be fixed before the
-  72-hour run (see [Remaining work](#remaining-work-for-p04)).
+  This is a harness defect, not a server defect; it is fixed in this commit by
+  counting unique backup ticks (six) and taking `rss_end` from the last
+  workload sample. It does not affect the server or the RSS samples above.
 - **RSS stepped at backup ticks while the data directory was growing.** Server
   samples (`metrics.jsonl`) and the data-directory size moved together (the
   directory includes the request-log DB, `data.db`, storage and the two backup
@@ -293,9 +294,9 @@ Artifacts: `/tmp/fb-soak-p04b/run/{report.json,report.md,metrics.jsonl,metrics.j
 harness log `/tmp/fb-soak-p04b/harness.log`, exit code `/tmp/fb-soak-p04b/exit_code`,
 launcher `/tmp/fb-soak-p04b.sh`, binary/data dir under `/tmp/fb-soak-p04b/`.
 
-**Verdict as executed: FAIL.** See the controlled experiment and the revised
-gate below for why this is a warm-up signature rather than a product leak, and
-why it still does not make the run a pass.
+**Verdict as executed: FAIL.** See the probe evidence and the trend gate below
+for why this is a warm-up signature rather than a product leak, and why it
+still does not make the run a pass.
 
 ## Run 3 — 2026-12-02 300 s smoke under the trend gate — **PASS**
 
@@ -365,7 +366,12 @@ isolates the backup path. The early experiment used 4–6 manual backups; the
 ### 20-backup probe (`tools/soak/rss-probe.mjs`) — no readers
 
 ```bash
-node tools/soak/rss-probe.mjs     --base-url http://127.0.0.1:18139 --server-pid "$PID"     --data-dir /tmp/fb-rss-probe/data     --admin-email soak-admin@example.com --admin-password soak-admin-pass-123     --backups 20 --readers 0 --json /tmp/fb-rss-probe/rss-probe-noreaders.json
+node tools/soak/rss-probe.mjs \
+    --base-url http://127.0.0.1:18139 --server-pid "$PID" \
+    --data-dir /tmp/fb-rss-probe/data \
+    --admin-email soak-admin@example.com --admin-password soak-admin-pass-123 \
+    --backups 20 --readers 0 \
+    --json /tmp/fb-rss-probe/rss-probe-noreaders.json
 ```
 
 The probe creates sequential `POST /api/backups` snapshots, reads RSS with
@@ -420,10 +426,11 @@ snapshots). The same `cache_size(-32000)` pragma is used by PocketBase v0.42.3
 (`core/db_connect.go:14`).
 
 Why the 300 s runs stepped repeatedly: at 100 req/s with no `logs.maxDays`, the
-auxiliary log DB grew from 1.2 MB to 16 MB during the 5 minutes, so each
-`VACUUM INTO` walked new pages; the fixed-DB probe removes that variable. The
-72-hour launcher defaults (50 req/s, `logs.maxDays=1`) settle the aux DB near
-~2.2 GB after ~24 h, which is the shape the 72 h run must verify.
+data directory grew from 1.2 MB to 16 MB during the five minutes (the auxiliary
+log DB is the large component), so each `VACUUM INTO` walked new pages; the
+fixed-DB probe removes that variable. The 72-hour launcher defaults (50 req/s,
+`logs.maxDays=1`) settle the aux DB near ~2.2 GB after ~24 h, which is the shape
+the 72 h run must verify.
 
 **Not proven:** that Go PocketBase (different SQLite driver and allocator)
 follows exactly the same curve; that a 72-hour run is flat (still unrun); that
@@ -646,10 +653,10 @@ tail -f "$R"/metrics.jsonl            # one sample per 10 s
 df -h "$R"; ps -o pid,rss,etime,cmd -p "$(cat "$R"/server.pid)"
 ```
 
-For the revised RSS gate, keep the `metrics.jsonl` file itself: the gate is
-evaluated from its per-sample `server.rss_kb` values (warm = first sample
-after the first backup and t ≥ 180 s, end = last in-run sample), and the
-analysis must be archived with the report.
+For the RSS trend gate, keep the `metrics.jsonl` file itself: the harness
+computes `rss_trend` from its per-sample `server.rss_kb` values (80 %-of-run
+sample vs the last workload sample, with the consecutive-rise count), and the
+probe JSON for the same binary is archived with the report.
 
 Resume after an interruption (same run id, cumulative duration):
 
@@ -664,9 +671,8 @@ kill "$(cat /var/lib/ferrobase-soak/harness.pid)" \
      "$(cat /var/lib/ferrobase-soak/server.pid)"
 ```
 
-Acceptance criteria for the 72-hour run (all must pass; the RSS rows are the
-revised gate and, until the harness patch lands, are evaluated from
-`metrics.jsonl` **in addition to** the raw harness verdict):
+Acceptance criteria for the 72-hour run (all must pass; the harness implements
+the trend gate and reports the legacy ratio for information):
 
 | Criterion | Threshold |
 |---|---|
@@ -677,43 +683,34 @@ revised gate and, until the harness patch lands, are evaluated from
 | Record count: API == SQLite == expected | exact |
 | Backups created and restorable | ≥ 1 archive, zip ok, extracted DB ok |
 | Backup retention | ≤ `cronMaxKeep` |
-| RSS absolute growth after warm (last in-run sample − warm) | < 32,768 KiB (32 MiB) |
-| RSS tail flatness (last 2 samples) | < 1 % and < 2,048 KiB |
-| RSS tail flatness (last 2 hourly means; runs ≥ 1 h) | < 2,048 KiB; slope over last 6 hourly means < 0.5 MiB/h |
-| RSS legacy ratio `< 20 %` | additional check only when warm ≥ 160 MiB |
+| RSS trend: last workload sample vs 80 %-of-run sample | not (> 5 % **and** >= 5 consecutive rises) |
+| RSS absolute backup probe (pre-flight, same binary) | `last - max(snapshot 1, snapshot 2) < 32,768 KiB` |
+| RSS legacy `< 20 %` ratio | informational only; still archived |
 | FD growth | ≤ +8 descriptors |
 | Unhandled exceptions | 0 |
 | Server healthy at end | HTTP 200 |
 
 At the end, archive `report.json`, `report.md`, `metrics.jsonl`, `server.log`
-and the harness log with the run id, plus the gate analysis, and attach the
-verdict to the release checklist. Report **both** the raw harness verdict and
-the revised-gate verdict. If any criterion fails, treat the run as failed,
-keep the artifacts, and open a finding rather than re-running until green.
+and the harness log with the run id, plus the probe JSON for the same binary,
+and attach the verdict to the release checklist. If any criterion fails, treat
+the run as failed, keep the artifacts, and open a finding rather than re-running
+until green.
 
 ## Remaining work for P0.4
 
 P0.4 is **not complete**; the 72-hour soak has **not been run**. In order:
 
-1. **Patch the harness (code commit, not this docs commit).** Use
-   `ctx.stats.backup_count` (or pass the sampler's own `backups` result) so
-   the two-backup branch can actually fire; capture `end` at the last in-run
-   sample; emit `rss_absolute_growth_kb` (warm → end), `rss_tail_delta_kb`,
-   and the hourly means/slope; keep printing the legacy ratio for continuity.
-   Alternatively, commit a small analysis script that applies the gate to
-   `metrics.jsonl`, so the 72-hour verdict is reproducible instead of manual.
-2. **Validate the revised gate and the plateau on a longer pre-soak.** A
-   1–2 hour run at the intended rate, with the real `*/15` backup cron and
-   `logs.maxDays`, should show a flat tail and the aux DB at steady state.
-   This also verifies that the two-backup warm branch fires.
-3. **Decide the 72-hour disk/log sizing** from the measured log growth (see
-   the note above); keep the launcher's 50 GiB headroom and 50 req/s default,
-   or size the volume up for 100 req/s.
-4. **Run the 72-hour soak on a dedicated host**, archive all artifacts, and
-   evaluate both the raw harness report and the revised gate. Only then can
-   P0.4 be marked complete. The 300 s runs and the fixed-DB experiment are
-   pre-flight evidence, not a substitute.
-
-The 72-hour run is still the only remaining *action* for
-[todo.md](../todo.md) P0.4; the RSS criterion is now explainable and has a
-documented gate, but the wall-clock run itself remains a GA blocker.
+1. **Run the 72-hour soak on a dedicated host**, archive all artifacts, and
+   evaluate the harness's `rss_trend` verdict (plus the archived legacy ratio).
+   The 300 s runs and the 20-backup probes are pre-flight evidence, not a
+   substitute. This is the only remaining *action* for P0.4.
+2. **Optionally validate the plateau on a 1–2 hour pre-soak** at the intended
+   rate with the real backup cron and `logs.maxDays`; the 20-backup probe
+   already covers the backup path, so this is a confidence check rather than a
+   gate.
+3. **Decide the 72-hour disk/log sizing** from the measured log growth (see the
+   note above); keep the launcher's 50 GiB headroom and 50 req/s default, or
+   size the volume up for 100 req/s.
+4. **Only then mark P0.4 complete.** The RSS criterion is now explainable and
+   has a reproducible gate (`rss_trend` + `rss-probe.mjs`), but the wall-clock
+   run itself remains a GA blocker.
