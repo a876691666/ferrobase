@@ -84,6 +84,32 @@ commands, and returns immediately after the detached harness is running.
   vs SQLite), backup download/extract integrity, RSS/fd growth, no worker
   exceptions, `/api/health`.
 
+## RSS warm-up and the page-cache allowance
+
+Since `e2ef538` the harness marks the RSS warm sample after **at least two
+scheduled backup ticks**, or after **180 s** when fewer than two backups have
+been observed. Before that it warmed at 60 s. The reason is PocketBase's own
+SQLite configuration: every connection carries
+`PRAGMA cache_size = -32000` (a 32,000 KiB page cache per connection) and
+`PRAGMA temp_store = MEMORY`, and each backup snapshots both databases with
+`VACUUM INTO`. The first large `VACUUM INTO` therefore faults the database into
+the page cache and allocates in-memory temp structures; the allocator keeps
+that high-water mark, so RSS steps and stays high. Warming before that step
+would report a one-time cache fill as a leak.
+
+Warm-up excludes the first fill; it does not excuse later growth. The legacy
+`< 20 %` warm→end ratio is not a usable leak gate at smoke-run baselines (a
+single 32 MiB cache fill is 20 % of a 160 MiB baseline), so the runbook uses an
+absolute 32 MiB allowance plus a tail-flatness check instead. See
+[docs/audit/soak.md](../../docs/audit/soak.md#p04-rss-acceptance-gate--revised-and-why)
+for the exact semantics and for the 2026-12-02 evidence.
+
+> **Known implementation gap (as of `e2ef538`).** The warm-up predicate reads
+> `ctx.stats.backups?.count`, but `Stats` exposes `backup_count` (there is no
+> `stats.backups` property). `backupsSeen` is therefore always `0` and only
+> the 180 s fallback fires; the 2026-12-02 rerun confirmed this. Fix the
+> predicate before relying on the two-backup behavior for the 72-hour run.
+
 ## Resumability
 
 State is written atomically to `<jsonl>.state.json` after every sample and at
