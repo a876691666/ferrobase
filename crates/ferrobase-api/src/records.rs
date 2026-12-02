@@ -718,10 +718,6 @@ async fn create(
     // the record fields; the password stays in `data` (so the field validator
     // sees the plain text) while the two virtual fields are only form state.
     let auth_form = take_auth_password_form(&collection, &mut data);
-    // The password stays plain text through the field validation pass (so the
-    // schema reports Go's min/max/bcrypt errors) and is only hashed right
-    // before the write.
-    prepare_auth_values(&collection, &mut data, true);
     // The admin UI always submits `"id": ""` for new records; Go generates
     // an id when the submitted value is missing or blank. The create rule is
     // evaluated against Go's dummy record id (`__temp_id__<random>`) when the
@@ -734,6 +730,26 @@ async fn create(
     if submitted_id.is_none() {
         data.insert("id".to_owned(), json!(generate_id(&collection)));
     }
+    // The auth password/tokenKey preparation goes through the same Record-aware
+    // merge as the internal create: an empty creating record is the base, the
+    // prepared submitted values are loaded on top of it, the auth token key is
+    // initialized and the storage map below is derived from the merged record.
+    // The password stays plain text through the field validation pass (so the
+    // schema reports Go's min/max/bcrypt errors); the submitted password fields
+    // are handed to the post-validation hashing step.
+    let AuthMergeOutcome {
+        record: merged_record,
+        data: merged_data,
+        submitted_passwords,
+        ..
+    } = merge_auth_record(
+        &collection,
+        Record::new(Arc::clone(&collection)),
+        data,
+        None,
+        true,
+    );
+    let mut data = merged_data;
     let record_id = data
         .get("id")
         .and_then(Value::as_str)
@@ -751,11 +767,11 @@ async fn create(
     }
     // PocketBase's `OnRecordCreate` stage: the submitted data has been loaded
     // and prepared (including the generated id) but the create rule and the
-    // field validation have not run yet. The hook sees the submitted record and
-    // a hook error aborts before anything is uploaded or written.
+    // field validation have not run yet. The hook sees the merged record built
+    // above and a hook error aborts before anything is uploaded or written.
     let hook_actor = record_hooks::actor_from_auth(auth.as_ref());
     let hook_context = record_hooks::request_context(auth.as_ref(), Some(&request_info));
-    let mut hook_record = record_hooks::submitted_record(&collection, &data);
+    let mut hook_record = Some(merged_record);
     if let Some(record) = hook_record.as_ref()
         && let Err(error) = record_hooks::trigger_before(
             &app,
@@ -853,8 +869,8 @@ async fn create(
         }
         // Hash only after validation succeeded; a hash error must abort before the
         // write so a plain-text password can never be persisted. Every
-        // `password`-type field is hashed, not just the auth `password` column.
-        let submitted_passwords = submitted_password_fields(&collection, &data);
+        // `password`-type field is hashed, not just the auth `password` column;
+        // the submitted password fields come from the shared auth merge above.
         if let Err(error) = hash_password_fields_before_write(
             &collection,
             &mut data,
@@ -17325,6 +17341,413 @@ mod internal_auth_merge_tests {
         assert!(
             created.get("password").is_none() && created.get("tokenKey").is_none(),
             "auth reads keep hiding password/tokenKey: {created:?}"
+        );
+    }
+}
+
+/// The HTTP record create path's special auth preparation (W23-T4).
+///
+/// `create` used to prepare the auth password/tokenKey state directly on the
+/// `Map<String, Value>` form data (`prepare_auth_values`) and re-scan that map
+/// for the password fields right before the write. Both steps now go through
+/// the same [`merge_auth_record`] path the internal create uses: one empty
+/// creating [`Record`] is the merge base, the prepared submitted values are
+/// loaded on top of it, `tokenKey` is initialized and the storage/hook map is
+/// derived from the merged record. These tests pin the observable auth-create
+/// contract: the password-form validation order, bcrypt hashing, the initial
+/// token key, the superuser verified force and the hook payload.
+#[cfg(test)]
+mod http_create_auth_merge_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    /// Bootstraps a throw-away app in a unique temp directory.
+    async fn test_app() -> App {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrobase-api-records-http-create-auth-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            id
+        ));
+        let config = ferrobase_core::Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap app");
+        app
+    }
+
+    /// A public auth collection (an empty create rule lets guests create).
+    async fn auth_collection(app: &App, name: &str) -> Collection {
+        let mut collection = Collection::new_auth(name);
+        collection.create_rule = Some(String::new());
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save auth collection");
+        collection
+    }
+
+    fn json_post(
+        uri: &str,
+        body: Value,
+        authorization: Option<&str>,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json");
+        if let Some(token) = authorization {
+            builder = builder.header(axum::http::header::AUTHORIZATION, token);
+        }
+        builder
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("json request")
+    }
+
+    async fn send(
+        router: &axum::Router,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> (StatusCode, Value) {
+        use tower::ServiceExt;
+        let response = router.clone().oneshot(request).await.expect("request");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        (
+            status,
+            serde_json::from_slice(&body).expect("response json"),
+        )
+    }
+
+    async fn insert_row(app: &App, collection: &Collection, data: Map<String, Value>) {
+        let statement = insert_statement(collection, &data).expect("insert statement");
+        let values = dbx_bind_values(&statement);
+        let sql = statement.sql;
+        app.db()
+            .with_write(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+            .await
+            .expect("insert row");
+    }
+
+    async fn stored_auth(app: &App, collection: &Collection, id: &str) -> RawAuthColumns {
+        load_raw_auth_columns(app, collection, id)
+            .await
+            .expect("load raw auth columns")
+            .expect("auth row")
+    }
+
+    async fn stored_row(app: &App, collection: &Collection, id: &str) -> Map<String, Value> {
+        let collection = Arc::new(collection.clone());
+        let id = id.to_owned();
+        app.db()
+            .with_conn(move |conn| query_one_by_id(conn, &collection, &id))
+            .await
+            .expect("load stored row")
+            .expect("stored row")
+    }
+
+    async fn count_rows(app: &App, collection: &str) -> i64 {
+        let table = quote_identifier(collection);
+        app.db()
+            .with_conn(move |conn| {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+            })
+            .await
+            .expect("count records")
+    }
+
+    /// Seeds a `_superusers` row whose token key signs the returned JWT,
+    /// bypassing HTTP exactly like `auth::load_record` expects.
+    async fn seed_superuser_token(app: &App, id: &str) -> String {
+        let superusers = app
+            .collection("_superusers")
+            .expect("superusers collection");
+        let token_key = format!("tokenkey_{id}");
+        let mut data = Map::new();
+        data.insert("id".to_owned(), json!(id));
+        data.insert("email".to_owned(), json!(format!("{id}@example.com")));
+        data.insert("emailVisibility".to_owned(), json!(false));
+        data.insert("verified".to_owned(), json!(true));
+        data.insert("tokenKey".to_owned(), json!(token_key.clone()));
+        data.insert("password".to_owned(), json!(""));
+        data.insert("created".to_owned(), json!(now_timestamp()));
+        data.insert("updated".to_owned(), json!(now_timestamp()));
+        insert_row(app, &superusers, data).await;
+
+        let secret = superusers
+            .options
+            .as_auth()
+            .expect("auth options")
+            .auth_token
+            .secret
+            .clone();
+        let claims = ferrobase_auth::jwt::auth_claims(id.to_owned(), superusers.id.clone());
+        ferrobase_auth::jwt::sign_for(
+            claims,
+            &format!("{token_key}{secret}"),
+            Duration::from_secs(3600),
+            ferrobase_auth::now_unix(),
+        )
+        .expect("sign auth token")
+    }
+
+    #[tokio::test]
+    async fn auth_create_missing_password_confirm_wins_over_record_field_errors() {
+        let app = test_app().await;
+        let collection = save_auth_with_required_field(&app, "http_create_auth_required").await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let uri = format!("/api/collections/{}/records", collection.name);
+
+        // The submitted password has no confirmation and the required record
+        // field `nickname` is missing. Go validates the special password form
+        // before the record fields, so only the password error is reported.
+        let (status, body) = send(
+            &router,
+            json_post(
+                &uri,
+                json!({"email": "new@example.com", "password": "newpassword1"}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["message"], "Failed to create record.");
+        assert_eq!(
+            body["data"]["passwordConfirm"]["code"], "validation_required",
+            "unexpected envelope: {body}"
+        );
+        assert!(
+            body["data"].get("password").is_none(),
+            "a submitted password has no field error: {body}"
+        );
+        assert!(
+            body["data"].get("nickname").is_none() && body["data"].get("email").is_none(),
+            "password form errors are reported before record field errors: {body}"
+        );
+
+        // Missing both special auth fields reports both required errors.
+        let (status, body) = send(
+            &router,
+            json_post(&uri, json!({"email": "new@example.com"}), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["message"], "Failed to create record.");
+        assert_eq!(
+            body["data"]["password"]["code"], "validation_required",
+            "unexpected envelope: {body}"
+        );
+        assert_eq!(
+            body["data"]["passwordConfirm"]["code"], "validation_required",
+            "unexpected envelope: {body}"
+        );
+        assert!(
+            body["data"].get("nickname").is_none(),
+            "record field errors stay behind the password form: {body}"
+        );
+        assert_eq!(
+            count_rows(&app, &collection.name).await,
+            0,
+            "a rejected auth create never inserts a row"
+        );
+    }
+
+    async fn save_auth_with_required_field(app: &App, name: &str) -> Collection {
+        let mut collection = Collection::new_auth(name);
+        collection.create_rule = Some(String::new());
+        collection.add_field(Field::text("nickname").with_required(true));
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("save auth collection");
+        collection
+    }
+
+    #[tokio::test]
+    async fn auth_create_hashes_password_and_initializes_token_key() {
+        let app = test_app().await;
+        let collection = auth_collection(&app, "http_create_auth_ok").await;
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+
+        let (status, body) = send(
+            &router,
+            json_post(
+                &format!("/api/collections/{}/records", collection.name),
+                json!({
+                    "email": "created@example.com",
+                    "password": "newpassword1",
+                    "passwordConfirm": "newpassword1",
+                }),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = body["id"].as_str().expect("created id").to_owned();
+        assert!(
+            body.get("email").is_none(),
+            "a guest response keeps the auth email hidden (emailVisibility=false): {body}"
+        );
+        assert_eq!(body["collectionId"], json!(collection.id));
+        assert_eq!(body["collectionName"], json!(collection.name));
+        assert!(
+            body.get("password").is_none() && body.get("tokenKey").is_none(),
+            "auth reads keep hiding password/tokenKey: {body}"
+        );
+
+        let stored = stored_auth(&app, &collection, &id).await;
+        assert_ne!(stored.password, "newpassword1");
+        assert!(
+            stored.password.starts_with("$2"),
+            "the submitted password is bcrypt-hashed"
+        );
+        assert!(ferrobase_auth::password::verify_password(
+            "newpassword1",
+            &stored.password
+        ));
+        assert!(
+            !stored.token_key.is_empty(),
+            "a new auth record gets an initial token key"
+        );
+        assert_eq!(stored.email, "created@example.com");
+    }
+
+    #[tokio::test]
+    async fn superuser_auth_create_forces_verified_and_hashes_the_password() {
+        let app = test_app().await;
+        let superuser = seed_superuser_token(&app, "httpcreatesu0001").await;
+        let app = Arc::new(app);
+        let superusers = app
+            .collection("_superusers")
+            .expect("superusers collection");
+        let router = crate::router(Arc::clone(&app));
+
+        let (status, body) = send(
+            &router,
+            json_post(
+                "/api/collections/_superusers/records",
+                json!({
+                    "email": "forced@example.com",
+                    "password": "newpassword1",
+                    "passwordConfirm": "newpassword1",
+                    "verified": false,
+                }),
+                Some(&superuser),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = body["id"].as_str().expect("created id").to_owned();
+        assert_eq!(
+            body["verified"],
+            json!(true),
+            "superuser records are always verified: {body}"
+        );
+        assert!(
+            body.get("password").is_none() && body.get("tokenKey").is_none(),
+            "auth reads keep hiding password/tokenKey: {body}"
+        );
+
+        let row = stored_row(&app, &superusers, &id).await;
+        assert_eq!(row["verified"], json!(true));
+        let stored = stored_auth(&app, &superusers, &id).await;
+        assert!(
+            stored.password.starts_with("$2"),
+            "the superuser password is bcrypt-hashed"
+        );
+        assert!(ferrobase_auth::password::verify_password(
+            "newpassword1",
+            &stored.password
+        ));
+        assert!(
+            !stored.token_key.is_empty(),
+            "the new superuser gets an initial token key"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_create_hook_payload_sees_the_merged_record() {
+        let mut app = test_app().await;
+        let collection = auth_collection(&app, "http_create_auth_hook").await;
+
+        // (id, email, password, tokenKey, is-create, not-persisted)
+        type Seen = Arc<Mutex<Vec<(String, String, String, String, bool, bool)>>>;
+        let seen: Seen = Arc::default();
+        let captured = Arc::clone(&seen);
+        app.hooks_mut().on_record_create.bind(move |event| {
+            let entry = (
+                event.record.id().to_owned(),
+                event.record.get_str("email"),
+                event.record.get_str("password"),
+                event.record.get_str("tokenKey"),
+                event.action == RecordAction::Create,
+                event.record.original_id().is_empty(),
+            );
+            let captured = Arc::clone(&captured);
+            Box::pin(async move {
+                captured.lock().unwrap().push(entry);
+                Ok(())
+            })
+        });
+
+        let app = Arc::new(app);
+        let router = crate::router(Arc::clone(&app));
+        let (status, body) = send(
+            &router,
+            json_post(
+                &format!("/api/collections/{}/records", collection.name),
+                json!({
+                    "email": "hook@example.com",
+                    "password": "newpassword1",
+                    "passwordConfirm": "newpassword1",
+                }),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = body["id"].as_str().expect("created id").to_owned();
+
+        let (hook_id, email, password, token_key, is_create, not_persisted) = {
+            let events = seen.lock().unwrap();
+            assert_eq!(events.len(), 1, "the create hook runs once");
+            events[0].clone()
+        };
+        assert_eq!(hook_id, id, "the hook sees the generated id");
+        assert_eq!(email, "hook@example.com");
+        assert_eq!(
+            password, "newpassword1",
+            "the before hook sees the plain submitted password"
+        );
+        assert!(
+            !token_key.is_empty(),
+            "the merge initialized tokenKey before the hook"
+        );
+        assert!(is_create);
+        assert!(
+            not_persisted,
+            "the before hook record is not a persisted snapshot"
+        );
+
+        let stored = stored_auth(&app, &collection, &id).await;
+        assert_eq!(
+            token_key, stored.token_key,
+            "the hook token key is the one written"
+        );
+        assert_ne!(
+            password, stored.password,
+            "the plain hook password is not the stored hash"
         );
     }
 }
