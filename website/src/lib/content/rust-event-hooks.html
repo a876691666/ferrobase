@@ -1,16 +1,20 @@
 <h1>Rust Event hooks</h1>
-<p class="lede">Hooks are typed and ordered: handlers run by ascending priority,
-the first error stops the chain, and the default logic is the chain's terminal
-element — call <code>event.next().await?</code> to run it (PocketBase's
-<code>e.Next()</code>), or return without calling it to skip it. Lifecycle
-hooks are synchronous <code>Hook&lt;E&gt;</code>
-values; settings, backup, collection, model, record, request-level record,
-mailer, file and realtime hooks
-are asynchronous <code>AsyncHook&lt;E&gt;</code> values. The plugin ABI is
-version 3.</p>
+<p class="lede">Hooks are declared next to their handler. Put
+<code>#[ferrobase_hook_derive::hook(module = &quot;...&quot;, Slot)]</code> on an
+<code>impl Hook&lt;Event&gt;</code> block, write
+<code>async fn call(&amp;self, ctx: &amp;mut Ctx&lt;'_, Event&gt;) -&gt; Result&lt;()&gt;</code>
+and keep state in <code>self</code>. Declarations are assembled by module with
+<code>Selector</code>; underneath they are the typed, ordered registry:
+handlers run by ascending priority, the first error stops the chain, and the
+default logic is the chain's terminal element — call
+<code>ctx.next().await?</code> (PocketBase's <code>e.Next()</code>) or return
+without it to skip the default. The three lifecycle slots
+(<code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>)
+stay synchronous <code>Hook&lt;E&gt;</code> values; every other slot is an
+asynchronous <code>AsyncHook&lt;E&gt;</code>. The plugin ABI is version 3.</p>
 
 <div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: ABI v3 with 88 triggered hook kinds — every PocketBase runtime hook (RFC 0003).</strong>
-<code>ABI_VERSION</code> is <code>3</code> and <code>HookKind</code> exposes <strong>88</strong> additive kinds: the original 36 (lifecycle, settings, backups, collection, model, record, mailer, file and realtime) plus the 45 hooks added for full PocketBase parity — collection validate/execute/after-* and the collection request family, record validate/execute/enrich/query, the five record mailer flows, the twelve auth hooks, settings list/update and the batch request. <code>HookKind::ALL</code> enumerates them, with <code>name</code>/<code>pb_name</code>/<code>is_tagged</code>; <code>AppHooks</code> has one slot per hook (87) and <code>OnServe</code> stays on <code>ServerBuilder</code>. Record and model hooks fire from the shared
+<code>ABI_VERSION</code> is <code>3</code> and <code>HookKind</code> exposes <strong>88</strong> additive kinds: the original 36 (lifecycle, settings, backups, collection, model, record, mailer, file and realtime) plus the 45 hooks added for full PocketBase parity — collection validate/execute/after-* and the collection request family, record validate/execute/enrich/query, the five record mailer flows, the twelve auth hooks, settings list/update and the batch request. <code>HookKind::ALL</code> enumerates them, with <code>name</code>/<code>pb_name</code>/<code>is_tagged</code>; <code>AppHooks</code> has one slot per runtime hook (88) and <code>OnServe</code> stays on <code>ServerBuilder</code>. Record and model hooks fire from the shared
 record pipeline for <strong>both HTTP create/update/delete and
 <code>RecordService</code></strong>, and the five request-level
 <code>OnRecord*Request</code> hooks have landed: they fire at the start of the
@@ -23,15 +27,374 @@ collection name, <code>_logs</code> rows by the <code>_logs</code> tag;
 collection writes also keep <code>on_collection_*</code>). There is no JavaScript
 <code>pb_hooks</code> interception.</p></div></div>
 
-<h2 id="bind">Bind</h2>
+<h2 id="declaring">Declaring a handler</h2>
+<p>A declarative handler is a type plus an <code>impl Hook&lt;Event&gt;</code>
+block. The attribute sits on the block: it names the module and the slot, and
+the macro leaves the impl untouched while adding a declaration and a stateful
+binder next to it. The <code>Hook</code> here is
+<code>ferrobase_core::hook_ctx::Hook</code>, the async handler trait — not the
+synchronous <code>ferrobase_core::Hook</code> registry type of the same name.</p>
+<pre><code>use ferrobase_core::Error;
+use ferrobase_core::events::RecordEvent;
+use ferrobase_core::hook_ctx::{Ctx, Hook};
+
+fn slugify(title: &amp;str) -&gt; String {
+    title.to_lowercase().replace(&#x27; &#x27;, &quot;-&quot;)
+}
+
+#[derive(Default)]
+struct Slugify;
+
+#[ferrobase_hook_derive::hook(module = &quot;posts&quot;, RecordCreateSuccess, tags = [&quot;posts&quot;], default)]
+impl Hook&lt;RecordEvent&gt; for Slugify {
+    async fn call(&amp;self, ctx: &amp;mut Ctx&lt;&#x27;_, RecordEvent&gt;) -&gt; Result&lt;(), Error&gt; {
+        let title = ctx.event().record.get_str(&quot;title&quot;);
+        ctx.event_mut().record.set(&quot;slug&quot;, slugify(&amp;title));
+        ctx.next().await
+    }
+}</code></pre>
+<p>The block must define <code>call</code>; a block without it is a macro
+error. The signature is the trait's own: <code>async fn</code> on the user
+side, with the future declared by the trait so a handler stays
+<code>Send</code> and can be awaited across threads.</p>
+<p><code>module</code> is required and is a plain string: <code>::</code> is
+the only character with meaning, because it is the boundary
+<code>module_under</code> matches on. It is not derived from
+<code>module_path!()</code>, which expands differently in a library and in a
+test binary — selection would then depend on the build target. The slot is
+exactly one positional argument, a <code>Slot</code> variant such as
+<code>RecordCreateSuccess</code> (the enum lives in
+<code>ferrobase_api::hook_registry</code>), which maps to
+<code>AppHooks::on_record_create_success</code>.</p>
+<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Form</th><th>Required</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>module</code></td><td><code>module = &quot;audit::smtp&quot;</code></td><td>yes</td><td>Grouping name; <code>Selector::module</code> / <code>module_under</code> and <code>install_module</code> / <code>install_module_under</code> match it</td></tr>
+<tr><td>slot</td><td><code>RecordCreateSuccess</code></td><td>yes, exactly one</td><td>The registry slot, one of <code>Slot::ALL</code></td></tr>
+<tr><td><code>tags</code></td><td><code>tags = [&quot;posts&quot;, &quot;docs&quot;]</code></td><td>no</td><td>One tagged binding per tag; omitted means one untagged binding that observes every trigger</td></tr>
+<tr><td><code>priority</code></td><td><code>priority = -10</code></td><td>no</td><td>Default <code>0</code>; lower runs first</td></tr>
+<tr><td><code>default</code></td><td><code>default</code></td><td>no</td><td>Construct with <code>Default::default()</code>; makes the declaration selector-installable</td></tr>
+<tr><td><code>build</code></td><td><code>build = Self::from_app</code></td><td>no</td><td>Construct from <code>&amp;App</code>; mutually exclusive with <code>default</code></td></tr>
+</tbody></table></div>
+<p>Anything else is rejected at compile time: <code>collection = &quot;posts&quot;</code>
+fails with <code>unknown #[hook] argument</code>, followed by the accepted
+argument names. One scope note: the declarative binder targets the
+<code>AsyncHook</code> slots. The three synchronous lifecycle slots
+(<code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>)
+hold synchronous <code>Hook&lt;E&gt;</code> registries and are bound with the
+synchronous <code>bind</code> described under
+<a href="#low-level">the low-level registry</a>.</p>
+
+<h3 id="construction">Construction: <code>default</code>, <code>build</code>, or an instance</h3>
+<p><code>default</code> is the zero-argument case: the macro records an
+installer that calls <code>Default::default()</code> and binds the result.
+<code>build = path</code> is the configured case: the path is a function from
+<code>&amp;App</code> to the handler, and a leading <code>Self</code> is
+rewritten to the concrete type. The two are mutually exclusive — writing both
+is a macro error, not a runtime choice.</p>
+<pre><code>use ferrobase_core::{App, Error};
+use ferrobase_core::events::RecordRequestEvent;
+use ferrobase_core::hook_ctx::{Ctx, Hook};
+
+struct RejectHook {
+    message: String,
+    enabled: bool,
+}
+
+impl RejectHook {
+    fn from_app(app: &amp;App) -&gt; Self {
+        let settings = app.settings();
+        Self {
+            message: settings.meta.app_name.clone(),
+            enabled: settings.smtp.enabled,
+        }
+    }
+}
+
+#[ferrobase_hook_derive::hook(module = &quot;guard&quot;, RecordCreateRequest, tags = [&quot;posts&quot;], build = Self::from_app)]
+impl Hook&lt;RecordRequestEvent&gt; for RejectHook {
+    async fn call(&amp;self, ctx: &amp;mut Ctx&lt;&#x27;_, RecordRequestEvent&gt;) -&gt; Result&lt;(), Error&gt; {
+        if !self.enabled {
+            return Ok(());
+        }
+        Err(Error::api(403, self.message.as_str(), serde_json::json!({})))
+    }
+}</code></pre>
+<p><code>build</code> needs the app to construct the handler, so it installs
+through an entry point that holds <code>&amp;mut App</code>: the six
+<code>AppInstallExt</code> methods and <code>InstallCtx::install</code>. The
+hooks-only free function <code>install(&amp;mut AppHooks, ..)</code> cannot see
+it and skips it silently.</p>
+<p>A handler with business state has no meaningful <code>Default</code>, so a
+declaration can carry neither flag. It still compiles and still emits its
+declaration constant, but <strong>no assembly entry point will bind it</strong>
+— <code>install_all()</code> and <code>install_hooks(..)</code> both skip it
+without a warning. Bind it explicitly through the generated
+<code>&lt;type&gt;_with_instance_&lt;slot&gt;</code> function, which takes the
+registry and the instance:</p>
+<pre><code>use tokio::sync::mpsc::UnboundedSender;
+
+use ferrobase_core::Error;
+use ferrobase_core::events::RecordEvent;
+use ferrobase_core::hook_ctx::{Ctx, Hook};
+
+struct AuditSink {
+    sink: UnboundedSender&lt;String&gt;,
+}
+
+#[ferrobase_hook_derive::hook(module = &quot;audit&quot;, RecordCreateSuccess, tags = [&quot;posts&quot;])]
+impl Hook&lt;RecordEvent&gt; for AuditSink {
+    async fn call(&amp;self, ctx: &amp;mut Ctx&lt;&#x27;_, RecordEvent&gt;) -&gt; Result&lt;(), Error&gt; {
+        self.sink.send(ctx.event().record.id().to_owned()).ok();
+        ctx.next().await
+    }
+}
+
+fn bind_audit_sink(hooks: &amp;mut ferrobase_core::AppHooks, sink: UnboundedSender&lt;String&gt;) {
+    audit_sink_with_instance_record_create_success(hooks, AuditSink { sink });
+}</code></pre>
+<p>The generated names are mechanical. For type <code>AuditSink</code> and
+slot <code>RecordCreateSuccess</code> the declaration constant is
+<code>AUDIT_SINK_RECORD_CREATE_SUCCESS_DECL</code> and the binder is
+<code>audit_sink_with_instance_record_create_success</code>. The binder keeps
+the tags and priority written on the attribute.</p>
+
+<h2 id="assembly">Assembly: <code>Selector</code> and entry points</h2>
+<p>Assembly decides which declarations reach which app. Both entry-point
+families run the same <code>Selector</code> over the same declarations; they
+differ only in <em>discovery</em> — an explicit slice you pass in, or the
+process-wide <code>inventory</code> of linked declarations.</p>
+<pre><code>use ferrobase_core::{App, Config};
+use ferrobase_api::hook_registry::{AppInstallExt, Selector};
+
+let mut app = App::new(Config::new(
+    std::env::temp_dir().join(&quot;ferrobase-audit&quot;),
+    &quot;127.0.0.1:0&quot;.parse().expect(&quot;address&quot;),
+    true,
+));
+
+// AUDIT_HOOK_RECORD_CREATE_SUCCESS_DECL is the const the attribute generated.
+let decls = [&amp;AUDIT_HOOK_RECORD_CREATE_SUCCESS_DECL];
+
+// Explicit: only these declarations, filtered by the selector.
+let report = app.install_hooks(&amp;decls, &amp;Selector::module_under(&quot;audit&quot;));
+let report = app.install_hooks_module(&quot;audit::smtp&quot;, &amp;decls);
+let report = app.install_hooks_module_under(&quot;audit&quot;, &amp;decls);
+
+// Argument-free: every #[hook] declaration linked into this binary.
+let report = app.install_all();
+let report = app.install_module(&quot;audit::smtp&quot;);
+let report = app.install_module_under(&quot;audit&quot;);</code></pre>
+<p><code>AppInstallExt</code> is implemented for <code>App</code> and for
+<code>&amp;mut App</code>, so both <code>app.install_all()</code> and
+<code>(&amp;mut app).install_all()</code> work. <code>App::new</code> does not
+install anything by itself, and installing twice binds twice; call the
+installer once. Do it before <code>bootstrap()</code> if you declare a slot
+that fires during bootstrap, such as <code>SettingsReload</code>.</p>
+
+<h3 id="selector">Selector</h3>
+<p>A selector is a conjunction over the dimensions it constrains, and the
+values inside one dimension are alternatives. An unset dimension does not
+filter.</p>
+<div class="table-wrap"><table><thead><tr><th>Constructor</th><th>Matches</th></tr></thead><tbody>
+<tr><td><code>Selector::all()</code></td><td>every declaration</td></tr>
+<tr><td><code>Selector::module(name)</code></td><td>the module equal to <code>name</code></td></tr>
+<tr><td><code>Selector::module_under(prefix)</code></td><td><code>prefix</code> and its <code>::</code> descendants; <code>audit</code> does not match <code>auditx</code></td></tr>
+<tr><td><code>Selector::id(name)</code></td><td>every declaration of one handler type — all slots of a stacked impl</td></tr>
+<tr><td><code>Selector::slot(Slot::RecordCreate)</code></td><td>one slot</td></tr>
+<tr><td><code>Selector::tag(&quot;posts&quot;)</code></td><td>declarations carrying that tag</td></tr>
+<tr><td><code>Selector::none()</code></td><td>nothing; the identity of <code>or</code> and the annihilator of <code>and</code></td></tr>
+</tbody></table></div>
+<p><code>and</code> and <code>or</code> combine two selectors.
+<code>Selector::module(&quot;audit&quot;).or_module(&quot;billing&quot;)</code> and
+<code>Selector::module(&quot;audit&quot;).or(Selector::module(&quot;billing&quot;))</code>
+both accept either module. But
+<code>Selector::module(&quot;audit&quot;).or(Selector::tag(&quot;posts&quot;))</code>
+still means “in <code>audit</code> <em>and</em> tagged <code>posts</code>”,
+because a declaration must satisfy every dimension a selector constrains; to
+mean “audit or posts”, install twice with two selectors.</p>
+<p>Why two families? <code>install_all()</code> enumerates every
+<code>#[hook]</code> linked into the executable. That is right for an
+application <code>main</code>, where the binary is the application. It is
+wrong in a test binary: every scenario in that binary links its declarations
+into the same executable, so <code>install_all()</code> would also bind the
+other scenarios' handlers into your app. Tests therefore name the declarations
+they mean and pass an explicit <code>Selector</code>.</p>
+
+<h3 id="install-ctx">Hooks and routes together</h3>
+<p><code>InstallCtx</code> accumulates hook and route installation for one
+module, so a module ships its handlers and its routes through one object and
+gets two reports:</p>
+<pre><code>use std::sync::Arc;
+
+use ferrobase_api::hook_registry::{InstallCtx, Selector};
+use ferrobase_api::server::ServerBuilder;
+use ferrobase_core::{App, Config};
+
+// `builder` owns its own App; InstallCtx borrows a different &amp;mut App.
+let mut app = App::new(Config::new(
+    std::env::temp_dir().join(&quot;ferrobase-billing&quot;),
+    &quot;127.0.0.1:0&quot;.parse().expect(&quot;address&quot;),
+    true,
+));
+let mut builder = ServerBuilder::new(Arc::new(App::new(Config::new(
+    std::env::temp_dir().join(&quot;ferrobase-billing-server&quot;),
+    &quot;127.0.0.1:0&quot;.parse().expect(&quot;address&quot;),
+    true,
+))));
+
+let mut ctx = InstallCtx::new(&amp;mut app);
+// `decls` is the explicit slice from the previous example.
+let hook_count = ctx.install(&amp;decls, &amp;Selector::module(&quot;billing&quot;));
+let route_count = ctx.install_routes(
+    &amp;mut builder,
+    BillingRoutes::routes(),
+    &amp;Selector::module(&quot;billing&quot;),
+);
+let (hook_report, route_report) = ctx.finish_routes();</code></pre>
+<p><code>InstallCtx::install</code> goes through
+<code>install_with_app</code>, so a <code>build =</code> declaration installs
+here too. Without routes, <code>ctx.finish()</code> returns the hook report.
+<code>BillingRoutes::routes()</code> is whatever a <code>#[controller]</code>
+generated; routes are covered on the routing page.</p>
+
+<h3 id="install-report">InstallReport</h3>
+<p>Every install call returns an <code>InstallReport</code> and also logs it
+through <code>log_diagnostics()</code>: one INFO line per installed
+declaration and one WARN per conflict. The report exposes
+<code>installed</code> (id, module, slot, tags and priority per entry),
+<code>installed_ids()</code>, <code>conflicts</code>,
+<code>diagnostic_lines()</code> and <code>is_empty()</code>. A conflict is a
+pair on the same slot with the same tags: equal priorities mean undefined
+order, while different priorities in different modules are reported as
+cross-module interference. Tests assert on the report instead of parsing
+logs.</p>
+
+<h2 id="ctx">Ctx: what a handler receives</h2>
+<p><code>Ctx</code> is one façade over the event plus the infrastructure the
+handler needs, so the signature never grows a parameter and no downcast is
+involved.</p>
+<div class="table-wrap"><table><thead><tr><th>Call</th><th>Gives you</th><th>Notes</th></tr></thead><tbody>
+<tr><td><code>ctx.event()</code></td><td><code>&amp;E</code></td><td>Event fields are public</td></tr>
+<tr><td><code>ctx.event_mut()</code></td><td><code>&amp;mut E</code></td><td>A mutation reaches the write only on a slot that fires before the write</td></tr>
+<tr><td><code>ctx.app()</code></td><td><code>Result&lt;Arc&lt;App&gt;, Error&gt;</code></td><td>No app handle is <code>Error::Hook</code>; it never panics</td></tr>
+<tr><td><code>ctx.has_app()</code></td><td><code>bool</code></td><td>For the silent-stop branch: <code>if !ctx.has_app() { return Ok(()); }</code></td></tr>
+<tr><td><code>ctx.db()</code></td><td><code>Result&lt;&amp;Database, Error&gt;</code></td><td>SQL runs inside <code>with_write(..)</code> / <code>with_conn(..)</code></td></tr>
+<tr><td><code>ctx.settings()</code></td><td><code>Result&lt;Arc&lt;Settings&gt;, Error&gt;</code></td><td>A snapshot; holding it across an <code>await</code> is free</td></tr>
+<tr><td><code>ctx.logger()</code></td><td><code>HookLogger</code></td><td><code>info</code> / <code>warn</code> / <code>error</code> / <code>debug</code>, each stamping <code>module</code>, <code>slot</code> and <code>handler</code></td></tr>
+<tr><td><code>ctx.origin()</code></td><td><code>HookOrigin</code></td><td>The same three fields as data; a hand-built context reports <code>&quot;-&quot;</code> for each</td></tr>
+<tr><td><code>ctx.next()</code></td><td>future resolving to <code>Result&lt;()&gt;</code></td><td>Drives the rest of the chain exactly once; a second call is a documented no-op</td></tr>
+</tbody></table></div>
+<pre><code>use ferrobase_core::Error;
+use ferrobase_core::events::RecordEvent;
+use ferrobase_core::hook_ctx::{Ctx, Hook};
+
+#[derive(Default)]
+struct AuditHook;
+
+#[ferrobase_hook_derive::hook(module = &quot;audit&quot;, RecordCreateSuccess, tags = [&quot;posts&quot;], default)]
+impl Hook&lt;RecordEvent&gt; for AuditHook {
+    async fn call(&amp;self, ctx: &amp;mut Ctx&lt;&#x27;_, RecordEvent&gt;) -&gt; Result&lt;(), Error&gt; {
+        let id = ctx.event().record.id().to_owned();
+
+        // Every record carries module/slot/handler; no fields to repeat.
+        ctx.logger().info(format!(&quot;created {id}&quot;));
+
+        // db() is &amp;Database: the SQL runs inside the closure.
+        let row_id = id.clone();
+        ctx.db()?
+            .with_write(move |conn| {
+                conn.execute(
+                    &quot;INSERT INTO `auditlog` (`id`) VALUES (?1)&quot;,
+                    [row_id.as_str()],
+                )
+                .map(|_| ())
+            })
+            .await?;
+
+        ctx.next().await
+    }
+}</code></pre>
+<p><code>ctx.event_mut()</code> is only useful before the default write: on
+the before / validate / execute slots the mutation is what the pipeline
+writes, while a <code>*Success</code> slot fires after the write, so changing
+the event there changes neither the row nor the response. The chain is driven
+explicitly — returning <code>Ok(())</code> without <code>next()</code> skips
+the default, and an <code>Err</code> stops the chain.</p>
+
+<h2 id="multi-slot">One handler, several slots</h2>
+<p>Several <code>#[hook]</code> attributes may sit on one impl. Each emits its
+own declaration, and all of them share the handler instance and its state:</p>
+<pre><code>use ferrobase_core::{App, Error};
+use ferrobase_core::events::RecordEvent;
+use ferrobase_core::hook_ctx::{Ctx, Hook};
+
+async fn recompute_bonus(app: &amp;App, user: &amp;str) -&gt; Result&lt;(), Error&gt; {
+    app.execute(
+        &quot;UPDATE `users`
+            SET `bonus_instances` = (
+                SELECT COALESCE(SUM(`amount`), 0) FROM `bonus_grants` WHERE `user` = ?1
+            )
+          WHERE `id` = ?1&quot;,
+        [user],
+    )
+    .await?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct BonusChanged;
+
+#[ferrobase_hook_derive::hook(module = &quot;bonus&quot;, RecordCreateSuccess, tags = [&quot;bonus_grants&quot;], default)]
+#[ferrobase_hook_derive::hook(module = &quot;bonus&quot;, RecordUpdateSuccess, tags = [&quot;bonus_grants&quot;], default)]
+#[ferrobase_hook_derive::hook(module = &quot;bonus&quot;, RecordDeleteSuccess, tags = [&quot;bonus_grants&quot;], default)]
+impl Hook&lt;RecordEvent&gt; for BonusChanged {
+    async fn call(&amp;self, ctx: &amp;mut Ctx&lt;&#x27;_, RecordEvent&gt;) -&gt; Result&lt;(), Error&gt; {
+        let user = ctx.event().record.get_str(&quot;user&quot;);
+        let app = ctx.app()?;
+        recompute_bonus(&amp;app, &amp;user).await?;
+        ctx.next().await
+    }
+}</code></pre>
+<p>Stacking works because one <code>impl</code> block is one trait instance,
+so every slot on it must share the same event type — here all three are
+<code>RecordEvent</code>. A slot with a different event type needs its own
+<code>impl</code> block for that trait. Two impls for the same type are fine
+as long as they implement different trait instances; implementing the same
+trait twice for one type collides (E0119).</p>
+<p>Stacked declarations share <code>id = stringify!(Type)</code> — <code>id</code>
+names the handler, not the declaration. So
+<code>Selector::id(&quot;BonusChanged&quot;)</code> selects every slot of this
+handler at once; combine it with <code>Selector::slot(..)</code> to narrow to
+one. Each attribute still generates its own
+<code>BONUS_CHANGED_&lt;SLOT&gt;_DECL</code> constant.</p>
+
+<h2 id="low-level">The low-level registry</h2>
+<p>The declarative layer is a façade: it binds ordinary handlers into the same
+<code>AsyncHook&lt;E&gt;</code> lists described here, so priority, tags and
+error propagation are identical on both surfaces. Reach for the registry
+directly when a handler is not a static declaration:</p>
+<ul>
+  <li><strong>Dynamic binding.</strong> <code>Plugin::register</code> receives
+  <code>&amp;mut App</code>, which is exactly what <code>bind</code> needs; a
+  plugin that computes its handler set at registration time binds it there.</li>
+  <li><strong>Runtime removal.</strong> Keep the <code>HandlerId</code>
+  returned by the bind call and call <code>unbind</code> later — a feature
+  switch or a policy that is reloaded.</li>
+  <li><strong>One-off closures.</strong> A test fixture or helper that already
+  holds <code>&amp;mut AppHooks</code> and has no module metadata worth
+  declaring.</li>
+</ul>
+<p>A bound closure carries no <code>module</code>, <code>slot</code> or
+declaration <code>id</code>, so no <code>Selector</code> can see it and no
+<code>InstallReport</code> can list it. That metadata is the reason to prefer
+<code>#[hook]</code> for anything static.</p>
 <p>A synchronous <code>Hook&lt;E&gt;</code> owns a list of
 <code>Handler&lt;E&gt;</code> values: an optional tag, an <code>i32</code>
 priority and a body typed as
 <code>Arc&lt;dyn Fn(&amp;mut E) -&gt; Result&lt;()&gt; + Send + Sync&gt;</code>.
 An <code>AsyncHook&lt;E&gt;</code> has the same shape, but the body returns a
 boxed future (<code>Pin&lt;Box&lt;dyn Future&lt;Output = Result&lt;()&gt;&gt; +
-Send&gt;&gt;</code>) so it can await database, storage or mailer work. Both expose
-two registration methods:</p>
+Send&gt;&gt;</code>) so it can await database, storage or mailer work. Both
+expose two registration methods:</p>
 <div class="table-wrap"><table><thead><tr><th>Method</th><th>Tag</th><th>Priority</th></tr></thead><tbody><tr><td><code>bind(func)</code></td><td><code>None</code> (runs for every trigger)</td><td><code>0</code></td></tr><tr><td><code>bind_tagged(tag, priority, func)</code></td><td><code>Some(tag)</code></td><td>the supplied value</td></tr></tbody></table></div>
 <pre><code>use ferrobase_core::{App, Plugin, Result};
 
@@ -62,15 +425,31 @@ impl Plugin for AuditPlugin {
         Ok(())
     }
 }</code></pre>
-<p>There is no unbind, clear or &quot;bind once&quot; method, and
-<code>len()</code> / <code>is_empty()</code> are the only inspection helpers.
-Because registration needs <code>&amp;mut App</code>, handlers are practically
-bound from <code>Plugin::register</code>; binding from inside a handler would
-need a separately owned hook, which core never triggers. Handler bodies are
-shared through an <code>Arc</code>, so registration is cheap, but a bound hook
-is neither <code>Clone</code> nor removable from <code>AppHooks</code>.</p>
+<p>Registration is not a one-way door. Every bind call returns a
+<code>HandlerId</code>; <code>unbind(id) -&gt; bool</code> removes that handler
+and returns <code>false</code> when the id is already gone,
+<code>clear()</code> drops all of them, and <code>handlers()</code> iterates
+the registered entries in registration order — not trigger order, which
+priority decides. Ids are never reused, not even after <code>clear()</code>, so
+a stale id cannot remove a later handler. <code>len()</code> and
+<code>is_empty()</code> are the counting helpers.</p>
+<p><code>bind</code> is the untagged, default-priority shorthand:
+<code>PRIORITY_DEFAULT</code> is <code>0</code>, and <code>bind</code> takes no
+priority argument. To give an untagged handler a priority on an
+<code>AsyncHook</code>, build a PocketBase-shaped <code>Handler</code> and pass
+it to <code>bind_handler</code> (the async registry's PocketBase-shaped bind):
+<code>Handler::with_priority(i32)</code> sets the priority and
+<code>Handler::with_id(..)</code> makes a later bind with the same id replace
+the handler in place. <code>bind_tagged(tag, priority, func)</code> takes the
+priority directly. Handler bodies are shared through an <code>Arc</code>, so
+binding is cheap, and the registry clones shallowly — a clone shares the
+handler bodies.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Legacy.</strong> The older <code>#[on_record_create]</code>-style attributes and <code>ferrobase_api::decl::install_all</code> submit to a different inventory (<code>HookRegistration</code>) and are not part of this declarative surface. They still compile and run, but new code should use <code>#[hook]</code>; a binary that mixes both styles has to call both installers, because neither inventory implies the other.</p></div></div>
 
 <h2 id="trigger">Trigger</h2>
+<p>Declarative handlers are ordinary entries in these lists: <code>#[hook]</code>
+binds through <code>bind_handler</code>, or one <code>bind_tagged</code> per
+tag, so the ordering and tag rules here apply unchanged to both surfaces.</p>
 <p><code>trigger</code> copies the handler references, sorts them stably by
 priority and calls each body with the same <code>&amp;mut E</code>.
 <code>trigger_tagged</code> first drops handlers whose tag is set and differs
@@ -84,9 +463,12 @@ app.hooks().on_collection_update.trigger_tagged(&quot;posts&quot;, &amp;mut even
 <p>Both take <code>&amp;self</code>, so triggering does not lock the registry
 and a handler cannot add another handler mid-chain. The event is mutated in
 place: a later handler observes every change an earlier one made.</p>
-<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Tags only filter where core triggers with a tag.</strong> Collection and record hooks are triggered with the collection name, so <code>bind_tagged("posts", ..)</code> matches those events only for <code>posts</code>. <code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>, <code>SettingsReload</code>, <code>BackupCreate</code>, <code>BackupRestore</code>, <code>MailerSend</code>, <code>FileDownload</code>, <code>FileToken</code> and the three <code>Realtime*</code> kinds call plain <code>trigger</code>, which ignores tags: a <code>bind_tagged</code> handler on those hooks runs at every trigger.</p></div></div>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Tags only filter where core triggers with a tag.</strong> Collection and record hooks are triggered with the collection name, so <code>bind_tagged("posts", ..)</code> — or a declaration with <code>tags = ["posts"]</code> — matches those events only for <code>posts</code>. <code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>, <code>SettingsReload</code>, <code>BackupCreate</code>, <code>BackupRestore</code>, <code>MailerSend</code>, <code>FileDownload</code>, <code>FileToken</code> and the three <code>Realtime*</code> kinds call plain <code>trigger</code>, which ignores tags: a <code>bind_tagged</code> handler on those hooks runs at every trigger.</p></div></div>
 
 <h2 id="apphooks">AppHooks</h2>
+<p>Every field below is one slot, addressable through the matching
+<code>Slot</code> variant; the first three are the synchronous lifecycle
+registries, the rest are asynchronous.</p>
 <pre><code>pub struct AppHooks {
     pub on_bootstrap: Hook&lt;BootstrapEvent&gt;,
     pub on_bootstrap_clear: Hook&lt;BootstrapEvent&gt;,
@@ -131,7 +513,8 @@ place: a later handler observes every change an earlier one made.</p>
     pub on_realtime_message: AsyncHook&lt;RealtimeMessageEvent&gt;,
 }</code></pre>
 <p>The block above shows the original slots; <code>AppHooks</code> now has
-<strong>87</strong> slots (the full list is <code>HookKind::ALL</code> and
+<strong>88</strong> slots (the full list is <code>HookKind::ALL</code>, which
+also carries the host-only <code>Serve</code>, and
 <code>docs/generated/hooks.md</code>). The families added for full PocketBase
 parity: <code>on_collection_validate</code>,
 <code>on_collection_{create,update,delete}_execute</code>,
@@ -344,15 +727,19 @@ pub struct RecordRequestVerificationRequestEvent { /* identity, record, … */ }
 // … 12 structs total; only the fields listed for the flow are honored
 // (see the AuthFlow matrix in the rustdoc and docs/generated/hooks.md)</code></pre>
 <p>Every payload carries <code>app: Option&lt;AppHandle&gt;</code> — PocketBase's
-<code>e.App</code>. Call <code>event.app()?</code> to upgrade it in one step and you
-have the live <code>Arc&lt;App&gt;</code> (settings, collections, db, mailer,
-transactions via <code>App::transaction</code>). The handle is installed by the
-router and the server lifecycle; an app bootstrapped directly in a unit test has
-<code>None</code> until something installs it.
+<code>e.App</code>. In a declarative handler <code>ctx.app()?</code> upgrades it
+in one step and you have the live <code>Arc&lt;App&gt;</code> (settings,
+collections, db, mailer, transactions via <code>App::transaction</code>). On
+the low-level path the event's <code>app()</code> returns an
+<code>Option</code>, and <code>try_app()?</code> is its <code>Result</code>
+twin. The handle is installed by the router and the server lifecycle; an app
+bootstrapped directly in a unit test has <code>None</code> until something
+installs it.</p>
 
-<p>Request hooks answer, run or skip the default in one call each:
-<code>event.set_json(StatusCode::OK, &amp;value)?</code>,
-<code>event.set_text(...)</code>, <code>set_html</code>, <code>set_xml</code>,
+<p>Request hooks answer, run or skip the default in one call each — reached
+through <code>ctx.event_mut()</code> in a declarative handler:
+<code>set_json(StatusCode::OK, &amp;value)?</code>,
+<code>set_text(...)</code>, <code>set_html</code>, <code>set_xml</code>,
 <code>set_blob</code>, <code>set_stream</code>, <code>set_file</code>,
 <code>set_no_content</code> and <code>set_redirect</code> write the override
 response (PocketBase's <code>router.Event</code> helpers). <code>set_file</code>
@@ -364,14 +751,14 @@ a documented extension); <code>set_stream</code> takes a <code>StreamBody</code>
 stream directly.<br><br>
 <code>request().remote_ip()</code> is the connection address (IPv6 expanded, no
 forwarded header); <code>request().real_ip(&amp;settings.trusted_proxy)</code> —
-also exposed as <code>event.real_ip()</code> — resolves the configured trusted-proxy
+also exposed as the event method <code>real_ip()</code> — resolves the configured trusted-proxy
 headers, and <code>find_uploaded_files(field)</code> selects the uploads of one
 multipart field. Then
-<code>event.next().await?</code> runs the default logic and the rest of the
+<code>ctx.next().await?</code> runs the default logic and the rest of the
 chain; returning without it skips the default — the endpoint answers
 <code>200</code> with an empty body and no write, exactly like Go's handler that
 returns without calling <code>e.Next()</code>. The response slot wins over both.
-<code>event.request()</code> exposes the HTTP request snapshot (method, path,
+<code>ctx.event().request()</code> exposes the HTTP request snapshot (method, path,
 query, headers, cookies, remote IP, body, <code>json&lt;T&gt;()</code>, staged
 uploads, plus a shared key/value bag). Query hooks add
 <code>and_where</code>/<code>or_where</code>/<code>set_page</code>/<code>set_per_page</code>
@@ -383,7 +770,9 @@ payloads without one (lifecycle, settings model, backup) still expect you to
 capture what you need while registering, where the app is available and
 the schema is already loaded. <code>RecordEvent</code> carries the
 <code>Record</code> itself, and <code>SettingsEvent</code> carries both
-<code>Arc</code> snapshots:</p>
+<code>Arc</code> snapshots. The lifecycle example below is a synchronous
+<code>Hook&lt;E&gt;</code>, so it uses the low-level <code>bind</code>; the
+declarative <code>#[hook]</code> surface covers the asynchronous slots.</p>
 <pre><code>fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;()&gt; {
     let collections = app.collections(); // point-in-time snapshot
     app.hooks_mut().on_bootstrap.bind(move |_event| {
@@ -452,8 +841,9 @@ the schema is already loaded. <code>RecordEvent</code> carries the
   <code>crates/ferrobase-core/tests/other_model_pipeline.rs</code> cover the
   generic pipeline below.</li>
   <li><strong>Tags:</strong> collection, model and record hooks are triggered
-  with the collection/table name, so <code>bind_tagged("posts", ..)</code>
-  observes only that collection and untagged handlers observe all of them.</li>
+  with the collection/table name, so <code>bind_tagged("posts", ..)</code> — or
+  a declaration with <code>tags = ["posts"]</code> — observes only that
+  collection, and untagged handlers observe all of them.</li>
   <li><strong>Use the API facade:</strong> the record/model
   event types and <code>RecordService</code> live in <code>ferrobase-core</code>
   / <code>ferrobase-api</code>; <code>ferrobase_api::plugin_api</code>
@@ -521,11 +911,11 @@ already known (<code>None</code> for create and list), the authenticated
 <code>at</code>. Handlers are tagged by collection name like the pipeline
 hooks. A handler error aborts before any body/query/row work and maps to
 PocketBase's generic <code>400</code> envelope. A handler may also take over
-the response entirely: <code>event.set_response(Response)</code> short-circuits
-the default handler (no row write, no token, no serialization) and returns that
-response — Go's <code>e.Written()</code> precedence. The request hooks are
-HTTP-only; <code>RecordService</code> calls fire the pipeline hooks, not the
-request hooks. Nine tests in
+the response entirely: <code>ctx.event_mut().set_response(Response)</code>
+short-circuits the default handler (no row write, no token, no serialization)
+and returns that response — Go's <code>e.Written()</code> precedence. The
+request hooks are HTTP-only; <code>RecordService</code> calls fire the pipeline
+hooks, not the request hooks. Nine tests in
 <code>crates/ferrobase-api/tests/request_hooks.rs</code> cover ordering,
 per-operation aborts, tags and the interaction with the pipeline hooks.</p>
 
@@ -536,7 +926,7 @@ per-operation aborts, tags and the interaction with the pipeline hooks.</p>
   login-alert mails and for <code>/api/settings/test/email</code>. It fires
   <code>on_mailer_send</code> once with the fully rendered message, then sends
   whatever the last handler left in the event. An error aborts before transport
-  I/O, and a handler that does not call <code>event.next().await?</code>
+  I/O, and a handler that does not call <code>ctx.next().await?</code>
   suppresses the default transport (the same effect as
   <code>skip_send = true</code>), so a plugin can rewrite, veto or replace a
   send without touching SMTP.</li>
@@ -566,26 +956,34 @@ per-operation aborts, tags and the interaction with the pipeline hooks.</p>
   <li>An <code>Err</code> from <code>on_bootstrap</code> stops the remaining handlers and fails <code>bootstrap</code>, so the server does not start.</li>
   <li>An <code>Err</code> from <code>on_terminate</code> stops the remaining handlers; <code>shutdown</code> logs a warning and continues closing the app.</li>
   <li>Record/model before, validate and execute hooks, mailer send, file download/token, realtime connect/subscribe/message and the collection/settings paths are the async places where an error changes the observable result; collection, backup, settings and record/model success/error hook errors are logged where the write already happened.</li>
-  <li>Handlers form a chain: registered handlers first (by priority), then the default logic as the terminal element. <code>event.next().await?</code> runs the remainder once; returning <code>Ok(())</code> without it skips the default, returning <code>Err</code> stops the chain. Mutate before <code>next()</code> to affect the default write; after it, the write already happened.</li>
+  <li>Handlers form a chain: registered handlers first (by priority), then the default logic as the terminal element. <code>ctx.next().await?</code> runs the remainder once; returning <code>Ok(())</code> without it skips the default, returning <code>Err</code> stops the chain. Mutate before <code>next()</code> to affect the default write; after it, the write already happened.</li>
 </ul>
-<p>Concretely, handlers registered at priority <code>10</code>, then
-<code>-5</code>, then <code>0</code> through <code>bind</code> execute as
+<p>Concretely, a declaration with <code>priority = 10</code>, one with
+<code>-5</code> and one at the default <code>0</code> execute as
 <code>-5</code>, <code>0</code>, <code>10</code>; two handlers with the same
-priority keep the order in which they were added, which is what the hook unit
-tests assert.</p>
+priority keep the order in which they were declared (or bound), which is what
+the hook unit tests assert.</p>
 
 <h2 id="errors">Errors</h2>
-<p>Hook bodies return <code>ferrobase_core::Result&lt;()&gt;</code>. For a
+<p>Hook bodies return <code>Result&lt;(), Error&gt;</code>
+(<code>ferrobase_core::Result&lt;()&gt;</code> is the same type). For a
 message-only failure use <code>ferrobase_core::hooks::hook_error(msg)</code>,
 which builds <code>Error::Hook(msg)</code>; the error value is returned
 unchanged to whoever triggered the hook.</p>
-<pre><code>app.hooks_mut().on_bootstrap.bind(|_event| {
-    Err(ferrobase_core::hooks::hook_error(&quot;bootstrap rejected&quot;))
-});</code></pre>
-<p>Ferrobase does not wrap, retry or aggregate handler errors, and it does not
-catch panics: a panicking handler unwinds through <code>bootstrap</code> or
-<code>shutdown</code>. Keep handlers total and convert fallible work into
-explicit <code>Err</code> values.</p>
+<pre><code>#[ferrobase_hook_derive::hook(module = &quot;guard&quot;, RecordCreate, tags = [&quot;posts&quot;], default)]
+impl Hook&lt;RecordEvent&gt; for RequireTitle {
+    async fn call(&amp;self, ctx: &amp;mut Ctx&lt;&#x27;_, RecordEvent&gt;) -&gt; Result&lt;(), Error&gt; {
+        if ctx.event().record.get_str(&quot;title&quot;).trim().is_empty() {
+            return Err(ferrobase_core::hooks::hook_error(&quot;title is required&quot;));
+        }
+        ctx.next().await
+    }
+}</code></pre>
+<p>A before-hook error such as the <code>RecordCreate</code> one above aborts
+before the write, so the save does not happen. Ferrobase does not wrap, retry
+or aggregate handler errors, and it does not catch panics: a panicking handler
+unwinds through <code>bootstrap</code> or <code>shutdown</code>. Keep handlers
+total and convert fallible work into explicit <code>Err</code> values.</p>
 
 <h2 id="limits">Limits</h2>
 <ul>
@@ -609,6 +1007,10 @@ explicit <code>Err</code> values.</p>
   <li><strong>Declared kinds:</strong> <code>HookKind</code> lists every kind
   the core actually triggers (88, additive; <code>ABI_VERSION</code> stays 3);
   there is no cron hook kind and no generic response-query kind.</li>
-  <li><strong>Registry operations:</strong> no unbind, no once-only binding, no
-  named priority constants, no tag registry.</li>
+  <li><strong>Registry operations:</strong> <code>unbind</code>,
+  <code>clear</code> and <code>handlers</code> exist (see
+  <a href="#low-level">the low-level registry</a>); there is no once-only
+  binding and no tag registry — a tag is a plain string compared at trigger
+  time, and <code>PRIORITY_DEFAULT</code> / <code>PRIORITY_SYSTEM</code> are
+  the only named priorities.</li>
 </ul>

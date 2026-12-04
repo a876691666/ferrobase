@@ -7,22 +7,35 @@ and runs in-process with no interpreter between your code and the server.</p>
 <code>name</code> and an optional <code>register</code> step. Both methods are
 synchronous, and the trait requires <code>Send + Sync</code> because the
 registration is kept for the process lifetime.</p>
-<pre><code>use ferrobase_core::{App, Plugin, Result};
+<pre><code>use ferrobase_api::hook_registry::AppInstallExt;
+use ferrobase_core::events::RecordEvent;
+use ferrobase_core::hook_ctx::{Ctx, Hook};
+use ferrobase_core::{App, Plugin, Result};
+use ferrobase_hook_derive::hook;
 
-pub struct TenantScope;
+#[derive(Default)]
+pub struct Slugify;
 
-impl Plugin for TenantScope {
+#[hook(module = &quot;slugify&quot;, RecordCreate, tags = [&quot;posts&quot;], default)]
+impl Hook&lt;RecordEvent&gt; for Slugify {
+    async fn call(&amp;self, ctx: &amp;mut Ctx&lt;&#x27;_, RecordEvent&gt;) -&gt; Result&lt;()&gt; {
+        let title = ctx.event().record.get_str(&quot;title&quot;);
+        ctx.event_mut()
+            .record
+            .set(&quot;slug&quot;, title.to_lowercase().replace(&#x27; &#x27;, &quot;-&quot;));
+        ctx.next().await
+    }
+}
+
+impl Plugin for Slugify {
     fn name(&amp;self) -&gt; &amp;&#x27;static str {
-        &quot;tenant-scope&quot;
+        &quot;slugify&quot;
     }
 
     fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;()&gt; {
-        // Runs once per bootstrap, before on_bootstrap is triggered.
-        let app_name = app.settings().meta.app_name.clone();
-        app.hooks_mut().on_bootstrap.bind(move |event| {
-            tracing::info!(at = %event.at, app = %app_name, &quot;tenant-scope ready&quot;);
-            Ok(())
-        });
+        // One install entry for the module: it binds every declaration
+        // whose module is &quot;slugify&quot;.
+        app.install_module(&quot;slugify&quot;);
         Ok(())
     }
 }
@@ -33,10 +46,17 @@ fn main() -&gt; Result&lt;()&gt; {
         &quot;127.0.0.1:8090&quot;.parse().expect(&quot;valid listen address&quot;),
         false,
     ));
-    app.use_plugin(TenantScope);
+    app.use_plugin(Slugify);
     // ... hand `app` to the async bootstrap and the server ...
     Ok(())
 }</code></pre>
+<p>The <code>#[hook]</code> attribute turns the <code>impl</code> into an
+installable declaration, and <code>install_module</code> binds every declaration
+whose <code>module</code> matches, so a module is one install call, not one call
+per handler. The low-level <code>app.hooks_mut().on_*.bind(..)</code> form still
+exists for slots a declarative handler cannot cover — the synchronous lifecycle
+slots, for example — and is documented on the
+<a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> page.</p>
 <p><code>use_plugin</code> stores an <code>Arc&lt;dyn Plugin&gt;</code> and returns
 <code>&amp;mut Self</code>, so registrations chain. It runs nothing itself:
 <code>register</code> is invoked later by <code>App::bootstrap</code>. A plugin added
@@ -90,8 +110,8 @@ schema snapshot is populated and settings are resolved.</p>
 <code>on_terminate</code> while the database is still usable, and only then
 drops the database handle. It does not unbind handlers or clear plugins. A
 second <code>bootstrap</code> calls <code>shutdown</code> first and then runs
-<code>register</code> again, which appends duplicate handlers because
-<code>bind</code> has no removal counterpart; bootstrap once and restart the
+<code>register</code> again, which appends duplicate handlers because installing a
+handler has no removal counterpart; bootstrap once and restart the
 process instead.</p>
 <h2 id="abi">Hook ABI</h2>
 <p><code>ferrobase-plugin-api</code> is the stable, independently versioned
@@ -139,7 +159,7 @@ rendering helpers such as <code>BuildContext</code> are not re-exported.</p>
 builder. The table lists where to start for each area; the linked page carries
 the signatures, examples and limits.</p>
 <div class="table-wrap"><table><thead><tr><th>Area</th><th>What you get</th><th>Guide</th></tr></thead><tbody>
-<tr><td>Event hooks</td><td><code>Plugin::register</code> plus the 36 ABI-v3 hook kinds: lifecycle, settings/backup/collection, model (records, collections, <code>_logs</code> and arbitrary tables through <code>App::write_other_model</code>), pipeline record hooks shared by HTTP and the record service, request-level record hooks, mailer, file and realtime</td><td><a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a></td></tr>
+<tr><td>Event hooks</td><td>Declarative <code>#[hook(module = &quot;...&quot;, Slot)]</code> on <code>impl Hook&lt;Event&gt;</code>, installed with <code>install_all()</code> / <code>install_module()</code> / <code>install_module_under()</code>, over the 88 ABI-v3 hook kinds: lifecycle, settings/backup/collection, model (records, collections, <code>_logs</code> and arbitrary tables through <code>App::write_other_model</code>), pipeline record hooks shared by HTTP and the record service, request-level record hooks, mailer, file and realtime</td><td><a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a></td></tr>
 <tr><td>Database</td><td><code>app.db()</code>: 120 pooled readers, serialized writes, transactions and the public <code>dbx</code> query API</td><td><a href="/ferrobase/docs/rust-database/">Database</a></td></tr>
 <tr><td>Collections</td><td>Schema cache plus save/delete/truncate</td><td><a href="/ferrobase/docs/rust-collections/">Collections</a></td></tr>
 <tr><td>Migrations</td><td>Compiled <code>Migration</code> functions recorded in <code>_migrations</code></td><td><a href="/ferrobase/docs/rust-migrations/">Migrations</a></td></tr>
@@ -158,6 +178,36 @@ the signatures, examples and limits.</p>
 <p>Each row names a surface that exists as a Rust API. Adding a new one is a core
 change, so there are no compatibility shims that imitate an API the server does
 not expose.</p>
+<p>The declarative hook surface has four properties worth knowing up front; the
+<a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> page carries the
+full contract.</p>
+<ul>
+  <li><strong>Stacked slots.</strong> Several <code>#[hook]</code> attributes may
+      sit on one <code>impl</code> only when the slots share an event type:
+      <code>RecordCreateSuccess</code>, <code>RecordUpdateSuccess</code> and
+      <code>RecordDeleteSuccess</code> all take <code>RecordEvent</code>. A
+      different event type needs its own <code>impl</code>.</li>
+  <li><strong><code>default</code> or <code>build = Self::from_app</code>.</strong>
+      The two are mutually exclusive. <code>default</code> constructs the handler
+      with <code>Default::default()</code>; <code>build</code> receives the
+      running <code>&amp;App</code> so the handler can capture settings. A
+      declaration with neither compiles but is skipped by selector installs; bind
+      it through the generated <code>{type}_with_instance_{slot}</code> entry
+      instead.</li>
+  <li><strong>Sub-selection with <code>Selector</code>.</strong> Install narrows
+      by <code>module</code> (exact), <code>module_under</code>
+      (<code>::</code> descendants), <code>id</code> (handler type; every stacked
+      slot), <code>slot</code> or <code>tag</code>. Dimensions are ANDed and
+      values within one dimension are ORed. The no-argument family
+      (<code>install_all</code>, <code>install_module</code>) discovers through
+      <code>inventory</code>; <code>install_hooks(decls, &amp;selector)</code> is
+      the explicit form.</li>
+  <li><strong>Install diagnostics.</strong> Every install returns an
+      <code>InstallReport</code>: <code>installed</code> lists each bound
+      declaration with module, slot, tags and priority, <code>conflicts</code>
+      flags undefined order and cross-module interference, and
+      <code>log_diagnostics()</code> emits the same lines at INFO/WARN.</li>
+</ul>
 <h2 id="model">Why compiled extensions</h2>
 <p>Extensions are ordinary Rust crates linked into the binary. That gives three
 properties worth knowing before you design a plugin:</p>

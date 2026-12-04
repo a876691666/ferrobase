@@ -5,7 +5,28 @@ code with the same build and type checking as the server.</p>
 <h2 id="plugin">The plugin boundary</h2>
 <p>Implement <code>ferrobase_core::Plugin</code> and register it with
 <code>App::use_plugin</code> before bootstrap:</p>
-<pre><code>use ferrobase_core::{App, Plugin, Result};
+<pre><code>use ferrobase_api::hook_registry::AppInstallExt;
+use ferrobase_core::events::RecordEvent;
+use ferrobase_core::hook_ctx::{Ctx, Hook};
+use ferrobase_core::{App, Error, Plugin};
+use ferrobase_hook_derive::hook;
+
+#[derive(Default)]
+struct AuditRecord;
+
+#[hook(
+    module = &quot;audit-log&quot;,
+    RecordCreateSuccess,
+    tags = [&quot;posts&quot;],
+    default
+)]
+impl Hook&lt;RecordEvent&gt; for AuditRecord {
+    async fn call(&amp;self, ctx: &amp;mut Ctx&lt;&#x27;_, RecordEvent&gt;) -&gt; Result&lt;(), Error&gt; {
+        let id = ctx.event().record.id().to_owned();
+        ctx.logger().info(format!(&quot;created {id}&quot;));
+        ctx.next().await
+    }
+}
 
 struct AuditLog;
 
@@ -14,11 +35,9 @@ impl Plugin for AuditLog {
         &quot;audit-log&quot;
     }
 
-    fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;()&gt; {
-        app.hooks_mut().on_bootstrap.bind(|_event| {
-            tracing::info!(&quot;audit-log plugin ready&quot;);
-            Ok(())
-        });
+    fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;(), Error&gt; {
+        // Installs every declaration with module = &quot;audit-log&quot;.
+        app.install_module(&quot;audit-log&quot;);
         Ok(())
     }
 }
@@ -29,12 +48,50 @@ app.bootstrap().await?;</code></pre>
 <p>Plugins are ordinary Rust crates linked into the binary.
 <code>use_plugin</code> stores an <code>Arc&lt;dyn Plugin&gt;</code>; during
 <code>bootstrap</code>, after collections and settings are loaded, each
-<code>register</code> runs, and then the <code>on_bootstrap</code> hook
-fires. <code>register</code> receives <code>&amp;mut App</code>, so it can bind
-handlers, read configuration and prepare state. Because the method takes
-<code>&amp;self</code> and handlers are <code>Fn</code>, mutable plugin state
-needs interior mutability (<code>Arc&lt;Mutex&lt;T&gt;&gt;</code>,
-atomics, channels).</p>
+<code>register</code> runs, and then the <code>on_bootstrap</code> lifecycle
+hook fires. <code>register</code> receives <code>&amp;mut App</code>, so it can
+install its module's <code>#[hook]</code> declarations with
+<code>install_module</code>, read configuration and prepare state. Because
+<code>register</code> and the generated handler methods take
+<code>&amp;self</code>, mutable plugin state needs interior mutability
+(<code>Arc&lt;Mutex&lt;T&gt;&gt;</code>, atomics, channels).</p>
+<h2 id="declarative-hooks">Declarative hooks</h2>
+<p>The handler above is declared, not bound by hand: <code>#[hook(module =
+&quot;...&quot;, Slot)]</code> on an <code>impl Hook&lt;Event&gt;</code> block
+expands to a <code>HookDecl</code> carrying its module, slot, tags and
+priority. <code>default</code> opts it into construction with
+<code>Default::default()</code>; <code>build = Self::from_app</code> constructs
+it from the running app instead (for a handler that snapshots settings), and
+the two are mutually exclusive. The generated
+<code>async fn call(&amp;self, ctx: &amp;mut Ctx&lt;&#x27;_, Event&gt;)</code>
+receives the event plus the infrastructure accessors (<code>ctx.app()</code>,
+<code>ctx.db()</code>, <code>ctx.settings()</code>, <code>ctx.logger()</code>);
+a chain handler ends with <code>ctx.next().await</code> to run the rest of the
+chain.</p>
+<p>Assembly is explicit. <code>install_module(&quot;audit-log&quot;)</code>
+installs the declarations whose <code>module</code> matches;
+<code>install_all()</code> installs every declaration linked into the binary.
+Both are <code>AppInstallExt</code> methods that take no declaration list, and
+both run through <code>install_with_app</code>, so <code>default</code> and
+<code>build</code> handlers are constructible either way. In an application
+binary, install once before <code>bootstrap</code>:</p>
+<pre><code>use ferrobase_api::hook_registry::AppInstallExt;
+use ferrobase_core::App;
+
+let mut app = App::new(config);
+app.install_all(); // every #[hook] in the binary
+app.bootstrap().await?;</code></pre>
+<p>A handler with neither <code>default</code> nor <code>build</code> is
+declared but not installable by those entries: it is stateful by construction
+and binds through the generated
+<code>&lt;type&gt;_with_instance_&lt;slot&gt;</code> function.
+<code>App::new</code> installs nothing, so an install call is always explicit
+and installing twice binds twice. The three lifecycle slots
+(<code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>)
+are synchronous <code>Hook&lt;E&gt;</code> lists rather than asynchronous
+chains, so they are registered with the low-level <code>bind</code> form
+below. See <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> for
+selectors, conflict reports and per-slot detail.</p>
 <h2 id="http">HTTP routes: RoutePlugin</h2>
 <p><code>ferrobase_core::Plugin</code> is registration-only. A plugin that also
 needs an HTTP surface implements the API-level
@@ -75,13 +132,18 @@ compile-time Rust APIs. A plugin may implement both <code>Plugin</code>
 <code>RoutePlugin</code> (HTTP). See
 <a href="/ferrobase/docs/rust-routing/">Routing</a> for the lifecycle details and
 test evidence.</p>
-<h2 id="hook-abi">Hook ABI</h2>
-<p>A hook is a typed handler list. The handler signature is
+<h2 id="hook-abi">Hook ABI: the low-level API</h2>
+<p>Under the declarative form sits the typed handler list. A hook is a list of
+handlers whose signature is
 <code>Fn(&amp;mut E) -&gt; ferrobase_core::Result&lt;()&gt;</code>; the event type
 <code>E</code> is the payload, and returning an error aborts the chain. Handlers
 bind with <code>bind</code> or <code>bind_tagged(tag, priority, func)</code>, and
-run through <code>trigger</code> or <code>trigger_tagged</code>. The same types
-work for your events:</p>
+run through <code>trigger</code> or <code>trigger_tagged</code>. Use this API
+when registration really is dynamic (a condition evaluated in
+<code>Plugin::register</code>), when a handler must be removed later by its
+<code>HandlerId</code>, or for your own event types — the declarative registry
+only targets <code>AppHooks</code> slots. The same types work for your
+events:</p>
 <pre><code>use ferrobase_core::Hook;
 
 struct MyEvent { value: i32 }
@@ -97,7 +159,10 @@ handler to one part of the schema. The first error stops the chain. Lifecycle
 hooks are synchronous
 <code>Hook&lt;E&gt;</code>; settings, backup, collection and record hooks are
 <code>AsyncHook&lt;E&gt;</code>, whose handlers return a boxed future and share
-the same priority/tag/error rules.</p>
+the same priority/tag/error rules. Application hooks prefer the declarative
+<code>#[hook]</code> form; the
+<a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> page covers it and
+the per-slot wiring.</p>
 <p><code>ferrobase-plugin-api</code> owns the stable boundary:
 <code>ABI_VERSION</code> is <code>3</code> and is bumped for breaking changes
 to the expression type or hook payloads. Its non-exhaustive
@@ -126,16 +191,16 @@ cycle, so it keeps only the hook kinds and dbx. That facade is not a new ABI
 version. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p>
 <h2 id="pieces">The extension pieces</h2>
-<p>Four pieces cover most extensions. They compose: a plugin can bind hooks,
-register migrations and contribute HTTP routes.</p>
+<p>Four pieces cover most extensions. They compose: a plugin can install its
+hooks, register migrations and contribute HTTP routes.</p>
 <div class="table-wrap"><table><thead><tr><th>Piece</th><th>What it does</th></tr></thead><tbody>
-<tr><td><code>Plugin</code></td><td>Registers state and hooks during bootstrap through a typed <code>register</code> step.</td></tr>
-<tr><td><code>Hook&lt;Event&gt;</code> / <code>AsyncHook&lt;Event&gt;</code></td><td>Typed handler lists on <code>AppHooks</code>; ordered by priority, scoped by tag, first error stops the chain.</td></tr>
+<tr><td><code>Plugin</code></td><td>Registers state and installs its <code>#[hook]</code> module during bootstrap through a typed <code>register</code> step.</td></tr>
+<tr><td><code>#[hook]</code> / <code>Hook&lt;Event&gt;</code> / <code>AsyncHook&lt;Event&gt;</code></td><td><code>#[hook]</code> declarations for <code>AppHooks</code> slots, plus the low-level typed handler lists; ordered by priority, scoped by tag, first error stops the chain.</td></tr>
 <tr><td><code>RoutePlugin</code></td><td>Contributes <code>RouteSpec</code> routes and an <code>on_serve</code> step to the server's route table.</td></tr>
 <tr><td>Migrations</td><td>Compiled <code>Migration</code> functions recorded in <code>_migrations</code>, so schema changes ship with the binary.</td></tr>
 </tbody></table></div>
 <h2 id="app-api">App API at a glance</h2>
-<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Use</th></tr></thead><tbody><tr><td><code>app.config()</code></td><td><code>&amp;Config</code></td><td>Listeners, data/public dirs, dev mode, encryption</td></tr><tr><td><code>app.db()</code></td><td><code>&amp;Database</code></td><td>Read/write pools and transactions</td></tr><tr><td><code>app.collections()</code></td><td><code>Arc&lt;Vec&lt;Collection&gt;&gt;</code></td><td>Cached schema snapshot</td></tr><tr><td><code>app.collection(name_or_id)</code></td><td><code>Option&lt;Arc&lt;Collection&gt;&gt;</code></td><td>Lookup one collection</td></tr><tr><td><code>app.settings()</code></td><td><code>SharedSettings</code></td><td>Atomic settings snapshot</td></tr><tr><td><code>app.storage()</code></td><td><code>Result&lt;Arc&lt;Storage&gt;&gt;</code></td><td>Local or S3 file storage</td></tr><tr><td><code>app.mailer()</code></td><td><code>Arc&lt;dyn Mailer&gt;</code></td><td>SMTP or sendmail mailer</td></tr><tr><td><code>app.cron()</code></td><td><code>&amp;Scheduler</code></td><td>Register and run cron jobs</td></tr><tr><td><code>app.realtime_broker()</code></td><td><code>Arc&lt;Broker&gt;</code></td><td>SSE clients and subscriptions</td></tr><tr><td><code>app.backups()</code></td><td><code>&amp;BackupManager</code></td><td>Create, list and restore archives</td></tr><tr><td><code>app.hooks()</code> / <code>hooks_mut()</code></td><td><code>&amp;AppHooks</code></td><td>Bind and trigger typed hooks</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Use</th></tr></thead><tbody><tr><td><code>app.config()</code></td><td><code>&amp;Config</code></td><td>Listeners, data/public dirs, dev mode, encryption</td></tr><tr><td><code>app.db()</code></td><td><code>&amp;Database</code></td><td>Read/write pools and transactions</td></tr><tr><td><code>app.collections()</code></td><td><code>Arc&lt;Vec&lt;Collection&gt;&gt;</code></td><td>Cached schema snapshot</td></tr><tr><td><code>app.collection(name_or_id)</code></td><td><code>Option&lt;Arc&lt;Collection&gt;&gt;</code></td><td>Lookup one collection</td></tr><tr><td><code>app.settings()</code></td><td><code>SharedSettings</code></td><td>Atomic settings snapshot</td></tr><tr><td><code>app.storage()</code></td><td><code>Result&lt;Arc&lt;Storage&gt;&gt;</code></td><td>Local or S3 file storage</td></tr><tr><td><code>app.mailer()</code></td><td><code>Arc&lt;dyn Mailer&gt;</code></td><td>SMTP or sendmail mailer</td></tr><tr><td><code>app.cron()</code></td><td><code>&amp;Scheduler</code></td><td>Register and run cron jobs</td></tr><tr><td><code>app.realtime_broker()</code></td><td><code>Arc&lt;Broker&gt;</code></td><td>SSE clients and subscriptions</td></tr><tr><td><code>app.backups()</code></td><td><code>&amp;BackupManager</code></td><td>Create, list and restore archives</td></tr><tr><td><code>app.hooks()</code> / <code>hooks_mut()</code></td><td><code>&amp;AppHooks</code></td><td>Low-level: bind and trigger typed hook lists</td></tr></tbody></table></div>
 <p>The API is capability-grouped: one accessor per subsystem rather than a
 flat method list. Collections and settings are replaced atomically on reload, so
 a handler can hold an <code>Arc</code> without locking the request path.
@@ -189,8 +254,8 @@ edition = &quot;2024&quot;
 
 [dependencies]
 ferrobase-core = { path = &quot;../ferrobase/crates/ferrobase-core&quot; }
-ferrobase-api = { path = &quot;../ferrobase/crates/ferrobase-api&quot; } # only for RoutePlugin
-tracing = &quot;0.1&quot;</code></pre>
+ferrobase-api = { path = &quot;../ferrobase/crates/ferrobase-api&quot; } # RoutePlugin and AppInstallExt
+ferrobase-hook-derive = { path = &quot;../ferrobase/crates/ferrobase-hook-derive&quot; }</code></pre>
 <p>To ship it inside the standard CLI, add the crate as a dependency of
 <code>ferrobase-cli</code> and register it in the <code>serve</code> path,
 immediately after <code>App::new</code> and before <code>bootstrap</code>:</p>

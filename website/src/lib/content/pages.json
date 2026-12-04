@@ -149,7 +149,7 @@
   {
     "slug": "rust-event-hooks",
     "title": "Rust Event hooks",
-    "description": "Typed hooks, priorities, tags and error propagation in Ferrobase.",
+    "description": "Declarative #[hook] handlers, Selector-based assembly, the Ctx surface and the low-level registry in Ferrobase.",
     "breadcrumb": "Extend with Rust - Event hooks",
     "name": "rust-event-hooks"
   },
@@ -212,7 +212,7 @@
   {
     "slug": "rust-testing",
     "title": "Rust Testing",
-    "description": "Unit, integration and differential tests for Ferrobase plugins.",
+    "description": "Unit, integration and differential tests for Ferrobase plugins, including how a test installs hook declarations.",
     "breadcrumb": "Extend with Rust - Testing",
     "name": "rust-testing"
   },
