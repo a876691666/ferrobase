@@ -13,6 +13,7 @@
 pub mod apple_secret;
 pub mod auth;
 pub mod auth_api;
+mod auth_hooks;
 pub mod auth_origins;
 pub mod avatar_download;
 pub mod batch;
@@ -21,9 +22,19 @@ mod cascade;
 pub mod collections;
 pub mod connection;
 pub mod console_log;
+pub mod decl;
 pub mod email_api;
 pub mod error;
 pub mod files;
+/// The hook design document; see [`hook_design`] for why it lives here.
+#[doc(hidden)]
+pub mod hook_design;
+pub(crate) mod hook_errors;
+pub mod hook_registry;
+pub mod middleware_decl;
+pub use hook_registry::AppInstallExt;
+pub mod hook_response;
+pub mod hook_xml;
 pub mod logs_api;
 pub mod mail_templates;
 pub mod mfa_api;
@@ -41,7 +52,9 @@ pub mod record_service;
 mod record_visibility;
 pub mod records;
 mod request_body;
+mod request_context;
 pub mod request_log;
+pub mod route_decl;
 pub mod router;
 pub mod server;
 pub mod settings_api;
@@ -58,11 +71,14 @@ pub use connection::{
     AbortAwareAcceptor, AbortService, ConnectionAbort, abort_aware_acceptor,
     abort_aware_make_service,
 };
+pub use decl::{EventExt, EventKind, HookRegistration, install_all, install_all_for};
 pub use error::ApiError;
-pub use router::{router, router_with_request_log};
+pub use hook_response::HookResponseExt;
+pub use request_log::SkipSuccessActivityLog;
+pub use router::{AUTH_COOKIE_NAME, router, router_with_request_log};
 pub use server::{
-    RouteAuth, RouteContext, RouteTable, ServeError, ServeEvent, ServeTls, ServerBuilder,
-    router_with_custom,
+    Middleware, RateLimit, RouteAuth, RouteContext, RouteEvent, RouteTable, ServeError, ServeEvent,
+    ServeTls, ServerBuilder, router_with_custom,
 };
 
 /// Content type used by PocketBase for JSON responses (no charset suffix).

@@ -1,0 +1,5 @@
+error: controller methods must not take `self`: a group is a prefix, not an instance — reach the app through the request context
+  --> tests/ui/controller_with_self.rs:17:5
+   |
+17 |     async fn list(&self, _ctx: RouteContext) -> Result<Response, ApiError> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -8,34 +8,23 @@
 //! one event per successful request, collection/actor/context payload, tagged
 //! filtering, abort semantics and independence from the model hooks.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
+
+use common::boot_app;
+
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use ferrobase_api::auth::{AuthContext, AuthRecord};
 use ferrobase_api::record_service::RecordAppExt;
 use ferrobase_api::router;
-use ferrobase_core::{App, Config, RecordEvent, RecordRequestEvent};
+use ferrobase_core::{App, ChainEvent, RecordEvent, RecordRequestEvent};
 use ferrobase_record::Record;
 use ferrobase_schema::{Collection, Field};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-
-fn unique_dir(label: &str) -> std::path::PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ferrobase-api-request-hooks-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ))
-}
 
 /// One captured request-hook event, flattened for assertions.
 #[derive(Clone, Debug)]
@@ -75,6 +64,11 @@ macro_rules! bind_request {
             let log = Arc::clone(&log);
             Box::pin(async move {
                 log.lock().unwrap().push(seen);
+                // The write request hooks are PocketBase chains: `e.Next()` is
+                // what runs the endpoint's default work, so a recorder that
+                // wants the request to proceed must call it. The list/view
+                // slots are observe-only, where `next()` is a no-op.
+                event.next().await?;
                 Ok(())
             })
         });
@@ -91,26 +85,11 @@ fn bind_all_request(app: &mut App, log: &Log) {
 }
 
 async fn test_app() -> App {
-    let config = Config::new(unique_dir("app"), "127.0.0.1:0".parse().unwrap(), true);
-    let mut app = App::new(config);
-    app.bootstrap().await.expect("bootstrap app");
-    app
+    boot_app("app").await
 }
 
 async fn base_collection(app: &App, name: &str, fields: Vec<Field>) -> Arc<Collection> {
-    let mut collection = Collection::new_base(name);
-    for field in fields {
-        collection.add_field(field);
-    }
-    collection.create_rule = Some(String::new());
-    collection.update_rule = Some(String::new());
-    collection.delete_rule = Some(String::new());
-    collection.list_rule = Some(String::new());
-    collection.view_rule = Some(String::new());
-    app.save_collection(&mut collection, None)
-        .await
-        .expect("save collection");
-    app.collection(name).expect("cached collection")
+    common::base_collection(app, name, fields).await
 }
 
 fn actor() -> AuthContext {
@@ -193,15 +172,11 @@ fn assert_single(log: &Log, kind: &str) -> Seen {
     matches.into_iter().next().unwrap()
 }
 
-fn assert_generic_500(status: StatusCode, body: &Value) {
-    assert_eq!(
-        status,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "response: {body}"
-    );
+fn assert_generic_400(status: StatusCode, body: &Value) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "response: {body}");
     assert_eq!(
         body["message"], "Something went wrong while processing your request.",
-        "a request-hook error must keep PocketBase's generic 500 envelope"
+        "a request-hook error must keep PocketBase's generic 400 envelope"
     );
 }
 
@@ -336,7 +311,7 @@ async fn create_request_hook_abort_skips_body_parse_and_write() {
     let app = Arc::new(app);
 
     // Malformed JSON would normally be a 400; the request hook runs before the
-    // body is parsed, so it aborts with the generic 500 envelope instead.
+    // body is parsed, so it aborts with the generic 400 envelope instead.
     let (status, body) = send(
         &app,
         Method::POST,
@@ -345,7 +320,7 @@ async fn create_request_hook_abort_skips_body_parse_and_write() {
         None,
     )
     .await;
-    assert_generic_500(status, &body);
+    assert_generic_400(status, &body);
 
     let create = assert_single(&log, "create");
     assert_eq!(create.collection, "req_abort_create");
@@ -380,7 +355,7 @@ async fn update_request_hook_abort_skips_body_parse_and_write() {
     let app = Arc::new(app);
 
     // Malformed JSON would normally be a 400; the hook runs before parsing and
-    // aborts with the generic 500 instead.
+    // aborts with the generic 400 instead.
     let (status, body) = send(
         &app,
         Method::PATCH,
@@ -389,7 +364,7 @@ async fn update_request_hook_abort_skips_body_parse_and_write() {
         None,
     )
     .await;
-    assert_generic_500(status, &body);
+    assert_generic_400(status, &body);
 
     let update = assert_single(&log, "update");
     assert_eq!(update.record_id.as_deref(), Some(id.as_str()));
@@ -431,7 +406,7 @@ async fn delete_request_hook_abort_skips_the_delete() {
         None,
     )
     .await;
-    assert_generic_500(status, &body);
+    assert_generic_400(status, &body);
 
     let delete = assert_single(&log, "delete");
     assert_eq!(delete.record_id.as_deref(), Some(id.as_str()));
@@ -468,7 +443,7 @@ async fn view_request_hook_abort_skips_the_row_load() {
         None,
     )
     .await;
-    assert_generic_500(status, &body);
+    assert_generic_400(status, &body);
 }
 
 #[tokio::test]
@@ -482,7 +457,7 @@ async fn list_request_hook_abort_skips_the_query_parse() {
     let app = Arc::new(app);
 
     // `perPage=abc` would normally be a 400 from the paging parser; the hook
-    // runs first, so the generic 500 wins and no query was parsed.
+    // runs first, so the generic 400 wins and no query was parsed.
     let (status, body) = send(
         &app,
         Method::GET,
@@ -491,7 +466,7 @@ async fn list_request_hook_abort_skips_the_query_parse() {
         None,
     )
     .await;
-    assert_generic_500(status, &body);
+    assert_generic_400(status, &body);
 }
 
 #[tokio::test]
@@ -503,10 +478,13 @@ async fn model_hooks_still_fire_exactly_once_alongside_request_hooks() {
     let order: Order = Arc::new(Mutex::new(Vec::new()));
 
     let first = Arc::clone(&order);
-    app.hooks_mut().on_record_create_request.bind(move |_| {
+    app.hooks_mut().on_record_create_request.bind(move |event| {
         let first = Arc::clone(&first);
         Box::pin(async move {
             first.lock().unwrap().push("request");
+            // The create request hook is a chain; `e.Next()` runs the pipeline
+            // (and therefore the model hooks this test orders).
+            event.next().await?;
             Ok(())
         })
     });

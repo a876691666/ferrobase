@@ -1,0 +1,5 @@
+error: unknown `#[controller]` argument `auth`; expected module and prefix
+  --> tests/ui/controller_unknown_argument.rs:16:70
+   |
+16 | #[ferrobase_hook_derive::controller(module = "api", prefix = "/api", auth = "required")]
+   |                                                                      ^^^^

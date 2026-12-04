@@ -46,6 +46,146 @@ impl Reply {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name).and_then(|value| value.to_str().ok())
     }
+
+    /// Asserts the HTTP status.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the actual status and the response text when they differ.
+    #[track_caller]
+    pub fn assert_status(&self, status: u16) -> &Self {
+        let expected = StatusCode::from_u16(status)
+            .unwrap_or_else(|error| panic!("invalid expected HTTP status {status}: {error}"));
+        assert_eq!(
+            self.status,
+            expected,
+            "unexpected HTTP status {} (body: {})",
+            self.status,
+            self.text()
+        );
+        self
+    }
+
+    /// Asserts a successful (`200`) response.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the status is not `200`.
+    #[track_caller]
+    pub fn assert_ok(&self) -> &Self {
+        self.assert_status(200)
+    }
+
+    /// Asserts PocketBase's error envelope.
+    ///
+    /// Checks the HTTP status, the JSON `status` field (which must equal the
+    /// HTTP status; PocketBase mirrors it), `message`, and that `data` is a
+    /// JSON object. One call replaces the four separate assertions a contract
+    /// test used to write.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the status, `status` field, `message`, or `data` shape
+    /// differs, or when the body is not JSON.
+    #[track_caller]
+    pub fn assert_envelope(&self, status: u16, message: &str) -> &Self {
+        self.assert_status(status);
+        let body = self.json();
+        assert_eq!(
+            body.get("status").and_then(Value::as_u64),
+            Some(u64::from(status)),
+            "unexpected envelope status (body: {body})"
+        );
+        assert_eq!(
+            body.get("message").and_then(Value::as_str),
+            Some(message),
+            "unexpected envelope message (body: {body})"
+        );
+        assert!(
+            body.get("data").is_some_and(Value::is_object),
+            "envelope data must be a JSON object (body: {body})"
+        );
+        self
+    }
+
+    /// Asserts the envelope's `data` object contains at least `subset`.
+    ///
+    /// Extra keys are allowed, so a response may grow fields without breaking
+    /// the assertion. Failures list the first 12 differences as JSON pointers
+    /// (`/data/title: expected "x", got "y"`).
+    ///
+    /// # Panics
+    ///
+    /// Panics listing the differing pointers when `subset` does not match.
+    #[track_caller]
+    pub fn assert_data(&self, subset: Value) -> &Self {
+        let body = self.json();
+        let data = body.get("data").unwrap_or(&Value::Null);
+        let mut diffs = crate::asserts::json_pointer_subset_diff(data, &subset);
+        for diff in &mut diffs {
+            diff.pointer = format!("/data{}", diff.pointer);
+        }
+        assert!(
+            diffs.is_empty(),
+            "response data does not contain the expected subset:\n{}body: {body}",
+            crate::asserts::render_diffs(&diffs)
+        );
+        self
+    }
+
+    /// Asserts PocketBase's field-error shape (`data.<field>.code`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `data.<field>.code` differs or the field is absent.
+    #[track_caller]
+    pub fn assert_field_error(&self, field: &str, code: &str) -> &Self {
+        let body = self.json();
+        let actual = body
+            .get("data")
+            .and_then(|data| data.get(field))
+            .and_then(Value::as_object)
+            .and_then(|entry| entry.get("code"))
+            .and_then(Value::as_str);
+        assert_eq!(
+            actual,
+            Some(code),
+            "expected field error {field:?} = {code:?} (body: {body})"
+        );
+        self
+    }
+
+    /// Asserts a response header equals `value`.
+    ///
+    /// # Panics
+    ///
+    /// Panics showing the headers and body when the value differs.
+    #[track_caller]
+    pub fn assert_header(&self, name: &str, value: &str) -> &Self {
+        assert_eq!(
+            self.header(name),
+            Some(value),
+            "unexpected {name} header (headers: {:?}, body: {})",
+            self.headers,
+            self.text()
+        );
+        self
+    }
+
+    /// Asserts the response carries no auth token (absent or `null`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `token` is a non-null value.
+    #[track_caller]
+    pub fn assert_no_token(&self) -> &Self {
+        let body = self.json();
+        assert!(
+            body.get("token").is_none_or(Value::is_null),
+            "a failed response must not carry a token (body: {body})"
+        );
+        self
+    }
 }
 
 /// Sends a JSON request to `base_url + path`.

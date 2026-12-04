@@ -1766,7 +1766,11 @@ impl AuthOptions {
                 seen.push(provider.name.as_str());
                 if provider.name.is_empty() {
                     errors.push(ValidationError::required(format!("{path}.name")));
-                } else if !KNOWN_PROVIDERS.contains(&provider.name.as_str()) {
+                } else if !is_valid_provider_name(&provider.name) {
+                    // PocketBase resolves the provider kind at runtime through
+                    // `auth.Providers` (`auth.NewProviderByName`), so any
+                    // custom name is a valid collection entry. The schema only
+                    // rejects names that cannot be a provider identifier.
                     errors.push(
                         ValidationError::new(
                             "validation_missing_provider",
@@ -1816,41 +1820,21 @@ impl AuthOptions {
     }
 }
 
-/// Providers registered by `tools/auth` in the reference PocketBase build.
-const KNOWN_PROVIDERS: [&str; 32] = [
-    "apple",
-    "bitbucket",
-    "box",
-    "discord",
-    "facebook",
-    "gitea",
-    "gitee",
-    "github",
-    "gitlab",
-    "google",
-    "instagram2",
-    "kakao",
-    "lark",
-    "linear",
-    "livechat",
-    "mailcow",
-    "microsoft",
-    "monday",
-    "notion",
-    "oidc",
-    "oidc2",
-    "oidc3",
-    "patreon",
-    "planningcenter",
-    "spotify",
-    "strava",
-    "trakt",
-    "twitch",
-    "twitter",
-    "vk",
-    "wakatime",
-    "yandex",
-];
+/// Whether `name` has the shape of an OAuth2 provider identifier.
+///
+/// PocketBase's provider names are free-form strings stored on the collection;
+/// the provider kind is resolved at runtime through the `auth.Providers`
+/// registry (`auth.NewProviderByName`), not by a list baked into the schema.
+/// Ferrobase owns that registry in `ferrobase-auth` (`AuthProviders`), so this
+/// model only enforces the lowercase identifier shape the built-in table uses
+/// (letters, digits, `-` and `_`): a custom name such as `telegram` saves fine
+/// and starts working as soon as a plugin registers a factory for it.
+fn is_valid_provider_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+}
 
 fn validate_template(template: &EmailTemplate, path: &str, errors: &mut Vec<ValidationError>) {
     if template.subject.is_empty() {

@@ -1,0 +1,5 @@
+error: `default` and `build` are mutually exclusive: `default` constructs the handler with `Default::default()`, `build` constructs it from the app. Pick one.
+  --> tests/ui/default_and_build.rs:25:5
+   |
+25 |     RecordCreateSuccess,
+   |     ^^^^^^^^^^^^^^^^^^^

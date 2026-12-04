@@ -29,11 +29,77 @@
 //! evaluated against the `viewRule`. Deletes use the same
 //! rule-versus-missing-row 404 distinction as `DELETE .../records/{id}`.
 //!
+//! # Trusted (server-side) writes
+//!
+//! PocketBase separates the **DAO write** (`app.Save(record)` /
+//! `app.Delete(record)`, which has no request context and never evaluates an
+//! API rule) from the **API write** (`forms.RecordUpsert` + rule checks in
+//! `apis/record_crud.go`). [`RecordService::save`] and
+//! [`RecordService::delete`] are the API-rule path because they take an
+//! [`AuthContext`]; passing `None` makes them behave like an anonymous request
+//! (a `nil` rule is a `403`, exactly like the HTTP endpoint).
+//!
+//! [`RecordService::trusted_save`] and [`RecordService::trusted_delete`] are
+//! the programmatic, server-trusted write: they run the same pipeline
+//! (validation, model/record hooks, realtime broadcast) with an internal
+//! superuser actor and therefore never require the caller to fabricate an
+//! `AuthContext` for the `_superusers` collection. Use them for migrations,
+//! seed data, background jobs and other code that runs **as the server**, and
+//! keep the rule-evaluating [`RecordService::save`] for anything that acts on
+//! behalf of a request.
+//!
+//! # Filter queries
+//!
+//! [`RecordService::find_first_by_filter`], [`RecordService::find_many`] and
+//! [`RecordService::count`] mirror PocketBase's `app.FindFirstRecordByFilter`,
+//! `app.FindRecordsByFilter` and `app.CountRecords`: they are trusted reads,
+//! so they do **not** evaluate `listRule`/`viewRule` and they allow references
+//! to hidden fields. The filter DSL is shared with the HTTP `?filter=`
+//! parameter, and `{:name}` placeholders are replaced like Go's
+//! `search.FilterData` (quoted, never interpolated as raw SQL). A filter that
+//! compiles is bound as SQL parameters, so values are never text-interpolated
+//! into the statement.
+//!
+//! # Errors
+//!
+//! Every fallible method returns [`ApiError`] with PocketBase's exact
+//! `status`/`message`/`data` envelope. Inside a hook handler (which returns
+//! [`ferrobase_core::Error`]) `?` works directly thanks to the
+//! `impl From<ApiError> for ferrobase_core::Error` in [`crate::error`].
+//!
 //! # Custom data and files
 //!
 //! [`ferrobase_record::Record::json`] (and therefore [`RecordService::save`])
 //! excludes the custom (unknown field) map, so custom values are never
 //! persisted.
+//!
+//! # Programmatic auth passwords
+//!
+//! PocketBase's programmatic save path is `record.SetPassword(pwd)` followed by
+//! `app.Save(record)`: the hash is written directly and the virtual
+//! `passwordConfirm` field of the HTTP `forms.RecordUpsert` form is never
+//! involved. [`RecordAuthExt`] is the Rust equivalent — it mirrors
+//! `core/record_model_auth.go:51` `SetPassword` / `:78` `ValidatePassword` with
+//! the repository's bcrypt (`ferrobase_auth::password`, cost 10, `$2a$`) and
+//! [`RecordService::save`] then writes the already-hashed value without asking
+//! for a confirmation:
+//!
+//! ```no_run
+//! use ferrobase_api::record_service::{RecordAppExt, RecordAuthExt};
+//! use ferrobase_record::Record;
+//!
+//! # async fn example(app: &ferrobase_core::App, collection: std::sync::Arc<ferrobase_schema::Collection>) -> Result<(), ferrobase_api::ApiError> {
+//! let mut record = Record::new(collection);
+//! record.set("email", "member@example.com");
+//! record.set_password("password123").expect("hash the password");
+//! app.record_service().save(&mut record, None).await?;
+//! assert!(record.validate_password("password123").is_ok());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The HTTP record endpoints are unchanged: a `POST /api/collections/{c}/records`
+//! body still has to carry both `password` and `passwordConfirm`.
 //!
 //! Staged files are supported when the caller attaches bytes with
 //! [`ferrobase_record::StagedFile::with_bytes`]. `save` feeds them through the
@@ -82,15 +148,20 @@
 use std::sync::Arc;
 
 use ferrobase_core::App;
+use ferrobase_dbx::{Join, RawExpr, SelectQuery, SqlExpr};
+use ferrobase_filter::FilterError;
 use ferrobase_record::{ProxyRecord, Record};
 use ferrobase_schema::Collection;
+use ferrobase_schema::filter::FilterCompiler;
+use rusqlite::params_from_iter;
 use serde_json::{Map, Value};
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, AuthRecord};
 use crate::error::ApiError;
 use crate::records::{
-    UploadPart, apply_uploads, cleanup_failed_create, cleanup_uploads, create_record_internal,
-    delete_record_with_rules, expand_record, generate_id, query_one_by_id, record_fetch_db_error,
+    UpdateContext, UploadContext, UploadPart, apply_uploads, cleanup_failed_create,
+    cleanup_uploads, create_record_internal, dbx_bind_values, delete_record_with_rules,
+    expand_record, generate_id, query_one_by_id, record_fetch_db_error, row_to_record,
     update_record_with_rules, validation_errors,
 };
 
@@ -106,6 +177,407 @@ pub struct SaveOutcome {
     pub record: Record,
     /// `true` when a new row was inserted, `false` for an update.
     pub created: bool,
+}
+
+/// An error returned by the [`RecordAuthExt`] programmatic password helpers.
+///
+/// The variants mirror PocketBase's `Record.SetPassword` /
+/// `Record.ValidatePassword` outcomes: hashing can fail on bcrypt input
+/// (`AuthError::PasswordTooLong`), and validation can fail because the record
+/// has no hash at all or because the plain value does not match.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AuthPasswordError {
+    /// The plain password is longer than bcrypt's 72-byte input limit
+    /// (Go `bcrypt.ErrPasswordTooLong`, which PocketBase surfaces as a field
+    /// error on save).
+    #[error("password is too long (bcrypt limit is 72 bytes)")]
+    TooLong,
+    /// bcrypt rejected the plain value (invalid cost or internal failure).
+    #[error("password could not be hashed")]
+    HashFailed,
+    /// The record has no bcrypt hash to verify against: no programmatic
+    /// password was staged and the `password` field does not hold a hash.
+    #[error("record has no password hash")]
+    MissingHash,
+    /// The supplied plain password does not match the record's hash.
+    #[error("invalid password")]
+    Mismatch,
+}
+
+/// Programmatic auth password helpers for [`Record`].
+///
+/// These mirror PocketBase's `core.Record.SetPassword` and
+/// `core.Record.ValidatePassword` (`core/record_model_auth.go:51`/`:78`):
+///
+/// - [`RecordAuthExt::set_password`] bcrypt-hashes the plain value (cost 10,
+///   `$2a$`, the same `ferrobase_auth::password::hash_password` the write
+///   pipeline uses) and stages it on the record, so
+///   [`RecordService::save`] persists it **without** requiring the virtual
+///   `passwordConfirm` field;
+/// - [`RecordAuthExt::validate_password`] compares a plain value against the
+///   staged hash, or against the `password` column hash of a loaded record.
+///
+/// This is an extension trait instead of an inherent `impl Record` because the
+/// bcrypt hashing lives in `ferrobase-auth`, which `ferrobase-record` does not
+/// depend on (see `save_proxy_record` below for the same cross-crate rule).
+/// Import the trait to call `record.set_password("...")`.
+pub trait RecordAuthExt {
+    /// Sets a programmatic password, hashing it with the PocketBase bcrypt
+    /// parameters.
+    ///
+    /// PocketBase's `SetPassword` stores the hash in the `password` field and
+    /// keeps the plain value only in memory; the record payload
+    /// ([`ferrobase_record::Record::json`]) therefore never contains the plain
+    /// value.
+    ///
+    /// An empty password clears the field (Go's `PasswordField.setValue` leaves
+    /// the hash empty for an empty plain value), which makes a later
+    /// `RecordService::save` of an auth record fail with the regular
+    /// `password: Cannot be blank.` envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthPasswordError::TooLong`] for a password over 72 bytes and
+    /// [`AuthPasswordError::HashFailed`] when bcrypt rejects the value.
+    fn set_password(&mut self, password: &str) -> Result<(), AuthPasswordError>;
+
+    /// Validates a plain password against the record's bcrypt hash.
+    ///
+    /// The hash comes from [`ferrobase_record::Record::staged_password_hash`]
+    /// when a programmatic password was staged, otherwise from the `password`
+    /// field of a loaded/persisted record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthPasswordError::Mismatch`] for a wrong password and
+    /// [`AuthPasswordError::MissingHash`] when the record carries no bcrypt
+    /// hash (for example the plain value of an in-flight HTTP form before the
+    /// save pipeline hashed it).
+    fn validate_password(&self, password: &str) -> Result<(), AuthPasswordError>;
+}
+
+impl RecordAuthExt for Record {
+    fn set_password(&mut self, password: &str) -> Result<(), AuthPasswordError> {
+        if password.is_empty() {
+            // Go's `PasswordField.setValue` produces an empty hash for an empty
+            // plain value; clearing the field keeps create/update validation in
+            // charge of rejecting it.
+            self.set("password", "");
+            self.clear_staged_password();
+            return Ok(());
+        }
+        let hash =
+            ferrobase_auth::password::hash_password(password).map_err(auth_password_error)?;
+        self.set_password_hash(password, &hash);
+        Ok(())
+    }
+
+    fn validate_password(&self, password: &str) -> Result<(), AuthPasswordError> {
+        let hash = match self.staged_password_hash() {
+            Some(hash) => hash.to_owned(),
+            None => {
+                let stored = self.get_str("password");
+                if !ferrobase_auth::password::is_bcrypt_hash(&stored) {
+                    return Err(AuthPasswordError::MissingHash);
+                }
+                stored
+            }
+        };
+        if ferrobase_auth::password::verify_password(password, &hash) {
+            Ok(())
+        } else {
+            Err(AuthPasswordError::Mismatch)
+        }
+    }
+}
+
+fn auth_password_error(error: ferrobase_auth::AuthError) -> AuthPasswordError {
+    match error {
+        ferrobase_auth::AuthError::PasswordTooLong => AuthPasswordError::TooLong,
+        _ => AuthPasswordError::HashFailed,
+    }
+}
+
+/// PocketBase's default `400` envelope message.
+///
+/// `router.NewApiError` normalizes an empty message to this text for `400` and
+/// `500`; a trusted-service filter/sort failure is reported the same way the
+/// HTTP list endpoint reports a broken `?filter=`/`?sort=` (the parser detail
+/// goes to the request log, never into the envelope).
+const GENERIC_BAD_REQUEST: &str = "Something went wrong while processing your request.";
+
+/// PocketBase's built-in superuser collection name.
+const SUPERUSERS_COLLECTION: &str = "_superusers";
+
+/// A request auth that acts as PocketBase's context-free `app.Save`/`app.Delete`.
+///
+/// The id is placeholder-only: trusted writes have no actor to expose to
+/// `@request.auth.*` rules (the rules are bypassed), and the superuser
+/// collection name is what [`crate::records`] uses for its "is superuser"
+/// gate. This is the seven-line `AuthContext{...}` fixture the audit counted;
+/// it now lives here so callers never fabricate it themselves.
+fn trusted_actor() -> AuthContext {
+    AuthContext {
+        record: AuthRecord {
+            id: "_trusted".to_owned(),
+            collection_id: SUPERUSERS_COLLECTION.to_owned(),
+            collection_name: SUPERUSERS_COLLECTION.to_owned(),
+        },
+        token: String::new(),
+    }
+}
+
+/// Converts a value into PocketBase's `{:name}` filter parameters.
+///
+/// PocketBase's `FindFirstRecordByFilter(collection, filter, params...)` accepts
+/// an optional `dbx.Params` map whose entries fill `{:name}` placeholders in
+/// the filter (see `tools/search/filter.go` `FilterData.BuildExpr`). Rust has
+/// no variadic arguments, so a method that wants an optional map takes
+/// `impl IntoFilterParams` and callers write `()` when there are none.
+///
+/// The conversion is a plain map because the placeholder substitution happens
+/// before parsing: a placeholder is replaced by a **quoted literal**, exactly
+/// like Go's `strconv.Quote` branch, so the value never becomes SQL.
+pub trait IntoFilterParams {
+    /// Returns the placeholder name -> value map.
+    fn into_filter_params(self) -> Map<String, Value>;
+}
+
+impl IntoFilterParams for () {
+    fn into_filter_params(self) -> Map<String, Value> {
+        Map::new()
+    }
+}
+
+impl IntoFilterParams for Map<String, Value> {
+    fn into_filter_params(self) -> Map<String, Value> {
+        self
+    }
+}
+
+impl<K, V> IntoFilterParams for (K, V)
+where
+    K: Into<String>,
+    V: Into<Value>,
+{
+    fn into_filter_params(self) -> Map<String, Value> {
+        Map::from_iter([(self.0.into(), self.1.into())])
+    }
+}
+
+impl<K, V> IntoFilterParams for Vec<(K, V)>
+where
+    K: Into<String>,
+    V: Into<Value>,
+{
+    fn into_filter_params(self) -> Map<String, Value> {
+        self.into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect()
+    }
+}
+
+impl<K, V, const N: usize> IntoFilterParams for [(K, V); N]
+where
+    K: Into<String>,
+    V: Into<Value>,
+{
+    fn into_filter_params(self) -> Map<String, Value> {
+        self.into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect()
+    }
+}
+
+/// Replaces `{:name}` placeholders with quoted literals.
+///
+/// This mirrors Go's `strings.NewReplacer` pass in `search.FilterData`:
+/// matching is textual (so a placeholder inside a quoted string is replaced
+/// too, like PocketBase) and the literal rendering follows the same per-type
+/// table — `null`, `true`/`false`, numbers verbatim, strings double-quoted, and
+/// arrays/objects as their compact JSON text quoted like a string.
+///
+/// Keys are sorted longest-first so overlapping names resolve deterministically
+/// (Go iterates a map, so its order for overlapping placeholders is not
+/// observable/predictable either).
+fn substitute_filter_params(filter: &str, params: Map<String, Value>) -> String {
+    if params.is_empty() {
+        return filter.to_owned();
+    }
+    let mut entries: Vec<(String, Value)> = params.into_iter().collect();
+    entries.sort_by(|(left, _), (right, _)| {
+        right.len().cmp(&left.len()).then_with(|| left.cmp(right))
+    });
+    let mut filter = filter.to_owned();
+    for (name, value) in entries {
+        filter = filter.replace(&format!("{{:{name}}}"), &filter_param_literal(&value));
+    }
+    filter
+}
+
+/// Renders one placeholder value the way Go's `FilterData` does.
+fn filter_param_literal(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::String(value) => quote_filter_string(value),
+        // Go cast an array/object to its JSON text and then quoted it.
+        other => quote_filter_string(&other.to_string()),
+    }
+}
+
+/// Double-quotes a string for the filter DSL, escaping `\` and `"`.
+///
+/// The lexer accepts both quote characters and treats a backslash as an escape
+/// for `\`, `'` and `"`; leaving every other character as-is keeps the parsed
+/// value byte-identical to the input (Go's `strconv.Quote` produces the same
+/// result for the same value).
+fn quote_filter_string(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Maps a filter compile failure to PocketBase's `400` envelope.
+///
+/// Go's `FindRecordsByFilter` wraps it as
+/// `invalid filter expression: <parser error>`, which the audit's trusted
+/// callers saw as a plain error; the envelope keeps the generic message and the
+/// detail goes to the request log (`raw_data`), exactly like the HTTP list
+/// endpoint's `searchProvider.Parse` failure.
+fn filter_build_error(error: FilterError) -> ApiError {
+    ApiError::bad_request(GENERIC_BAD_REQUEST).with_raw_data(Value::String(format!(
+        "invalid filter expression: {}",
+        error.go_message()
+    )))
+}
+
+/// Maps an unresolvable sort field to PocketBase's `400` envelope.
+///
+/// Go's `search.SortField.BuildExpr` returns `invalid sort field "<name>"`.
+fn sort_build_error(name: &str) -> ApiError {
+    ApiError::bad_request(GENERIC_BAD_REQUEST)
+        .with_raw_data(Value::String(format!("invalid sort field {name:?}")))
+}
+
+/// Maps a statement-render failure to the API's internal-error envelope.
+fn query_build_error(error: ferrobase_dbx::DbxError) -> ApiError {
+    tracing::warn!(%error, "record service query build failed");
+    ApiError::internal(GENERIC_BAD_REQUEST).with_raw_data(Value::String(error.to_string()))
+}
+
+/// Compiles a trusted `filter` into a bound SQL predicate.
+///
+/// `None` means "no filter": PocketBase's `FindRecordsByFilter` skips the
+/// clause entirely when the filter string is empty (it does not parse it).
+fn compile_filter(
+    app: &App,
+    collection: &Collection,
+    filter: &str,
+    params: impl IntoFilterParams,
+) -> Result<Option<RawExpr>, ApiError> {
+    if filter.is_empty() {
+        return Ok(None);
+    }
+    let filter = substitute_filter_params(filter, params.into_filter_params());
+    let collections = app.collections();
+    // `FilterCompiler` defaults to `allow_hidden_fields = true`, which is what
+    // Go's app-level resolver passes (`NewRecordFieldResolver(..., true)`); the
+    // HTTP client-filter path is the one that opts out.
+    let compiled = FilterCompiler::new(collections.as_slice(), collection)
+        .compile(&filter)
+        .map_err(filter_build_error)?;
+    Ok(Some(RawExpr::new(
+        format!("({})", compiled.sql),
+        compiled.params,
+    )))
+}
+
+/// The ORDER BY terms and extra joins a trusted `sort` string resolves to.
+#[derive(Default)]
+struct SortPlan {
+    /// Trusted resolver SQL, in call order (`"title" DESC`, `RANDOM()`, ...).
+    order_by: Vec<String>,
+    /// `LEFT JOIN` steps required by dotted relation sort paths.
+    joins: Vec<Join>,
+    /// Joined-collection `listRule` predicates bundled with those joins.
+    constraints: Vec<RawExpr>,
+}
+
+/// Resolves PocketBase's sort syntax (`"-created,title"`).
+///
+/// Mirrors `search.ParseSortFromString` + `search.SortField.BuildExpr`: a
+/// leading `-` selects `DESC`, a leading `+` (or nothing) selects `ASC`,
+/// `@random` becomes `RANDOM()` and `@rowid` becomes `"_rowid_"`. Every other
+/// name is resolved against the collection schema (relation paths included).
+/// An empty sort string produces no ORDER BY at all (`FindRecordsByFilter`
+/// skips it).
+fn compile_sort(app: &App, collection: &Collection, sort: &str) -> Result<SortPlan, ApiError> {
+    let mut plan = SortPlan::default();
+    if sort.is_empty() {
+        return Ok(plan);
+    }
+    let collections = app.collections();
+    let compiler = FilterCompiler::new(collections.as_slice(), collection);
+    for field in sort.split(',') {
+        let field = field.trim();
+        let (name, direction) = match field.strip_prefix('-') {
+            Some(name) => (name, "DESC"),
+            None => (field.strip_prefix('+').unwrap_or(field), "ASC"),
+        };
+        match name {
+            "@random" => {
+                plan.order_by.push("RANDOM()".to_owned());
+                continue;
+            }
+            "@rowid" => {
+                plan.order_by.push(format!("\"_rowid_\" {direction}"));
+                continue;
+            }
+            _ => {}
+        }
+        let compiled = compiler
+            .resolve_sort(name)
+            .map_err(|_| sort_build_error(name))?;
+        for join in &compiled.joins {
+            plan.joins.push(Join::new(
+                join.table.clone(),
+                join.alias.clone(),
+                join.on.clone(),
+            ));
+        }
+        for constraint in &compiled.constraints {
+            plan.constraints.push(RawExpr::new(
+                format!("({})", constraint.sql),
+                constraint.params.clone(),
+            ));
+        }
+        plan.order_by.push(format!("{} {direction}", compiled.sql));
+    }
+    Ok(plan)
+}
+
+/// Executes a page statement and decodes its rows into [`Record`]s.
+///
+/// This is the same decoder the HTTP list endpoint uses (`row_to_record`), so a
+/// service read and a `?filter=` read hydrate records identically.
+async fn query_records(
+    app: &App,
+    collection: &Collection,
+    statement: SqlExpr,
+) -> Result<Vec<Record>, ApiError> {
+    let collection_for_query = Arc::new(collection.clone());
+    app.db()
+        .with_conn_retry(move |conn| {
+            let values = dbx_bind_values(&statement);
+            let mut stmt = conn.prepare(&statement.sql)?;
+            let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
+                row_to_record(collection_for_query.as_ref(), row)
+            })?;
+            rows.collect()
+        })
+        .await
+        .map_err(record_fetch_db_error)
 }
 
 /// A public find/save/delete facade over the existing record pipeline.
@@ -242,6 +714,120 @@ impl<'a> RecordService<'a> {
         record_from_map(Arc::new(collection.clone()), data).map(Some)
     }
 
+    /// Returns the first record matching `filter`, or `None` when no row does.
+    ///
+    /// The Rust equivalent of Go's `app.FindFirstRecordByFilter`
+    /// (`core/record_query.go:443`): a **trusted** read with no rule
+    /// evaluation (it does not run `listRule`/`viewRule` and it may reference
+    /// hidden fields), limited to one row. A missing row is `Ok(None)` — Go
+    /// returns `sql.ErrNoRows`, which callers almost always want as an
+    /// `Option`.
+    ///
+    /// `filter` is PocketBase's DSL (`"slug = 'x' && published = true"`);
+    /// `{:name}` placeholders are filled from `params`, e.g.
+    /// `find_first_by_filter(&posts, "slug = {:slug}", [("slug", "x")])`.
+    ///
+    /// # Errors
+    ///
+    /// Returns PocketBase's generic `400` envelope when the filter cannot be
+    /// parsed or resolved (the parser detail is logged, not exposed), and the
+    /// regular record-fetch envelope for database failures.
+    pub async fn find_first_by_filter(
+        &self,
+        collection: &Collection,
+        filter: &str,
+        params: impl IntoFilterParams,
+    ) -> Result<Option<Record>, ApiError> {
+        let filter = compile_filter(self.app, collection, filter, params)?;
+        let mut query = SelectQuery::select_all_from(collection.name.clone()).limit(1);
+        if let Some(filter) = filter {
+            query = query.where_(filter);
+        }
+        let statement = query.to_sql().map_err(query_build_error)?;
+        let mut records = query_records(self.app, collection, statement).await?;
+        Ok(records.pop())
+    }
+
+    /// Returns the records matching `filter`, sorted and paginated.
+    ///
+    /// The Rust equivalent of Go's `app.FindRecordsByFilter`
+    /// (`core/record_query.go:380`): a **trusted** read with no rule
+    /// evaluation, `sort` in PocketBase's syntax (`"-created,title"`,
+    /// `"@random"`, `"@rowid"`), `limit`/`offset` as the SQL window
+    /// (`limit == 0` is "no limit" and `offset == 0` is "from the start",
+    /// matching Go's `if limit > 0` / `if offset > 0` guards).
+    ///
+    /// An empty `filter` skips the WHERE clause and an empty `sort` skips the
+    /// ORDER BY, exactly like the Go method.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`RecordService::find_first_by_filter`]; an unknown or
+    /// non-column sort field is also the generic `400` (Go's
+    /// `invalid sort field "<name>"`).
+    pub async fn find_many(
+        &self,
+        collection: &Collection,
+        filter: &str,
+        sort: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Record>, ApiError> {
+        let filter = compile_filter(self.app, collection, filter, ())?;
+        let sort = compile_sort(self.app, collection, sort)?;
+        let has_joins = !sort.joins.is_empty();
+        let mut query = SelectQuery::select_all_from(collection.name.clone())
+            .with_distinct(has_joins)
+            .order_by_terms(sort.order_by);
+        if has_joins {
+            query = query.joins(sort.joins);
+        }
+        if let Some(filter) = filter {
+            query = query.where_(filter);
+        }
+        for constraint in sort.constraints {
+            query = query.and_where(constraint);
+        }
+        if limit > 0 {
+            query = query.limit(limit);
+        }
+        if offset > 0 {
+            query = query.offset(offset);
+        }
+        let statement = query.to_sql().map_err(query_build_error)?;
+        query_records(self.app, collection, statement).await
+    }
+
+    /// Counts the records matching `filter`.
+    ///
+    /// The Rust equivalent of Go's `app.CountRecords` with one filter
+    /// expression: a trusted `SELECT COUNT(*)` with no rule evaluation. An
+    /// empty `filter` counts every row.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`RecordService::find_first_by_filter`].
+    pub async fn count(&self, collection: &Collection, filter: &str) -> Result<usize, ApiError> {
+        let filter = compile_filter(self.app, collection, filter, ())?;
+        let mut query = SelectQuery::select_all_from(collection.name.clone());
+        if let Some(filter) = filter {
+            query = query.where_(filter);
+        }
+        let statement = query.to_count_sql().map_err(query_build_error)?;
+        let total = self
+            .app
+            .db()
+            .with_conn_retry(move |conn| {
+                let values = dbx_bind_values(&statement);
+                conn.query_row(&statement.sql, params_from_iter(values.iter()), |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .await
+            .map_err(record_fetch_db_error)?;
+        Ok(usize::try_from(total).unwrap_or_default())
+    }
+
     /// Saves `record`: inserts it when it has no persisted original snapshot,
     /// otherwise updates the existing row.
     ///
@@ -261,6 +847,19 @@ impl<'a> RecordService<'a> {
     /// [`AuthContext`] as `actor` to evaluate `{:auth.*}` inside rules. There
     /// is no HTTP request, so `@request.*` resolves to its default context.
     ///
+    /// # Auth passwords
+    ///
+    /// A record whose password was set with [`RecordAuthExt::set_password`] is
+    /// saved through PocketBase's programmatic path: the staged plain value is
+    /// hashed exactly once by the shared pipeline and the virtual
+    /// `passwordConfirm` field of the HTTP form is not required. Everything else
+    /// is unchanged, so **updating** the password of an existing auth record
+    /// still needs a superuser/`manageRule` actor: Go's old-password check
+    /// applies, and `oldPassword` is a virtual form field that is not part of
+    /// [`ferrobase_record::Record::json`] and therefore cannot be staged on the
+    /// record (a non-manage actor gets PocketBase's
+    /// `oldPassword: Cannot be blank.` envelope).
+    ///
     /// # Errors
     ///
     /// Returns the same [`ApiError`] envelopes as the HTTP create/update
@@ -279,7 +878,29 @@ impl<'a> RecordService<'a> {
             return Err(ApiError::bad_request("Unsupported collection type."));
         }
         let creating = record.id().is_empty() || record.original_id().is_empty();
+        // Captured before the write replaces the record state: PocketBase's save
+        // interceptor keeps the hash on the model after a successful write and
+        // only unsets the plain value, so `validate_password` keeps working
+        // (`core/field_password.go`, `Intercept`).
+        let staged_password_hash = record.staged_password_hash().map(str::to_owned);
         let mut data = record.json().as_object().cloned().unwrap_or_else(Map::new);
+        // PocketBase's programmatic save path (`record.SetPassword(pwd)` +
+        // `app.Save(record)`, `core/record_model_auth.go:51`) never runs
+        // `forms.RecordUpsert`, so it requires no `passwordConfirm` and hashes
+        // the password once, at write time. The record carries the bcrypt hash in
+        // its `password` field ([`RecordAuthExt::set_password`]); hand the plain
+        // staged value to the shared pipeline instead, so it hashes the password
+        // exactly once, and satisfy the auth form's `passwordConfirm` rule from
+        // the same value — the virtual field is dropped again before the record
+        // is validated and written.
+        if let Some(password) = record.staged_password().map(str::to_owned) {
+            data.insert("password".to_owned(), Value::String(password.clone()));
+            if collection.collection_type == ferrobase_schema::CollectionType::Auth {
+                // On a non-auth collection `passwordConfirm` is an ordinary
+                // (possibly schema) field and must not be overwritten.
+                data.insert("passwordConfirm".to_owned(), Value::String(password));
+            }
+        }
         let staged = record.take_staged_files();
         let mut saved_files = Vec::new();
         let mut uploaded_record_id = String::new();
@@ -311,14 +932,16 @@ impl<'a> RecordService<'a> {
                 uploaded_record_id = record_id.clone();
                 let outcome = apply_uploads(
                     self.app,
-                    &collection,
-                    &record_id,
-                    &Map::new(),
-                    &mut data,
-                    uploads,
-                    &[],
-                    "Failed to create record.",
-                    true,
+                    UploadContext {
+                        collection: &collection,
+                        record_id: record_id.as_str(),
+                        raw: &Map::new(),
+                        data: &mut data,
+                        uploads,
+                        existing_files: &[],
+                        failure_message: "Failed to create record.",
+                        new_record: true,
+                    },
                 )
                 .await?;
                 if !outcome.errors.is_empty() {
@@ -345,14 +968,16 @@ impl<'a> RecordService<'a> {
             let id = record.original_id().to_owned();
             update_record_with_rules(
                 self.app,
-                &collection,
-                &id,
-                data,
-                uploads,
-                actor,
-                None,
-                None,
-                false,
+                UpdateContext {
+                    collection: &collection,
+                    id: id.as_str(),
+                    data,
+                    uploads,
+                    auth: actor,
+                    request: None,
+                    expand_spec: None,
+                    form_patch: false,
+                },
             )
             .await
         };
@@ -377,7 +1002,14 @@ impl<'a> RecordService<'a> {
             }
         };
 
-        let saved = hydrate(record, saved)?;
+        let mut saved = hydrate(record, saved)?;
+        if let Some(hash) = staged_password_hash {
+            // Keep the hash (and only the hash) on the saved record, matching
+            // PocketBase's save interceptor: the plain value was consumed by the
+            // write, the hash keeps `validate_password` usable.
+            saved.retain_password_hash(&hash);
+            *record = saved.clone();
+        }
 
         Ok(SaveOutcome {
             record: saved,
@@ -405,6 +1037,46 @@ impl<'a> RecordService<'a> {
         // The delete hooks fire inside `delete_record_with_rules`, the same
         // trigger point the HTTP handler uses.
         delete_record_with_rules(self.app, record.collection(), record.id(), actor, None).await
+    }
+
+    /// Saves `record` as the server, bypassing the create/update rules.
+    ///
+    /// This is PocketBase's `app.Save(record)` (`core/db.go`): a programmatic
+    /// write with **no request context and no API rule evaluation**. The shared
+    /// pipeline still runs everything else — field preparation, validation,
+    /// the record/model hooks, the auth password interceptor, staged uploads
+    /// and the realtime broadcast — so it is a trusted write, not a raw SQL
+    /// bypass.
+    ///
+    /// The internal actor is a `_superusers` context, so `nil` rules never
+    /// reject the write. The record is hydrated in place on success (new id,
+    /// data and original snapshot); use [`RecordService::save`] when the
+    /// caller acts on behalf of a request and must be subject to the rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns the pipeline's regular envelopes for validation/storage/database
+    /// failures; rule-denial envelopes (`403`) cannot occur on this path.
+    pub async fn trusted_save(&self, record: &mut Record) -> Result<(), ApiError> {
+        let actor = trusted_actor();
+        self.save(record, Some(&actor)).await.map(|_| ())
+    }
+
+    /// Deletes `record` as the server, bypassing the delete rule.
+    ///
+    /// This is PocketBase's `app.Delete(record)`: no request context and no
+    /// `deleteRule` evaluation, while the cascade, transaction, hooks and
+    /// realtime dispatch stay identical to
+    /// [`RecordService::delete`]. Use the rule-evaluating variant when the
+    /// caller acts on behalf of a request.
+    ///
+    /// # Errors
+    ///
+    /// Returns the cascade/database envelopes only; rule denials (`403`) cannot
+    /// occur on this path.
+    pub async fn trusted_delete(&self, record: &Record) -> Result<(), ApiError> {
+        let actor = trusted_actor();
+        self.delete(record, Some(&actor)).await
     }
 }
 
@@ -453,7 +1125,7 @@ fn record_from_map(
     data.remove("collectionName");
     Record::from_data(collection, data).map_err(|error| {
         tracing::warn!(%error, "record service hydration failed");
-        ApiError::internal("Something went wrong while processing your request.")
+        ApiError::internal(GENERIC_BAD_REQUEST)
     })
 }
 
@@ -720,5 +1392,60 @@ mod tests {
         drop(seen);
         app.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn programmatic_password_helpers_follow_pocketbase_semantics() {
+        let mut record = Record::new(Arc::new(Collection::new_auth("svc_password_helpers")));
+
+        // An over-long plain value is bcrypt's `ErrPasswordTooLong`.
+        let too_long = "a".repeat(ferrobase_auth::password::MAX_PASSWORD_BYTES + 1);
+        assert_eq!(
+            record.set_password(&too_long),
+            Err(AuthPasswordError::TooLong)
+        );
+        assert_eq!(
+            record.validate_password("anything"),
+            Err(AuthPasswordError::MissingHash),
+            "no staged and no stored hash"
+        );
+
+        // An empty password is a clear (`PasswordField.setValue` leaves the hash
+        // empty), so the create/update validation reports the blank field.
+        record.set_password("").expect("an empty password clears");
+        assert_eq!(record.get_str("password"), "");
+        assert_eq!(
+            record.validate_password(""),
+            Err(AuthPasswordError::MissingHash)
+        );
+
+        // A staged password verifies before the save ...
+        record.set_password("password123").expect("stage password");
+        record
+            .validate_password("password123")
+            .expect("the staged hash verifies");
+        assert_eq!(
+            record.validate_password("wrong-password"),
+            Err(AuthPasswordError::Mismatch)
+        );
+        assert!(
+            record
+                .staged_password_hash()
+                .is_some_and(|hash| hash.starts_with("$2a$10$")),
+            "PocketBase hashes with bcrypt cost 10 and the `$2a$` prefix"
+        );
+
+        // ... and a hash already stored in the `password` field verifies too
+        // (that is how a saved/loaded record is checked).
+        let stored = ferrobase_auth::password::hash_password("password456").expect("hash");
+        let mut loaded = Record::new(Arc::new(Collection::new_auth("svc_password_loaded")));
+        loaded.set("password", stored);
+        loaded
+            .validate_password("password456")
+            .expect("the stored hash verifies");
+        assert_eq!(
+            loaded.validate_password("password123"),
+            Err(AuthPasswordError::Mismatch)
+        );
     }
 }

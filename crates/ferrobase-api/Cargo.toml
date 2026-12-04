@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ferrobase-hook-derive.workspace = true
+inventory.workspace = true
 ferrobase-core.workspace = true
 ferrobase-db.workspace = true
 ferrobase-dbx.workspace = true
@@ -26,6 +28,8 @@ axum.workspace = true
 axum-server.workspace = true
 base64.workspace = true
 futures-util.workspace = true
+quick-xml = "0.37"
+tokio-util = { version = "0.7", features = ["io"] }
 http.workspace = true
 httpdate = "1"
 mime_guess = "2"
@@ -48,6 +52,8 @@ url.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
+trybuild = "1"
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

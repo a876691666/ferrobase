@@ -1,6 +1,8 @@
 //! `/api/collections` CRUD endpoints (superuser only).
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::Json;
@@ -8,20 +10,35 @@ use axum::body::to_bytes;
 use axum::extract::{Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use ferrobase_core::App;
+use ferrobase_core::events::ResponseSlot;
+use ferrobase_core::{
+    App, AsyncHook, ChainEvent, CollectionRequestEvent, CollectionsImportRequestEvent,
+    CollectionsListRequestEvent,
+};
 use ferrobase_dbx::{
     And, Builder, Executable, NewExp, RawExpr, SqlExpr, SqliteBuilder, is_in, params,
 };
 use ferrobase_filter::{FilterError, MacroKind, MacroRef, ResolvedField, Resolver, TimeMacro};
+use ferrobase_record::{Actor, RequestContext};
 use ferrobase_schema::{Collection, CollectionType, ValidationError};
 use rusqlite::OptionalExtension;
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value, json};
 
-use crate::auth::require_superuser;
+use crate::auth::{AuthContext, require_superuser};
 use crate::error::ApiError;
-use crate::records::{apply_realtime_effect, dispatch_realtime_effect, realtime_effects_active};
+use crate::hook_errors::{
+    GENERIC_HOOK_MESSAGE, HookStage, collection_hook_error, hook_error as map_hook_error,
+    response_override, typed_hook_error,
+};
+use crate::record_hooks::{
+    actor_from_auth, default_skipped_response, request_context, short_circuit,
+};
+use crate::records::{
+    REQUEST_CONTEXT_DEFAULT, RequestInfo, apply_realtime_effect, dispatch_realtime_effect,
+    realtime_effects_active,
+};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// PocketBase's `search.DefaultPerPage`.
@@ -58,6 +75,87 @@ fn sqlite_params(expression: &SqlExpr) -> impl Iterator<Item = SqlValue> + '_ {
         .map(crate::records::json_to_sql)
 }
 
+/// The actor, `@request.*` context and HTTP request snapshot of an untagged
+/// collection request hook.
+///
+/// PocketBase's collection request hooks receive the surrounding
+/// `*core.RequestEvent`; Ferrobase carries the neutral [`Actor`], the
+/// [`RequestContext`] rule snapshot and the framework-neutral
+/// [`ferrobase_core::RequestContext`] the event exposes as `e.Request`.
+type HookMeta = (
+    Option<Actor>,
+    RequestContext,
+    Option<Arc<ferrobase_core::RequestContext>>,
+);
+
+fn collection_hook_meta(request: &Request) -> HookMeta {
+    let auth = request.extensions().get::<AuthContext>();
+    let info = RequestInfo::from_http(request, REQUEST_CONTEXT_DEFAULT);
+    (
+        actor_from_auth(auth),
+        request_context(auth, Some(&info)),
+        info.hook_request.clone(),
+    )
+}
+
+/// The boxed future a chain default closure returns.
+pub(crate) type BoxResponseFuture<'a> = Pin<Box<dyn Future<Output = Response> + Send + 'a>>;
+
+/// Runs one request-level hook as a PocketBase chain whose terminal element is
+/// `default` (the endpoint's post-trigger work).
+///
+/// `default` produces the HTTP response the endpoint would have written; the
+/// wrapper stores it in the event's response slot, so the caller reads it back
+/// with [`response_override`] after the chain. A handler that never calls
+/// `event.next()` leaves the slot empty, and the caller answers PocketBase's
+/// `200 OK` with an empty body ([`default_skipped_response`]) instead of running
+/// the default write/serialization.
+///
+/// This is the shared entry for the collection, settings and batch request
+/// hooks of the chain migration; it lives here because those sites span three
+/// modules and the API-layer hook helpers (`record_hooks`) are outside this
+/// ticket's file boundary.
+pub(crate) async fn trigger_response_chain<E, F>(
+    hook: &AsyncHook<E>,
+    event: &mut E,
+    default: F,
+) -> Result<(), ferrobase_core::Error>
+where
+    E: ChainEvent + ResponseSlot + Send + 'static,
+    F: for<'a> Fn(&'a mut E) -> BoxResponseFuture<'a> + Send + Sync + Clone + 'static,
+{
+    hook.trigger_chain(event, move |event| {
+        let default = default.clone();
+        Box::pin(async move {
+            let response = default(event).await;
+            event.set_response(Arc::new(std::sync::Mutex::new(response)));
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Applies PocketBase's evaluation order to a finished request-level chain.
+///
+/// A handler error aborts with the generic `400` envelope (unless the handler
+/// stored a response, which wins, matching Go where the response is already on
+/// the wire). On success a stored response wins; otherwise the chain stopped
+/// before the default, so the answer is PocketBase's empty `200 OK`.
+pub(crate) fn finish_response_chain<E: ResponseSlot>(
+    event: &mut E,
+    result: Result<(), ferrobase_core::Error>,
+    action: &'static str,
+) -> Response {
+    if let Err(handler_error) = result {
+        tracing::warn!(%handler_error, action, "request hook failed");
+        if let Some(response) = response_override(event) {
+            return response;
+        }
+        return map_hook_error(HookStage::Request, &handler_error).into_response();
+    }
+    response_override(event).unwrap_or_else(default_skipped_response)
+}
+
 /// `/api/collections`
 pub(crate) async fn root(State(app): State<Arc<App>>, request: Request) -> Response {
     if let Err(error) = require_superuser(&request) {
@@ -65,7 +163,14 @@ pub(crate) async fn root(State(app): State<Arc<App>>, request: Request) -> Respo
     }
 
     match *request.method() {
-        Method::GET => list(&app, request.uri().query().unwrap_or_default()).await,
+        Method::GET => {
+            let hook_meta = if app.hooks().on_collections_list_request.is_empty() {
+                None
+            } else {
+                Some(collection_hook_meta(&request))
+            };
+            list(&app, request.uri().query().unwrap_or_default(), hook_meta).await
+        }
         Method::POST => create(State(app), request).await,
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
@@ -83,9 +188,23 @@ pub(crate) async fn item(
     }
 
     match *request.method() {
-        Method::GET => view(&app, &name),
+        Method::GET => {
+            let hook_meta = if app.hooks().on_collection_view_request.is_empty() {
+                None
+            } else {
+                Some(collection_hook_meta(&request))
+            };
+            view(&app, &name, hook_meta).await
+        }
         Method::PATCH => update(State(app), name, request).await,
-        Method::DELETE => delete(State(app), &name).await,
+        Method::DELETE => {
+            let hook_meta = if app.hooks().on_collection_delete_request.is_empty() {
+                None
+            } else {
+                Some(collection_hook_meta(&request))
+            };
+            delete(State(app), &name, hook_meta).await
+        }
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         _ => ApiError::not_found().into_response(),
     }
@@ -165,7 +284,12 @@ struct CollectionSortField {
 /// "created", "updated", "name", "system", "type")).Query(CollectionQuery())`,
 /// so `page`/`perPage`/`skipTotal`/`sort`/`filter` parse errors are generic
 /// 400s and the filter is rendered against the six collections columns.
-async fn list(app: &App, query: &str) -> Response {
+///
+/// `hook_meta` is `Some` only when `on_collections_list_request` has handlers:
+/// PocketBase triggers that hook after `ParseAndExec` and before the response
+/// is written, so it runs once the rows are loaded, filtered, sorted and
+/// sliced into the requested page.
+async fn list(app: &App, query: &str, hook_meta: Option<HookMeta>) -> Response {
     let params = match parse_list_params(query) {
         Ok(params) => params,
         Err(details) => return list_bad_request(details),
@@ -242,9 +366,12 @@ async fn list(app: &App, query: &str) -> Response {
     let total = collections.len();
     let (total_items, total_pages) = if params.skip_total {
         // `skipTotal` leaves the count queries unexecuted: Go reports -1.
-        (json!(-1), json!(-1))
+        (-1, -1)
     } else {
-        (json!(total), json!(total.div_ceil(params.per_page)))
+        (
+            i64::try_from(total).unwrap_or(i64::MAX),
+            i64::try_from(total.div_ceil(params.per_page)).unwrap_or(i64::MAX),
+        )
     };
     let start = params
         .page
@@ -253,14 +380,67 @@ async fn list(app: &App, query: &str) -> Response {
         .min(total);
     let end = (start + params.per_page).min(total);
 
-    let items: Vec<Value> = collections[start..end]
+    let page_collections: Vec<Collection> = collections[start..end].to_vec();
+    let page = i64::try_from(params.page).unwrap_or(i64::MAX);
+    let per_page = i64::try_from(params.per_page).unwrap_or(i64::MAX);
+
+    // PocketBase's `OnCollectionsListRequest` stage: the query has executed and
+    // the page slice is known, but nothing is serialized yet. The event carries
+    // the page plus its `Result` counters; a handler may replace any of them
+    // and the replacement is what the response returns. The serialization is
+    // the chain's terminal handler, so a handler that never calls `next()` gets
+    // PocketBase's empty `200 OK` and no body.
+    if let Some((actor, context, hook_request)) = hook_meta {
+        let mut event = CollectionsListRequestEvent::new(actor, context).with_request(hook_request);
+        event.app = app.handle();
+        event.collections = page_collections;
+        event.page = page;
+        event.per_page = per_page;
+        event.total_items = total_items;
+        event.total_pages = total_pages;
+        let result = trigger_response_chain(
+            &app.hooks().on_collections_list_request,
+            &mut event,
+            move |event| {
+                Box::pin(async move {
+                    if let Some(response) = short_circuit(&mut event.outcome()) {
+                        return response;
+                    }
+                    // Read the event at `next()` time, so a handler that edited
+                    // the page before calling it changes the response.
+                    list_response(
+                        std::mem::take(&mut event.collections),
+                        event.page,
+                        event.per_page,
+                        event.total_items,
+                        event.total_pages,
+                    )
+                })
+            },
+        )
+        .await;
+        return finish_response_chain(&mut event, result, "list");
+    }
+
+    list_response(page_collections, page, per_page, total_items, total_pages)
+}
+
+/// The default serialization of the collections list page.
+fn list_response(
+    page_collections: Vec<Collection>,
+    page: i64,
+    per_page: i64,
+    total_items: i64,
+    total_pages: i64,
+) -> Response {
+    let items: Vec<Value> = page_collections
         .iter()
         .map(Collection::to_api_value)
         .collect();
 
     Json(json!({
-        "page": params.page,
-        "perPage": params.per_page,
+        "page": page,
+        "perPage": per_page,
         "totalItems": total_items,
         "totalPages": total_pages,
         "items": items,
@@ -560,16 +740,59 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn view(app: &App, name: &str) -> Response {
-    match app.collection(name) {
-        Some(collection) => Json(collection.to_api_value()).into_response(),
+/// `GET /api/collections/{collection}` — Go's `collectionView`.
+///
+/// The view request hook runs after the cached collection is resolved and
+/// before the response is serialized (PocketBase fires it inside
+/// `collectionView`'s `e.JSON` callback). A handler may replace the collection
+/// it is handed; the response reflects the replacement.
+async fn view(app: &App, name: &str, hook_meta: Option<HookMeta>) -> Response {
+    let Some(collection) = app.collection(name) else {
         // Go's `FindCollectionByNameOrId` returned `sql.ErrNoRows`, which the
         // request log records as the raw 404 detail.
-        None => ApiError::not_found_row().into_response(),
-    }
+        return ApiError::not_found_row().into_response();
+    };
+
+    let Some((actor, context, hook_request)) = hook_meta else {
+        return Json(collection.to_api_value()).into_response();
+    };
+
+    let fallback = (*collection).clone();
+    let mut event = CollectionRequestEvent::new(Some((*collection).clone()), actor, context)
+        .with_request(hook_request);
+    event.app = app.handle();
+    let result = trigger_response_chain(
+        &app.hooks().on_collection_view_request,
+        &mut event,
+        move |event| {
+            let fallback = fallback.clone();
+            Box::pin(async move {
+                if let Some(response) = short_circuit(&mut event.outcome()) {
+                    return response;
+                }
+                // The response is serialized from the event at `next()` time,
+                // so a handler that replaced the collection changes what is
+                // returned.
+                let collection = event.collection.clone().unwrap_or(fallback);
+                Json(collection.to_api_value()).into_response()
+            })
+        },
+    )
+    .await;
+    finish_response_chain(&mut event, result, "view")
 }
 
 async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
+    // Captured before `read_collection_body` consumes the request. PocketBase
+    // fires `OnCollectionCreateRequest` after `BindBody` (the submitted model
+    // exists) and before `Save`, so the trigger below runs once the body has
+    // been bound into `collection`.
+    let hook_meta = if app.hooks().on_collection_create_request.is_empty() {
+        None
+    } else {
+        Some(collection_hook_meta(&request))
+    };
+
     let value = match read_collection_body(request, true).await {
         Ok(value) => value,
         Err(CollectionBodyError::Factory) => {
@@ -610,7 +833,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
         .and_then(Value::as_str)
         .is_none_or(str::is_empty);
 
-    let mut collection = match Collection::from_api_value(value) {
+    let collection = match Collection::from_api_value(value) {
         Ok(collection) => collection,
         Err(_) => {
             return ApiError::bad_request(
@@ -620,49 +843,62 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
         }
     };
 
+    // PocketBase's `OnCollectionCreateRequest` stage: the request body is
+    // bound, nothing is validated or saved yet. The validate/save/serialize
+    // work is the chain's terminal handler, so a handler that never calls
+    // `next()` skips it entirely. A handler may replace the collection; the
+    // replacement read at `next()` time is what runs. A handler error aborts
+    // with the generic 400 envelope.
+    let Some((actor, context, hook_request)) = hook_meta else {
+        return finish_collection_create(&app, collection, auto_id).await;
+    };
+
+    let app_handle = Arc::clone(&app);
+    let fallback = collection.clone();
+    let mut event =
+        CollectionRequestEvent::new(Some(collection), actor, context).with_request(hook_request);
+    event.app = app.handle();
+    let result = trigger_response_chain(
+        &app.hooks().on_collection_create_request,
+        &mut event,
+        move |event| {
+            let app = Arc::clone(&app_handle);
+            let fallback = fallback.clone();
+            Box::pin(async move {
+                if let Some(response) = short_circuit(&mut event.outcome()) {
+                    return response;
+                }
+                let collection = event.collection.take().unwrap_or(fallback);
+                finish_collection_create(&app, collection, auto_id).await
+            })
+        },
+    )
+    .await;
+    finish_response_chain(&mut event, result, "create")
+}
+
+/// The default work of `POST /api/collections` (PocketBase's `collectionCreate`
+/// `e.Next()` callback): normalize the generated id, run the validation stages,
+/// save, and serialize the stored collection.
+async fn finish_collection_create(
+    app: &App,
+    mut collection: Collection,
+    auto_id: bool,
+) -> Response {
     collection.prepare_for_save();
     if auto_id {
-        ensure_unique_generated_id(app.as_ref(), &mut collection);
+        ensure_unique_generated_id(app, &mut collection);
     }
-    let view_field_errors = derive_view_fields_for_save(app.as_ref(), &mut collection).await;
-
-    let mut validation_errors = match collection.validate() {
-        Ok(()) => Vec::new(),
-        Err(error) => error.validation_errors(),
-    };
-    validation_errors.extend(view_field_errors);
-    let rule_errors = rule_validation_errors(app.as_ref(), &collection);
-    drop_gated_identity_field_errors(&mut validation_errors, &rule_errors);
-    validation_errors.extend(rule_errors);
-    // `checkFieldValidators` (and with it the relation checks) is skipped when
-    // an earlier `Fields` validation stage already failed.
-    if !fields_validation_skipped(&validation_errors) {
-        validation_errors.extend(relation_validation_errors(app.as_ref(), &collection, None));
-    }
-    if let Some(error) = name_uniqueness_error(app.as_ref(), &collection, None) {
-        validation_errors.push(error);
-    } else if let Some(error) = internal_table_name_error(app.as_ref(), &collection, "").await {
-        validation_errors.push(error);
-    }
-    if !has_index_validation_error(&validation_errors) {
-        validation_errors.extend(existing_index_name_errors(app.as_ref(), &collection, "").await);
-    }
-    // Go's `validators.UniqueId` on the new collection id.
-    if app.collection(&collection.id).is_some() {
-        validation_errors.push(
-            ValidationError::new(
-                "validation_invalid_or_existing_id",
-                "The model id is invalid or already exists.",
-            )
-            .at("id"),
-        );
-    }
-    if !validation_errors.is_empty() {
-        return collection_validation_error("Failed to create collection.", validation_errors)
-            .into_response();
-    }
-
-    match app.save_collection(&mut collection, None).await {
+    // PocketBase's `Save` runs `OnModelCreate` first, its priority `-99`
+    // collection proxy fires `OnCollectionCreate` (`core/db.go:252-310`), then
+    // the model validator runs, then the execute slots. Ferrobase keeps the
+    // schema/rule validation in this layer, so it is the validation stage of
+    // `save_collection_with_validation`: the create hook runs first and its
+    // mutation is what validation rejects (or persists).
+    match app
+        .save_collection_with_validation(&mut collection, None, validate_collection_for_save)
+        .await
+    {
         Ok(()) => {
             let value = app
                 .collection(&collection.id)
@@ -670,13 +906,20 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Response {
                 .unwrap_or_else(|| collection.to_api_value());
             Json(value).into_response()
         }
-        Err(error) => {
-            collection_error("Failed to create collection.", error, app.as_ref()).into_response()
-        }
+        Err(error) => collection_error("Failed to create collection.", error, app).into_response(),
     }
 }
 
 async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> Response {
+    // Captured before `read_collection_body` consumes the request. PocketBase
+    // fires `OnCollectionUpdateRequest` after `BindBody` merged the patch onto
+    // the loaded collection and before the validating `Save`.
+    let hook_meta = if app.hooks().on_collection_update_request.is_empty() {
+        None
+    } else {
+        Some(collection_hook_meta(&request))
+    };
+
     let Some(old) = app.collection(&name) else {
         return ApiError::not_found_row().into_response();
     };
@@ -688,8 +931,7 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
         Ok(false) => {}
         Err(error) => {
             tracing::warn!(%error, "load collection row for update failed");
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
+            return ApiError::internal(GENERIC_HOOK_MESSAGE).into_response();
         }
     }
     let patch = match read_collection_body(request, false).await {
@@ -763,47 +1005,60 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
         }
     };
     preserve_auth_secrets(&old, &mut collection, &patch);
-    collection.prepare_for_save();
-    let view_field_errors = derive_view_fields_for_save(app.as_ref(), &mut collection).await;
 
-    let mut validation_errors = match collection.validate_update(&old) {
-        Ok(()) => Vec::new(),
-        Err(error) => error.validation_errors(),
+    // PocketBase's `OnCollectionUpdateRequest` stage: the patch is bound onto
+    // the loaded collection, nothing is validated or saved yet. The
+    // validate/save/serialize work is the chain's terminal handler, so a
+    // handler that never calls `next()` skips it. A handler may replace the
+    // collection; the replacement read at `next()` time is what
+    // `validate_collection_for_save` and the save pipeline see.
+    let Some((actor, context, hook_request)) = hook_meta else {
+        return finish_collection_update(&app, &old, collection).await;
     };
-    validation_errors.extend(view_field_errors);
-    let rule_errors = rule_validation_errors(app.as_ref(), &collection);
-    drop_gated_identity_field_errors(&mut validation_errors, &rule_errors);
-    validation_errors.extend(rule_errors);
-    if !fields_validation_skipped(&validation_errors) {
-        validation_errors.extend(relation_validation_errors(
-            app.as_ref(),
-            &collection,
-            Some(&old),
-        ));
-    }
-    if let Some(error) = name_uniqueness_error(app.as_ref(), &collection, Some(&old.id)) {
-        validation_errors.push(error);
-    } else if let Some(error) =
-        internal_table_name_error(app.as_ref(), &collection, &old.name).await
+
+    let app_handle = Arc::clone(&app);
+    let old_handle = Arc::clone(&old);
+    let fallback = collection.clone();
+    let mut event =
+        CollectionRequestEvent::new(Some(collection), actor, context).with_request(hook_request);
+    event.app = app.handle();
+    let result = trigger_response_chain(
+        &app.hooks().on_collection_update_request,
+        &mut event,
+        move |event| {
+            let app = Arc::clone(&app_handle);
+            let old = Arc::clone(&old_handle);
+            let fallback = fallback.clone();
+            Box::pin(async move {
+                if let Some(response) = short_circuit(&mut event.outcome()) {
+                    return response;
+                }
+                let collection = event.collection.take().unwrap_or(fallback);
+                finish_collection_update(&app, &old, collection).await
+            })
+        },
+    )
+    .await;
+    finish_response_chain(&mut event, result, "update")
+}
+
+/// The default work of `PATCH /api/collections/{collection}` (PocketBase's
+/// `collectionUpdate` `e.Next()` callback): normalize, validate against the
+/// loaded collection, save, and serialize the stored model.
+async fn finish_collection_update(
+    app: &App,
+    old: &Collection,
+    mut collection: Collection,
+) -> Response {
+    collection.prepare_for_save();
+    // PocketBase's `Save` fires `OnCollectionUpdate` (through `OnModelUpdate`,
+    // `core/db.go:355-420`) before the model validator; the patch has been bound
+    // and normalized, and the before-phase mutation is what the validation
+    // stage and the write see.
+    match app
+        .save_collection_with_validation(&mut collection, Some(old), validate_collection_for_save)
+        .await
     {
-        validation_errors.push(error);
-    }
-    if !has_index_validation_error(&validation_errors) {
-        validation_errors
-            .extend(existing_index_name_errors(app.as_ref(), &collection, &old.name).await);
-    }
-    if !validation_errors.is_empty() {
-        return collection_validation_error("Failed to update collection.", validation_errors)
-            .into_response();
-    }
-
-    // A rename must not collide with another collection (defensive: the
-    // validation above already turns it into a `data.name` error).
-    if collection.name != old.name && app.collection(&collection.name).is_some() {
-        return ApiError::bad_request("Failed to update collection.").into_response();
-    }
-
-    match app.save_collection(&mut collection, Some(&old)).await {
         Ok(()) => {
             // Go's `OnCollectionUpdate` hook detaches every live client of an
             // auth collection whose `authToken.secret` changed (all existing
@@ -813,9 +1068,9 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
             // collection save hooks, and an `authRule` change rotates the secret
             // there. Comparing the pre-save options misses that rotation and
             // leaves the live realtime clients authenticated (finding F5).
-            let auth_secret_rotated = auth_token_secret(&old) != auth_token_secret(&collection);
+            let auth_secret_rotated = auth_token_secret(old) != auth_token_secret(&collection);
             if auth_secret_rotated {
-                crate::records::unset_clients_auth_for_collection(&app, &collection);
+                crate::records::unset_clients_auth_for_collection(app, &collection);
             }
             let value = app
                 .collection(&collection.id)
@@ -823,10 +1078,179 @@ async fn update(State(app): State<Arc<App>>, name: String, request: Request) -> 
                 .unwrap_or_else(|| collection.to_api_value());
             Json(value).into_response()
         }
-        Err(error) => {
-            collection_error("Failed to update collection.", error, app.as_ref()).into_response()
-        }
+        Err(error) => collection_error("Failed to update collection.", error, app).into_response(),
     }
+}
+
+/// PocketBase's collection model validator (`Collection.Validate()` through
+/// `OnModelValidate`), used as the validation stage of
+/// [`App::save_collection_with_validation`].
+///
+/// It runs after the create/update before hooks, so a hook mutation is what the
+/// schema, rule, relation and uniqueness checks see — and can reject. `old`
+/// selects the create (`None`, [`Collection::validate`]) or update (`Some`,
+/// [`Collection::validate_update`]) flavour.
+fn validate_collection_for_save<'a>(
+    app: &'a App,
+    collection: &'a mut Collection,
+    old: Option<&'a Collection>,
+) -> ferrobase_core::app::CollectionValidationFuture<'a> {
+    Box::pin(async move {
+        let view_field_errors = derive_view_fields_for_save(app, collection).await;
+
+        let mut validation_errors = match old {
+            Some(original) => match collection.validate_update(original) {
+                Ok(()) => Vec::new(),
+                Err(error) => error.validation_errors(),
+            },
+            None => match collection.validate() {
+                Ok(()) => Vec::new(),
+                Err(error) => error.validation_errors(),
+            },
+        };
+        validation_errors.extend(view_field_errors);
+        // PocketBase's `checkProviderName` (`core/collection_model_auth_options.go:557-568`)
+        // resolves the provider kind through the runtime registry at save time.
+        // The schema owns only the identifier shape (it cannot see
+        // `ferrobase-auth`), so the registry half runs here, in the layer that
+        // depends on both crates.
+        let provider_errors = oauth2_provider_registry_errors(collection, &validation_errors);
+        validation_errors.extend(provider_errors);
+        let rule_errors = rule_validation_errors(app, collection);
+        drop_gated_identity_field_errors(&mut validation_errors, &rule_errors);
+        validation_errors.extend(rule_errors);
+        // `checkFieldValidators` (and with it the relation checks) is skipped
+        // when an earlier `Fields` validation stage already failed.
+        if !fields_validation_skipped(&validation_errors) {
+            validation_errors.extend(relation_validation_errors(app, collection, old));
+        }
+        if let Some(error) =
+            name_uniqueness_error(app, collection, old.map(|value| value.id.as_str()))
+        {
+            validation_errors.push(error);
+        } else if let Some(error) =
+            internal_table_name_error(app, collection, old.map_or("", |value| value.name.as_str()))
+                .await
+        {
+            validation_errors.push(error);
+        }
+        if !has_index_validation_error(&validation_errors) {
+            validation_errors.extend(
+                existing_index_name_errors(
+                    app,
+                    collection,
+                    old.map_or("", |value| value.name.as_str()),
+                )
+                .await,
+            );
+        }
+        // Go's `validators.UniqueId` on the new collection id.
+        if old.is_none() && app.collection(&collection.id).is_some() {
+            validation_errors.push(
+                ValidationError::new(
+                    "validation_invalid_or_existing_id",
+                    "The model id is invalid or already exists.",
+                )
+                .at("id"),
+            );
+        }
+        if !validation_errors.is_empty() {
+            // PocketBase reports a `Save` validation failure through
+            // `OnCollectionAfter{Create,Update}Error` too (`core/db.go:329-342`);
+            // the save pipeline fires those slots and returns this error
+            // unchanged, so the handler renders the same validation envelope.
+            return Err(ferrobase_core::Error::Validation(validation_errors));
+        }
+        // A rename must not collide with another collection (defensive: the
+        // validation above already turns it into a `data.name` error).
+        if let Some(original) = old
+            && collection.name != original.name
+            && app.collection(&collection.name).is_some()
+        {
+            return Err(ferrobase_core::Error::api(
+                400,
+                "Failed to update collection.",
+                json!({}),
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// PocketBase's `checkProviderName` at save time
+/// (`core/collection_model_auth_options.go:557-568`).
+///
+/// `auth.NewProviderByName` resolves the provider kind through the runtime
+/// registry (`auth.Providers`, Ferrobase's
+/// [`ferrobase_auth::providers`]), so a configured name with no registered
+/// factory is rejected with `validation_missing_provider` and the exact Go
+/// message `Invalid or missing provider with name {name}.`. A name registered
+/// by an application (Ferrobase's [`ferrobase_auth::providers::AuthProviders`])
+/// passes exactly like one of the 32 built-ins.
+///
+/// The check cannot live in `ferrobase-schema`: the schema crate does not see
+/// the registry because `ferrobase-auth` depends on it, not the other way
+/// round. The `ferrobase-api` collection save pipeline is the first layer that
+/// depends on both, so it runs this next to the schema validation (create,
+/// update and import).
+///
+/// Ordering matches Go's ozzo-validation walk:
+///
+/// - `OAuth2Config.Validate` returns early when OAuth2 is disabled, so
+///   providers of a disabled config are never checked.
+/// - The duplicate-name rule is a field rule that runs before ozzo validates
+///   the provider structs; when it fails, `validateSlice` is never reached and
+///   the duplicate is the only reported error. Its duplicate is already
+///   reported by the schema, so the whole registry check is skipped here.
+/// - A name the schema already rejected for its identifier *shape* keeps that
+///   error; Go reports both cases through the same `validation_missing_provider`
+///   envelope, so the path is not duplicated.
+fn oauth2_provider_registry_errors(
+    collection: &Collection,
+    existing: &[ValidationError],
+) -> Vec<ValidationError> {
+    let Ok(options) = collection.options.as_auth() else {
+        return Vec::new();
+    };
+    if !options.oauth2.enabled {
+        return Vec::new();
+    }
+    let Some(providers) = options.oauth2.providers.as_ref() else {
+        return Vec::new();
+    };
+
+    let mut seen: Vec<&str> = Vec::with_capacity(providers.len());
+    for provider in providers {
+        if provider.name.is_empty() {
+            continue;
+        }
+        if seen.contains(&provider.name.as_str()) {
+            // Go's duplicate-name field rule short-circuits the per-provider
+            // validation; the schema's `validation_duplicated_provider` is the
+            // only error PocketBase reports.
+            return Vec::new();
+        }
+        seen.push(provider.name.as_str());
+    }
+
+    providers
+        .iter()
+        .enumerate()
+        .filter(|(_, provider)| !provider.name.is_empty())
+        .filter(|(index, provider)| {
+            let path = format!("options.oauth2.providers.{index}.name");
+            !existing.iter().any(|error| error.path == path)
+                && ferrobase_auth::providers::resolve(&provider.name).is_none()
+        })
+        .map(|(index, provider)| {
+            ValidationError::new(
+                "validation_missing_provider",
+                format!("Invalid or missing provider with name {}.", provider.name),
+            )
+            .with_params([("name", json!(provider.name))])
+            .at(format!("options.oauth2.providers.{index}.name"))
+        })
+        .collect()
 }
 
 /// Returns the collection's auth-token signing secret (empty for non-auth
@@ -867,7 +1291,7 @@ async fn collection_row_missing(app: &App, id: &str) -> Result<bool, ferrobase_d
         .await
 }
 
-async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
+async fn delete(State(app): State<Arc<App>>, name: &str, hook_meta: Option<HookMeta>) -> Response {
     let Some(collection) = app.collection(name) else {
         return ApiError::not_found_row().into_response();
     };
@@ -884,16 +1308,52 @@ async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
         Ok(false) => {}
         Err(error) => {
             tracing::warn!(%error, "load collection row for delete failed");
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
+            return ApiError::internal(GENERIC_HOOK_MESSAGE).into_response();
         }
     }
 
+    // PocketBase's `OnCollectionDeleteRequest` stage: the collection is
+    // resolved and the row exists, `Delete` has not run yet. The delete and its
+    // post-delete side effects are the chain's terminal handler, so a handler
+    // that never calls `next()` skips them. A handler may replace the
+    // collection; the replacement read at `next()` time is what gets deleted.
+    let Some((actor, context, hook_request)) = hook_meta else {
+        return finish_collection_delete(&app, (*collection).clone()).await;
+    };
+
+    let app_handle = Arc::clone(&app);
+    let fallback = (*collection).clone();
+    let mut event = CollectionRequestEvent::new(Some((*collection).clone()), actor, context)
+        .with_request(hook_request);
+    event.app = app.handle();
+    let result = trigger_response_chain(
+        &app.hooks().on_collection_delete_request,
+        &mut event,
+        move |event| {
+            let app = Arc::clone(&app_handle);
+            let fallback = fallback.clone();
+            Box::pin(async move {
+                if let Some(response) = short_circuit(&mut event.outcome()) {
+                    return response;
+                }
+                let collection = event.collection.take().unwrap_or(fallback);
+                finish_collection_delete(&app, collection).await
+            })
+        },
+    )
+    .await;
+    finish_response_chain(&mut event, result, "delete")
+}
+
+/// The default work of `DELETE /api/collections/{collection}` (PocketBase's
+/// `collectionDelete` `e.Next()` callback): delete the collection, run the
+/// after-delete side effects, and answer `204 No Content`.
+async fn finish_collection_delete(app: &App, collection: Collection) -> Response {
     match app.delete_collection(&collection).await {
         Ok(()) => {
             // Go's `OnCollectionAfterDeleteSuccess` hook detaches the live
             // clients authenticated against a deleted auth collection.
-            crate::records::unset_clients_auth_for_collection(&app, &collection);
+            crate::records::unset_clients_auth_for_collection(app, &collection);
             if let Ok(storage) = app.async_storage() {
                 let _ = storage.delete_collection_dir(collection.id.clone()).await;
             }
@@ -901,11 +1361,33 @@ async fn delete(State(app): State<Arc<App>>, name: &str) -> Response {
         }
         Err(error) => {
             tracing::warn!(%error, "delete collection failed");
+            // A typed hook error (a model hook returning `Error::Api`) is
+            // rendered verbatim, before the delete envelope below.
+            if let Some(typed) = typed_hook_error(&error) {
+                return typed.into_response();
+            }
             // PocketBase builds the message from the references that blocked
             // the delete (`collectionDelete` in `apis/collection.go`):
             // `Failed to delete collection probably due to existing reference
-            // in a, b`. The names arrive sorted from the core integrity check.
-            if let ferrobase_core::Error::CollectionReferences { references, .. } = &error {
+            // in a, b`, and it probes `FindCollectionReferences` on **every**
+            // delete failure. A hook abort fires before the core integrity
+            // check, so the probe is what decides whether the names are known.
+            // The names arrive sorted from the core reference scan.
+            let references = match &error {
+                ferrobase_core::Error::CollectionReferences { references, .. } => {
+                    references.clone()
+                }
+                // Only a hook abort needs the probe: the core already attached
+                // the names to its own reference error, and the remaining
+                // failures keep the plain message they had before.
+                ferrobase_core::Error::Hook(_) => app
+                    .find_collection_references(&collection, std::slice::from_ref(&collection.id))
+                    .into_iter()
+                    .map(|(referencing, _)| referencing.name)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if !references.is_empty() {
                 return ApiError::bad_request(format!(
                     "Failed to delete collection probably due to existing reference in {}",
                     references.join(", ")
@@ -1507,19 +1989,25 @@ fn submitted_secret(patch: &Value, option: &str) -> bool {
 
 fn collection_error(message: &str, error: ferrobase_core::Error, _app: &App) -> ApiError {
     tracing::debug!(%error, message);
-    if matches!(error, ferrobase_core::Error::Hook(_)) {
-        // A model/collection hook abort is an internal handler failure, not a
-        // bind/validation error: PocketBase renders the generic 500 envelope.
-        return ApiError::internal("Something went wrong while processing your request.");
+    // A typed hook error (`Error::Api`, Go's `e.ForbiddenError()`) keeps its own
+    // status/message/data instead of the collection envelope.
+    if let Some(typed) = typed_hook_error(&error) {
+        return typed;
     }
     if let ferrobase_core::Error::Validation(errors) = error {
         return collection_validation_error(message, errors);
     }
+    // Go wraps *every* non-validation `App.Save` failure — a model/collection
+    // hook abort included — with the handler's
+    // `BadRequestError("<message> Raw error: \n"+err, nil)` (`apis/collection.go:109/141`).
+    // A hook abort is therefore a 4xx with the raw hook text, not a generic 500.
+    if matches!(error, ferrobase_core::Error::Hook(_)) {
+        return map_hook_error(HookStage::Collection(message.to_owned()), &error);
+    }
     // Go: `BadRequestError("Failed to create/update collection. Raw error: \n"+err.Error(), nil)`.
-    ApiError::bad_request(format!(
-        "{message} Raw error: \n{}",
-        go_error_message(&error)
-    ))
+    // Database failures keep the Go-style sqlite message (the compat oracle
+    // asserts it), so the raw text is not re-derived from `Display`.
+    collection_hook_error(message, &go_error_message(&error))
 }
 
 /// Builds PocketBase's nested `data` object from dotted validation paths.
@@ -2048,6 +2536,15 @@ pub(crate) async fn import(State(app): State<Arc<App>>, request: Request) -> Res
         return error.into_response();
     }
 
+    // Captured before the body is read: `OnCollectionsImportRequest` (plain,
+    // untagged) fires after the form is validated and before the import
+    // applies anything, and its event carries the request metadata.
+    let hook_meta = if app.hooks().on_collections_import_request.is_empty() {
+        None
+    } else {
+        Some(collection_hook_meta(&request))
+    };
+
     // Go binds the import form from JSON and from urlencoded/multipart bodies
     // (`BindBody`); form values stay strings, so a `collections` value can never
     // populate the `[]map[string]any` field (Go errors with the same loading
@@ -2099,7 +2596,7 @@ pub(crate) async fn import(State(app): State<Arc<App>>, request: Request) -> Res
         }
     }
 
-    match import_collections(&app, raw_items, delete_missing).await {
+    match import_collections(&app, raw_items, delete_missing, hook_meta).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(response) => response,
     }
@@ -2122,6 +2619,48 @@ struct PlannedImport {
     to_save: Vec<PlannedCollection>,
 }
 
+/// Rebuilds the import plan around the list an `on_collections_import_request`
+/// handler left in the event.
+///
+/// The plan entry is matched by collection id so an in-place mutation (or a
+/// rename) keeps the `original`/`auto_id` metadata the uniqueness simulation
+/// needs. Collections the handler *added* have no plan entry: their stored
+/// counterpart is looked up by id or name, exactly like the initial bind.
+/// Plan entries the handler removed are dropped from the import.
+fn reconcile_planned_import(
+    planned: Vec<PlannedCollection>,
+    replaced: Vec<Collection>,
+    existing: &[Collection],
+) -> Vec<PlannedCollection> {
+    let mut by_id: HashMap<String, PlannedCollection> = planned
+        .into_iter()
+        .map(|planned| (planned.collection.id.clone(), planned))
+        .collect();
+
+    replaced
+        .into_iter()
+        .map(|collection| {
+            let (original, auto_id) = match by_id.remove(&collection.id) {
+                Some(planned) => (planned.original, planned.auto_id),
+                None => (
+                    existing
+                        .iter()
+                        .find(|candidate| {
+                            candidate.id == collection.id || candidate.name == collection.name
+                        })
+                        .cloned(),
+                    false,
+                ),
+            };
+            PlannedCollection {
+                collection,
+                original,
+                auto_id,
+            }
+        })
+        .collect()
+}
+
 /// Validates the whole payload and plans the import without writing anything.
 ///
 /// Matching, merging, field extension and the row-uniqueness checks happen
@@ -2133,8 +2672,9 @@ async fn import_collections(
     app: &App,
     raw_items: Vec<Value>,
     delete_missing: bool,
+    hook_meta: Option<HookMeta>,
 ) -> Result<(), Response> {
-    let mut planned = plan_import(app, raw_items, delete_missing).await?;
+    let mut planned = plan_import(app, raw_items, delete_missing, hook_meta).await?;
 
     // The whole apply phase runs on one transaction-scoped connection so a
     // later failure rolls back the earlier deletes and saves. The write
@@ -2331,6 +2871,11 @@ fn validate_planned_import(app: &App, planned: &PlannedImport) -> Result<(), Res
                 Err(error) => error.validation_errors(),
             },
         };
+        // The import path runs `SaveNoValidate` and then the collection
+        // validator (PB's `ImportCollections`), so the same registry check
+        // applies to imported provider names.
+        let provider_errors = oauth2_provider_registry_errors(collection, &validation_errors);
+        validation_errors.extend(provider_errors);
         let rule_errors = rule_validation_errors_with(&schema, collection);
         drop_gated_identity_field_errors(&mut validation_errors, &rule_errors);
         validation_errors.extend(rule_errors);
@@ -2391,6 +2936,7 @@ async fn plan_import(
     app: &App,
     raw_items: Vec<Value>,
     delete_missing: bool,
+    hook_meta: Option<HookMeta>,
 ) -> Result<PlannedImport, Response> {
     let existing = app.collections();
     // Tables/views that don't belong to a collection (`_migrations`, etc.).
@@ -2493,6 +3039,112 @@ async fn plan_import(
         });
     }
 
+    // PocketBase's `OnCollectionsImportRequest` stage: the submitted payload is
+    // decoded (the model objects the save would receive exist), nothing has
+    // been written yet. The planning of the deletes/saves is the chain's
+    // terminal handler, so a handler that never calls `next()` leaves the
+    // import untouched and answers PocketBase's empty `200 OK`. A handler may
+    // replace the list and `delete_missing`; the event is read at `next()`
+    // time. A handler that writes a response wins over both: the API returns it
+    // and the import is never planned, so nothing is written. A handler error
+    // aborts the import with the generic 400 envelope (the outer transaction
+    // never opens).
+    let Some((actor, context, hook_request)) = hook_meta else {
+        return finish_import_plan(planned, delete_missing, existing, internal_tables);
+    };
+
+    let before: Vec<Collection> = planned
+        .iter()
+        .map(|planned| planned.collection.clone())
+        .collect();
+    let mut event =
+        CollectionsImportRequestEvent::new(before.clone(), delete_missing, actor, context)
+            .with_request(hook_request);
+    event.app = app.handle();
+
+    // The default work's `PlannedImport`/error travels through a one-shot cell;
+    // a response the handler wrote is taken from the event's own slot.
+    let planned_slot = Arc::new(std::sync::Mutex::new(Some(planned)));
+    let outcome = Arc::new(std::sync::Mutex::new(
+        None::<Result<PlannedImport, Response>>,
+    ));
+    let existing_handle = Arc::clone(&existing);
+    let outcome_handle = Arc::clone(&outcome);
+    let before_handle = before.clone();
+    let result = app
+        .hooks()
+        .on_collections_import_request
+        .trigger_chain(
+            &mut event,
+            move |event: &mut CollectionsImportRequestEvent| {
+                let planned = Arc::clone(&planned_slot);
+                let existing = Arc::clone(&existing_handle);
+                let outcome = Arc::clone(&outcome_handle);
+                let before = before_handle.clone();
+                let internal_tables = internal_tables.clone();
+                Box::pin(async move {
+                    // A handler that already answered the request must not be
+                    // answered twice: a written response short-circuits the
+                    // plan (PocketBase's `e.Written()`).
+                    if let Some(response) = event.take_response() {
+                        ResponseSlot::set_response(event, response);
+                        return Ok(());
+                    }
+                    // The chain cursor already decides whether the default
+                    // runs (`next()` called); the legacy flag is derived in
+                    // `outcome()`, so the default no longer consults it.
+                    let Some(planned) = planned.lock().unwrap().take() else {
+                        return Ok(());
+                    };
+                    let delete_missing = event.delete_missing;
+                    let planned = if event.collections == before {
+                        planned
+                    } else {
+                        reconcile_planned_import(
+                            planned,
+                            std::mem::take(&mut event.collections),
+                            existing.as_slice(),
+                        )
+                    };
+                    let planned =
+                        finish_import_plan(planned, delete_missing, existing, internal_tables);
+                    *outcome.lock().unwrap() = Some(planned);
+                    Ok(())
+                })
+            },
+        )
+        .await;
+
+    if let Err(handler_error) = result {
+        // A stored response is already on the wire in Go, so it wins over the
+        // handler error exactly like every other request hook.
+        if let Some(response) = response_override(&mut event) {
+            return Err(response);
+        }
+        tracing::warn!(%handler_error, "collections import request hook failed");
+        return Err(map_hook_error(HookStage::Request, &handler_error).into_response());
+    }
+    // A response the handler wrote replaces the default import entirely: the
+    // plan is dropped, the transaction never opens and nothing is written.
+    if let Some(response) = response_override(&mut event) {
+        return Err(response);
+    }
+    match outcome.lock().unwrap().take() {
+        Some(planned) => planned,
+        // No `next()` and no stored response: the empty `200 OK`.
+        None => Err(default_skipped_response()),
+    }
+}
+
+/// The default work of `PUT /api/collections/import` (PocketBase's
+/// `collectionsImport` `e.Next()` callback): order the views last, plan the
+/// `deleteMissing` set and simulate `SaveNoValidate` over the imported list.
+fn finish_import_plan(
+    mut planned: Vec<PlannedCollection>,
+    delete_missing: bool,
+    existing: Arc<Vec<Collection>>,
+    internal_tables: Vec<String>,
+) -> Result<PlannedImport, Response> {
     // Views last: their query may depend on the other imported collections.
     planned.sort_by_key(|planned| planned.collection.is_view());
 

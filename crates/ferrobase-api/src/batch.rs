@@ -42,14 +42,16 @@ use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use ferrobase_core::App;
+use ferrobase_core::{App, BatchItem, BatchRequestEvent, UploadDescriptor};
 use ferrobase_db::{LOCK_RETRY_MAX_ATTEMPTS, lock_retry_delay};
 use ferrobase_files::Upload;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::auth::AuthContext;
+use crate::collections::{finish_response_chain, trigger_response_chain};
 use crate::error::ApiError;
+use crate::record_hooks::{default_skipped_response, short_circuit};
 use crate::records;
 
 /// Fallback batch body limit (~128MB), matching `BatchConfig.MaxBodySize`.
@@ -67,7 +69,9 @@ const INVALID_BATCH_MESSAGE: &str = "Invalid batch request data.";
 const BATCH_FAILED_MESSAGE: &str = "Batch transaction failed.";
 const BATCH_ITEM_FAILED_CODE: &str = "batch_request_failed";
 const BATCH_ITEM_FAILED_MESSAGE: &str = "Batch request failed.";
-const GENERIC_ERROR_MESSAGE: &str = "Something went wrong while processing your request.";
+/// PocketBase's default `400`/`500` envelope message (the batch items reuse
+/// the record/request-hook text).
+const GENERIC_ERROR_MESSAGE: &str = crate::hook_errors::GENERIC_HOOK_MESSAGE;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -221,6 +225,12 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
     // the request is split.
     let client_ip = crate::request_log::client_ip(&app, &request).unwrap_or_default();
 
+    // `OnBatchRequest` fires after the form was validated and before the first
+    // sub-request; the metadata is only materialized when a handler is bound.
+    let hook_bound = !app.hooks().on_batch_request.is_empty();
+    let request_info = hook_bound
+        .then(|| records::RequestInfo::from_http(&request, records::REQUEST_CONTEXT_DEFAULT));
+
     let (parts, body) = request.into_parts();
 
     // `applyBodyLimit` optimistically rejects on the declared content length and
@@ -247,6 +257,11 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
             return read_body_error();
         }
     };
+
+    // The hook payload's `e.Request` snapshot: the batch body is already in
+    // memory, so the request context can carry it (PocketBase's handler could
+    // bind the same bytes).
+    let hook_body = hook_bound.then(|| bytes.to_vec());
 
     let content_type = parts
         .headers
@@ -303,6 +318,99 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
         .cloned();
     let base_headers = parts.headers.clone();
 
+    if !hook_bound {
+        return execute_batch(
+            &app,
+            auth,
+            base_headers,
+            requests,
+            rate_limit,
+            &client_ip,
+            timeout_secs,
+        )
+        .await;
+    }
+
+    // `OnBatchRequest` runs once per HTTP request: it is deliberately outside
+    // the retry loop inside `execute_batch`, so a replayed transaction does not
+    // fire it again. The transaction/sub-request run is the chain's terminal
+    // handler, so a handler that never calls `next()` runs no sub-request and
+    // answers PocketBase's empty `200 OK`.
+    let items = batch_items(&requests);
+    // PocketBase's `OnBatchRequest` event exposes the parsed `RequestInfo` with
+    // its staged uploads; Ferrobase puts the flattened descriptors on the
+    // request context (and keeps them on each item as before).
+    let hook_request = hook_bound.then(|| {
+        let uploads = items
+            .iter()
+            .flat_map(|item| item.uploads.iter().cloned())
+            .collect();
+        Arc::new(
+            crate::request_context::from_parts(&parts, hook_body.as_deref()).with_uploads(uploads),
+        )
+    });
+    let mut event = BatchRequestEvent::new(
+        items,
+        crate::record_hooks::actor_from_auth(auth.as_ref()),
+        crate::record_hooks::request_context(auth.as_ref(), request_info.as_ref()),
+    )
+    .with_request(hook_request);
+    event.app = app.handle();
+
+    let state = Arc::new(std::sync::Mutex::new(Some((
+        requests,
+        auth,
+        base_headers,
+        rate_limit,
+    ))));
+    let app_handle = Arc::clone(&app);
+    let client_ip_handle = client_ip.clone();
+    let result = trigger_response_chain(&app.hooks().on_batch_request, &mut event, move |event| {
+        let app = Arc::clone(&app_handle);
+        let state = Arc::clone(&state);
+        let client_ip = client_ip_handle.clone();
+        Box::pin(async move {
+            if let Some(response) = short_circuit(&mut event.outcome()) {
+                return response;
+            }
+            let Some((requests, auth, headers, rate_limit)) = state.lock().unwrap().take() else {
+                return default_skipped_response();
+            };
+            // Read `event.items` at `next()` time: a handler that rewrote the
+            // batch before calling `next()` changes what executes.
+            let requests = apply_batch_items(requests, std::mem::take(&mut event.items));
+            execute_batch(
+                &app,
+                auth,
+                headers,
+                requests,
+                rate_limit,
+                &client_ip,
+                timeout_secs,
+            )
+            .await
+        })
+    })
+    .await;
+    let response = finish_response_chain(&mut event, result, "batch");
+    // A handler that staged replacement bytes but aborted or short-circuited the
+    // batch never let `apply_batch_items` read (and delete) its temp files.
+    discard_replacement_files(&event.items);
+    response
+}
+
+/// The default work of `POST /api/batch` (PocketBase's `batchTransaction`
+/// `e.Next()` callback): run every item in one transaction and serialize the
+/// per-item results.
+async fn execute_batch(
+    app: &Arc<App>,
+    auth: Option<AuthContext>,
+    base_headers: HeaderMap,
+    requests: Vec<BatchRequest>,
+    rate_limit: Option<crate::rate_limit::RateLimitState>,
+    client_ip: &str,
+    timeout_secs: u64,
+) -> Response {
     // PocketBase retries SQLite busy/locked failures with a bounded schedule
     // (`execLockRetry`: 12 retries, 100 ms -> 1 s). The batch is a single
     // multi-statement unit, so the batch owner — not the individual item
@@ -331,12 +439,12 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
         let processed = records::track_lock_contention(
             Arc::clone(&lock_contention),
             transaction.run(process(
-                &app,
+                app,
                 auth.clone(),
                 &base_headers,
                 &requests,
                 rate_limit.as_ref(),
-                &client_ip,
+                client_ip,
             )),
         );
         let processed = effects.scope(processed);
@@ -345,7 +453,7 @@ async fn batch(State(app): State<Arc<App>>, request: Request) -> Response {
         match outcome {
             Ok(Ok(results)) => match transaction.commit() {
                 Ok(()) => {
-                    effects.flush(&app).await;
+                    effects.flush(app).await;
                     return Json(Value::Array(results)).into_response();
                 }
                 Err(error) => {
@@ -751,6 +859,183 @@ fn validate_requests(form: BatchForm, max_requests: usize) -> Result<Vec<BatchRe
 
 fn invalid_batch(data: Value) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, INVALID_BATCH_MESSAGE, data)
+}
+
+/// Builds the mutable snapshot `OnBatchRequest` exposes for the validated
+/// items (PocketBase's `BatchRequestEvent.Batch`).
+///
+/// The chain's default closure reads `event.items` at `next()` time, so a
+/// handler that rewrites a method/url/body/upload descriptor before calling
+/// `next()` changes what the transaction executes.
+fn batch_items(requests: &[BatchRequest]) -> Vec<BatchItem> {
+    requests
+        .iter()
+        .map(|item| BatchItem {
+            method: item.method.clone().unwrap_or_default(),
+            url: item.url.clone().unwrap_or_default(),
+            body: item.body.clone(),
+            headers: item.headers.clone().unwrap_or_default(),
+            uploads: item.uploads.iter().map(upload_descriptor).collect(),
+        })
+        .collect()
+}
+
+/// Describes one staged part for [`BatchItem::uploads`].
+///
+/// `name` is the already-normalized filename the internal request submits (Go's
+/// `filesystem.File.Name`), `field` is the multipart key the part was attached
+/// under (the suffix of `requests.N.<field>`; PocketBase's
+/// `e.FindUploadedFiles(field)` key and the body value the internal request
+/// replaces), `mime` is the client-declared part type when there is one and the
+/// bytes-detected type otherwise (the value storage would record), and
+/// `temp_path` is `None` because the batch parser stages the bytes in memory
+/// instead of Go's multipart temporary files. A handler that replaces the bytes
+/// (`UploadDescriptor::set_bytes`) stages its own temporary file and the API
+/// reads it back in [`apply_batch_items`].
+///
+/// # Field key (PocketBase parity)
+///
+/// The field is the **inner** form key (`files`), not the outer submission key
+/// (`requests.0.files`). PocketBase strips the prefix when it stages the parts
+/// (`apis/batch.go:131` → `extractPrefixedFiles` stores
+/// `strings.TrimPrefix(key, "requests.N.")` in `InternalRequest.Body`), then
+/// re-submits each staged part under that inner key
+/// (`apis/batch.go:408-432`, `mw.CreateFormFile(key, ...)`). The internal
+/// record request therefore answers `e.FindUploadedFiles("files")`
+/// (`apis/record_crud.go:744-756`), so the replay key — which is what this
+/// descriptor feeds through [`apply_descriptor_field`] — is the inner one.
+fn upload_descriptor(upload: &BatchUpload) -> UploadDescriptor {
+    let staged = &upload.upload;
+    UploadDescriptor {
+        name: staged.original_name.clone(),
+        field: Some(upload.field.clone()),
+        size: staged.bytes.len() as u64,
+        mime: staged
+            .content_type
+            .clone()
+            .unwrap_or_else(|| ferrobase_files::mime::detect_content_type(&staged.bytes)),
+        temp_path: None,
+    }
+}
+
+/// Rebuilds the validated items from the (possibly rewritten) hook output.
+///
+/// Every item keeps the files whose [`UploadDescriptor`] is still listed in
+/// [`BatchItem::uploads`], in exactly that order, so a handler can delete a
+/// staged file, change the submission order or replace its bytes. An untouched
+/// descriptor is matched back to its staged bytes by name and size, which is the
+/// only identity it carries: an entry the handler invented or renamed has
+/// nothing to submit and is dropped, and items the handler added never have
+/// uploads. A descriptor whose bytes were replaced through
+/// [`UploadDescriptor::set_bytes`] carries a temporary file instead, so it is
+/// matched by name only and the staged part's bytes are overwritten with the new
+/// content and size. Staged files whose item was dropped are dropped with it.
+///
+/// The multipart field travels with the matched staged part, so a rewritten
+/// upload still lands in the same form field; see [`rebuild_uploads`].
+fn apply_batch_items(original: Vec<BatchRequest>, items: Vec<BatchItem>) -> Vec<BatchRequest> {
+    // One pool across all items: matching by name/size lets the files follow
+    // their descriptors even when the handler reorders or removes whole items.
+    let mut staged: Vec<Option<BatchUpload>> = original
+        .into_iter()
+        .flat_map(|request| request.uploads)
+        .map(Some)
+        .collect();
+
+    items
+        .into_iter()
+        .map(|item| BatchRequest {
+            method: Some(item.method),
+            url: Some(item.url),
+            body: item.body,
+            headers: Some(item.headers),
+            uploads: rebuild_uploads(&mut staged, &item.uploads),
+        })
+        .collect()
+}
+
+/// Picks the staged parts still referenced by `descriptors`, in descriptor order.
+///
+/// An untouched descriptor matches a staged part by name and size. A descriptor
+/// whose bytes were replaced carries a temporary file instead, so it matches by
+/// name only and the staged part's bytes are overwritten with the replacement.
+/// Each staged part is picked at most once, so a duplicated descriptor does not
+/// submit the same bytes twice.
+///
+/// The multipart field is carried over from the matched staged part, so a
+/// rewritten upload still submits under its original field. A descriptor that
+/// names a different field re-keys the part; one whose field is unknown (`None`)
+/// keeps the staged part's field.
+fn rebuild_uploads(
+    staged: &mut [Option<BatchUpload>],
+    descriptors: &[UploadDescriptor],
+) -> Vec<BatchUpload> {
+    let mut uploads = Vec::with_capacity(descriptors.len());
+    for descriptor in descriptors {
+        if let Some(path) = descriptor.temp_path.as_deref() {
+            // The replacement file is event-scoped: read it before removing it,
+            // so the hook cannot make the API submit the same bytes twice.
+            let replacement = std::fs::read(path);
+            let _ = std::fs::remove_file(path);
+            let Ok(bytes) = replacement else {
+                // The staged file vanished (or was forged): nothing to submit.
+                continue;
+            };
+            let position = staged.iter().position(|candidate| {
+                candidate
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.upload.original_name == descriptor.name)
+            });
+            if let Some(position) = position
+                && let Some(mut upload) = staged[position].take()
+            {
+                upload.upload.bytes = bytes;
+                apply_descriptor_field(&mut upload, descriptor);
+                uploads.push(upload);
+            }
+            continue;
+        }
+        let position = staged.iter().position(|candidate| {
+            candidate.as_ref().is_some_and(|candidate| {
+                candidate.upload.original_name == descriptor.name
+                    && candidate.upload.bytes.len() as u64 == descriptor.size
+            })
+        });
+        let Some(position) = position else {
+            // No staged bytes behind this descriptor (added or renamed by the
+            // handler): there is nothing to submit, so it is dropped.
+            continue;
+        };
+        if let Some(mut upload) = staged[position].take() {
+            apply_descriptor_field(&mut upload, descriptor);
+            uploads.push(upload);
+        }
+    }
+    uploads
+}
+
+/// Carries the descriptor's multipart field onto the staged part it matched.
+///
+/// A `None` field means the handler does not know (or does not care about) the
+/// field, so the staged part keeps the field it was submitted under.
+fn apply_descriptor_field(upload: &mut BatchUpload, descriptor: &UploadDescriptor) {
+    if let Some(field) = &descriptor.field {
+        upload.field.clone_from(field);
+    }
+}
+
+/// Deletes the temporary files [`UploadDescriptor::set_bytes`] staged for a
+/// batch.
+///
+/// [`apply_batch_items`] reads and removes them on the normal path. When the hook
+/// aborts or short-circuits, the descriptors never reach it, so the files still
+/// referenced by the event are swept here.
+fn discard_replacement_files(items: &[BatchItem]) {
+    for upload in items.iter().flat_map(|item| &item.uploads) {
+        if let Some(path) = upload.temp_path.as_deref() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Reports the first failing item, matching `BatchResponseError`.

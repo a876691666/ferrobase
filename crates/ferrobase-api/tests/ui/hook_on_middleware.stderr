@@ -1,0 +1,12 @@
+error[E0277]: the trait bound `Rejected: ferrobase_core::hook_ctx::Hook<_>` is not satisfied
+  --> tests/ui/hook_on_middleware.rs:24:1
+   |
+24 | #[ferrobase_hook_derive::hook(module = "audit", RecordCreateSuccess, default)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `ferrobase_core::hook_ctx::Hook<_>` is not implemented for `Rejected`
+  --> tests/ui/hook_on_middleware.rs:20:1
+   |
+20 | struct Rejected;
+   | ^^^^^^^^^^^^^^^
+   = note: this error originates in the attribute macro `ferrobase_hook_derive::hook` (in Nightly builds, run with -Z macro-backtrace for more info)

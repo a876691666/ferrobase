@@ -559,27 +559,34 @@ impl OAuth2Provider {
         }
     }
 
-    /// Builds a provider by upstream name.
+    /// Builds a provider by name.
+    ///
+    /// Resolution order matches PocketBase's `auth.NewProviderByName`: a
+    /// provider registered at runtime in [`crate::providers::AuthProviders`]
+    /// wins over the built-in [`PROVIDERS`] table, so a plugin can register or
+    /// override a provider kind under a name.
     ///
     /// # Errors
     ///
-    /// Returns [`AuthError::UnknownProvider`] when the name is not registered by
-    /// PocketBase v0.42.3. Use [`OAuth2Provider::from_extension`] for the
-    /// Ferrobase extension providers.
+    /// Returns [`AuthError::UnknownProvider`] when the name is registered
+    /// neither at runtime nor by PocketBase v0.42.3. Use
+    /// [`OAuth2Provider::from_extension`] for the Ferrobase extension
+    /// providers.
     pub fn new(name: &str) -> Result<Self> {
-        let defaults = get(name).ok_or_else(|| AuthError::UnknownProvider(name.to_owned()))?;
-        Ok(Self::from_defaults(defaults))
+        crate::providers::resolve(name).ok_or_else(|| AuthError::UnknownProvider(name.to_owned()))
     }
 
     /// Builds a provider by name, also accepting Ferrobase extension providers.
+    ///
+    /// As with [`OAuth2Provider::new`], a provider registered at runtime takes
+    /// precedence over the static tables.
     ///
     /// # Errors
     ///
     /// Returns [`AuthError::UnknownProvider`] when the name is unknown.
     pub fn from_extension(name: &str) -> Result<Self> {
-        let defaults =
-            get_with_extensions(name).ok_or_else(|| AuthError::UnknownProvider(name.to_owned()))?;
-        Ok(Self::from_defaults(defaults))
+        crate::providers::resolve_with_extensions(name)
+            .ok_or_else(|| AuthError::UnknownProvider(name.to_owned()))
     }
 
     /// Sets the client id.
@@ -925,18 +932,22 @@ pub struct OAuth2ProviderConfig {
 }
 
 impl OAuth2ProviderConfig {
-    /// Materializes an upstream PocketBase provider, applying the same overrides
-    /// as Go's `OAuth2ProviderConfig.InitProvider` (empty override values are
-    /// ignored).
+    /// Materializes a provider, applying the same overrides as Go's
+    /// `OAuth2ProviderConfig.InitProvider` (empty override values are ignored).
+    ///
+    /// The provider kind is resolved exactly like PocketBase's
+    /// `auth.NewProviderByName`: a provider registered at runtime in
+    /// [`crate::providers::AuthProviders`] wins over the built-in
+    /// [`PROVIDERS`] table.
     ///
     /// # Errors
     ///
-    /// Returns [`AuthError::UnknownProvider`] when the name is not registered by
-    /// PocketBase v0.42.3.
+    /// Returns [`AuthError::UnknownProvider`] when the name is registered
+    /// neither at runtime nor by PocketBase v0.42.3.
     pub fn provider(&self) -> Result<OAuth2Provider> {
-        let defaults =
-            get(&self.name).ok_or_else(|| AuthError::UnknownProvider(self.name.clone()))?;
-        Ok(self.materialize(defaults))
+        let provider = crate::providers::resolve(&self.name)
+            .ok_or_else(|| AuthError::UnknownProvider(self.name.clone()))?;
+        Ok(self.materialize(provider))
     }
 
     /// Like [`OAuth2ProviderConfig::provider`] but also resolves the Ferrobase
@@ -946,13 +957,17 @@ impl OAuth2ProviderConfig {
     ///
     /// Returns [`AuthError::UnknownProvider`] when the name is unknown.
     pub fn provider_with_extensions(&self) -> Result<OAuth2Provider> {
-        let defaults = get_with_extensions(&self.name)
+        let provider = crate::providers::resolve_with_extensions(&self.name)
             .ok_or_else(|| AuthError::UnknownProvider(self.name.clone()))?;
-        Ok(self.materialize(defaults))
+        Ok(self.materialize(provider))
     }
 
-    fn materialize(&self, defaults: &ProviderDefaults) -> OAuth2Provider {
-        let mut provider = OAuth2Provider::from_defaults(defaults);
+    fn materialize(&self, provider: OAuth2Provider) -> OAuth2Provider {
+        let mut provider = provider;
+        // The config entry's name is authoritative: a runtime-registered
+        // factory may return a template whose `name` is a placeholder, and
+        // `/auth-methods`/`_externalAuths` must use the configured name.
+        provider.name.clone_from(&self.name);
 
         if !self.client_id.is_empty() {
             provider.client_id.clone_from(&self.client_id);
@@ -1152,6 +1167,49 @@ mod tests {
             OAuth2Provider::new("myspace").unwrap_err(),
             AuthError::UnknownProvider("myspace".into())
         );
+    }
+
+    #[test]
+    fn a_registered_provider_is_materialized_like_a_builtin() {
+        let _guard = crate::providers::lock_registry();
+        let config = OAuth2ProviderConfig {
+            name: "telegram_registry_test".into(),
+            client_id: "telegram-id".into(),
+            client_secret: "telegram-secret".into(),
+            ..OAuth2ProviderConfig::default()
+        };
+
+        // Without a registration the config is rejected exactly like
+        // `auth.NewProviderByName` rejects an unknown name.
+        assert_eq!(
+            config.provider().unwrap_err(),
+            AuthError::UnknownProvider("telegram_registry_test".into())
+        );
+
+        let mut registered = OAuth2Provider::from_defaults(&ProviderDefaults {
+            name: "telegram_registry_test",
+            display_name: "Telegram",
+            auth_url: "https://oauth.telegram.org/auth",
+            token_url: "https://oauth.telegram.org/token",
+            user_info_url: "https://oauth.telegram.org/me",
+            scopes: &["profile"],
+            pkce: true,
+            order: 200,
+            upstream: false,
+        });
+        registered.display_name = "Telegram".to_owned();
+        crate::providers::AuthProviders::register_provider("telegram_registry_test", registered);
+
+        let provider = config.provider().expect("registered provider");
+        // The registered kind supplies the endpoints ...
+        assert_eq!(provider.auth_url, "https://oauth.telegram.org/auth");
+        assert_eq!(provider.token_url, "https://oauth.telegram.org/token");
+        // ... and the collection config still supplies the credentials.
+        assert_eq!(provider.client_id, "telegram-id");
+        assert_eq!(provider.client_secret, "telegram-secret");
+
+        crate::providers::AuthProviders::unregister("telegram_registry_test");
+        assert!(config.provider().is_err());
     }
 
     #[test]

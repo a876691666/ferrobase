@@ -1,8 +1,8 @@
 //! Record-list page and count statements (`ListQuery`).
 //!
-//! [`crate::SelectQuery`] models a single-table SELECT whose projection is a
-//! column list, whose ORDER BY is one or more quoted columns, and whose count
-//! is `SELECT COUNT(*)`. PocketBase's record list is a different shape:
+//! [`crate::SelectQuery`] models a SELECT whose projection is a column list,
+//! whose ORDER BY is one or more quoted columns, and whose count is
+//! `SELECT COUNT(*)`. PocketBase's record list is a different shape:
 //!
 //! - the base projection is `"table".*`, so columns added by resolver joins
 //!   never leak into the serialized record;
@@ -14,11 +14,14 @@
 //! - the page count is `COUNT(DISTINCT "table".id)` over the same joins and
 //!   WHERE clause.
 //!
-//! [`ListQuery`] keeps that structural shape in dbx. Table names, join SQL and
-//! ORDER BY terms are trusted resolver output (the same rule as [`crate::RawExpr`]);
-//! only the WHERE expression values and the paging values are bound, and they
-//! are numbered by one [`crate::BuildContext`] in render order
-//! (WHERE values first, then `LIMIT`/`OFFSET`).
+//! [`ListQuery`] keeps that structural shape as a thin wrapper over
+//! [`crate::SelectQuery`]: it builds the record-list projection
+//! (`"table".*`), sets the join list, DISTINCT flag, trusted ORDER BY terms and
+//! paging on the inner query, and delegates both renderers. Table names, join
+//! SQL and ORDER BY terms are trusted resolver output (the same rule as
+//! [`crate::RawExpr`]); only the WHERE expression values and the paging values
+//! are bound, and they are numbered by one [`crate::BuildContext`] in render
+//! order (join values first, then WHERE values, then `LIMIT`/`OFFSET`).
 //!
 //! ```
 //! use ferrobase_dbx::{HashExp, Join, ListQuery, params};
@@ -42,178 +45,88 @@
 //! );
 //! ```
 
-use serde_json::Value;
+use crate::error::Result;
+use crate::expression::{Expression, SqlExpr};
+use crate::query::SelectQuery;
 
-use crate::error::{DbxError, Result};
-use crate::expression::{
-    BuildContext, Expression, SqlExpr, quote_identifier, quote_simple_table_name,
-};
-use crate::raw::RawExpr;
-
-/// The join keyword a [`Join`] renders.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum JoinKind {
-    /// `LEFT JOIN` (the resolver's dotted-sort join shape).
-    #[default]
-    Left,
-    /// `INNER JOIN` (PocketBase's `RecordQuery.InnerJoin`, e.g. the
-    /// `json_each` multi-value file probe).
-    Inner,
-}
-
-/// One trusted join step appended to a [`ListQuery`].
-///
-/// Mirrors the resolver's join shape (`table` may be a quoted table name or a
-/// table-valued expression such as `json_each(...)`); `on` is trusted resolver
-/// SQL. The alias is quoted by the renderer, exactly like the resolver's own
-/// `LEFT JOIN` rendering. [`Join::with_params`] adds bound values for an `ON`
-/// condition that uses anonymous `?` placeholders (for the multi-value file
-/// probe, where the searched filename must not be interpolated).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Join {
-    table: String,
-    alias: String,
-    on: String,
-    kind: JoinKind,
-    params: Vec<Value>,
-}
-
-impl Join {
-    /// Create a `LEFT JOIN` step from trusted SQL pieces.
-    pub fn new(table: impl Into<String>, alias: impl Into<String>, on: impl Into<String>) -> Self {
-        Self {
-            table: table.into(),
-            alias: alias.into(),
-            on: on.into(),
-            kind: JoinKind::Left,
-            params: Vec::new(),
-        }
-    }
-
-    /// Create an `INNER JOIN` step from trusted SQL pieces.
-    pub fn inner(
-        table: impl Into<String>,
-        alias: impl Into<String>,
-        on: impl Into<String>,
-    ) -> Self {
-        Self {
-            kind: JoinKind::Inner,
-            ..Self::new(table, alias, on)
-        }
-    }
-
-    /// Bind the values for anonymous `?` placeholders in the `ON` condition.
-    ///
-    /// The placeholders are renumbered into the enclosing statement's `?N`
-    /// sequence, the same way [`crate::RawExpr`] rebases filter fragments.
-    pub fn with_params(mut self, params: impl IntoIterator<Item = Value>) -> Self {
-        self.params = params.into_iter().collect();
-        self
-    }
-
-    /// The joined table name or table-valued expression.
-    pub fn table(&self) -> &str {
-        &self.table
-    }
-
-    /// The join alias (quoted when rendered).
-    pub fn alias(&self) -> &str {
-        &self.alias
-    }
-
-    /// The trusted `ON` condition (with anonymous `?` placeholders when
-    /// [`Join::with_params`] supplied values).
-    pub fn on(&self) -> &str {
-        &self.on
-    }
-
-    /// The join keyword.
-    pub fn kind(&self) -> JoinKind {
-        self.kind
-    }
-
-    /// Values bound to the `ON` condition's anonymous placeholders.
-    pub fn params(&self) -> &[Value] {
-        &self.params
-    }
-}
+pub use crate::query::{Join, JoinKind};
 
 /// A PocketBase record-list page and its `COUNT(DISTINCT id)` companion.
 ///
-/// See the [module docs](self) for the shape and the trusted/bound split.
-#[derive(Default)]
+/// See the [module docs](self) for the shape and the trusted/bound split. The
+/// query is a thin wrapper over [`crate::SelectQuery`]; every method keeps the
+/// builder-consuming signature it had before the unification.
 pub struct ListQuery {
-    table: String,
-    distinct: bool,
-    joins: Vec<Join>,
-    filter: Option<Box<dyn Expression>>,
-    order_by: Vec<String>,
-    limit: Option<usize>,
-    offset: Option<usize>,
+    inner: SelectQuery,
+}
+
+impl Default for ListQuery {
+    fn default() -> Self {
+        Self::new("")
+    }
 }
 
 impl ListQuery {
     /// Start a list query over `table` (an unquoted collection name).
     pub fn new(table: impl Into<String>) -> Self {
         Self {
-            table: table.into(),
-            ..Self::default()
+            inner: SelectQuery::select_all_from(table),
         }
     }
 
     /// Control the page's `DISTINCT` (Go enables it whenever a sort join is
     /// present so multi-valued joins cannot duplicate base records).
     pub fn with_distinct(mut self, distinct: bool) -> Self {
-        self.distinct = distinct;
+        self.inner = self.inner.with_distinct(distinct);
         self
     }
 
     /// Append one resolver join step.
     pub fn join(mut self, join: Join) -> Self {
-        self.joins.push(join);
+        self.inner = self.inner.join(join);
         self
     }
 
     /// Append several resolver join steps in order.
     pub fn joins(mut self, joins: impl IntoIterator<Item = Join>) -> Self {
-        self.joins.extend(joins);
+        self.inner = self.inner.joins(joins);
         self
     }
 
     /// Set the `WHERE` expression. Values are bound in render order.
     pub fn where_(mut self, expression: impl Expression + 'static) -> Self {
-        self.filter = Some(Box::new(expression));
+        self.inner = self.inner.where_(expression);
         self
     }
 
     /// Append one trusted `ORDER BY` term (`"alias"."column" ASC`,
     /// `RANDOM()`, ...). Terms are emitted verbatim, in call order.
     pub fn order_by(mut self, term: impl Into<String>) -> Self {
-        self.order_by.push(term.into());
+        self.inner = self.inner.order_by_raw(term);
         self
     }
 
     /// Append several trusted `ORDER BY` terms.
     pub fn order_by_terms(mut self, terms: impl IntoIterator<Item = String>) -> Self {
-        self.order_by.extend(terms);
+        self.inner = self.inner.order_by_raw_terms(terms);
         self
     }
 
     /// Bind the page size.
     pub fn limit(mut self, limit: usize) -> Self {
-        self.limit = Some(limit);
+        self.inner = self.inner.limit(limit);
         self
     }
 
     /// Bind the page offset.
     pub fn offset(mut self, offset: usize) -> Self {
-        self.offset = Some(offset);
+        self.inner = self.inner.offset(offset);
         self
     }
 
     /// Render the page SELECT.
     pub fn to_sql(&self) -> Result<SqlExpr> {
-        self.render(false)
+        self.inner.to_sql()
     }
 
     /// Render the `COUNT(DISTINCT "table".id)` companion.
@@ -221,93 +134,14 @@ impl ListQuery {
     /// Ordering and paging are ignored, so the count covers every row the page
     /// query could return.
     pub fn to_count_sql(&self) -> Result<SqlExpr> {
-        self.render(true)
-    }
-
-    fn render(&self, count_only: bool) -> Result<SqlExpr> {
-        if self.table.is_empty() {
-            return Err(DbxError::MissingTable);
-        }
-
-        let table = quote_simple_table_name(&self.table);
-        let mut ctx = BuildContext::new();
-        if count_only {
-            ctx.push_sql("SELECT COUNT(DISTINCT ");
-            ctx.push_sql(&table);
-            ctx.push_sql(".id) FROM ");
-        } else {
-            ctx.push_sql("SELECT ");
-            if self.distinct {
-                ctx.push_sql("DISTINCT ");
-            }
-            ctx.push_sql(&table);
-            ctx.push_sql(".* FROM ");
-        }
-        ctx.push_sql(&table);
-
-        for join in &self.joins {
-            ctx.push_sql(match join.kind {
-                JoinKind::Left => " LEFT JOIN ",
-                JoinKind::Inner => " INNER JOIN ",
-            });
-            ctx.push_sql(&join.table);
-            ctx.push_sql(" AS ");
-            ctx.push_sql(&quote_identifier(&join.alias));
-            ctx.push_sql(" ON ");
-            RawExpr::new(join.on.clone(), join.params.clone()).build(&mut ctx)?;
-        }
-
-        if let Some(filter) = &self.filter {
-            ctx.push_sql(" WHERE ");
-            filter.build(&mut ctx)?;
-        }
-
-        if count_only {
-            return Ok(ctx.finish());
-        }
-
-        if !self.order_by.is_empty() {
-            ctx.push_sql(" ORDER BY ");
-            for (index, term) in self.order_by.iter().enumerate() {
-                if index > 0 {
-                    ctx.push_sql(", ");
-                }
-                ctx.push_sql(term);
-            }
-        }
-
-        match (self.limit, self.offset) {
-            (Some(limit), Some(offset)) => {
-                ctx.push_sql(" LIMIT ");
-                let limit = ctx.bind(Value::from(limit));
-                ctx.push_sql(&limit);
-                ctx.push_sql(" OFFSET ");
-                let offset = ctx.bind(Value::from(offset));
-                ctx.push_sql(&offset);
-            }
-            (Some(limit), None) => {
-                ctx.push_sql(" LIMIT ");
-                let limit = ctx.bind(Value::from(limit));
-                ctx.push_sql(&limit);
-            }
-            (None, Some(offset)) => {
-                ctx.push_sql(" LIMIT ");
-                let unlimited = ctx.bind(Value::from(-1_i64));
-                ctx.push_sql(&unlimited);
-                ctx.push_sql(" OFFSET ");
-                let offset = ctx.bind(Value::from(offset));
-                ctx.push_sql(&offset);
-            }
-            (None, None) => {}
-        }
-
-        Ok(ctx.finish())
+        self.inner.to_count_sql()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::DbxError;
     use crate::{And, HashExp, NewExp, RawExpr, params};
     use serde_json::json;
 

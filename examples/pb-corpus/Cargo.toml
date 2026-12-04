@@ -1,0 +1,36 @@
+[package]
+name = "pb-corpus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Runnable Ferrobase equivalents for PocketBase extension scenarios found on GitHub."
+
+[lib]
+name = "pb_corpus"
+path = "src/lib.rs"
+
+[dependencies]
+ferrobase-api.workspace = true
+ferrobase-core.workspace = true
+ferrobase-hook-derive.workspace = true
+ferrobase-schema.workspace = true
+http.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+# The corpus is a test harness: every scenario boots the real app through
+# `ferrobase-testkit`. testkit is dev-only by design, so the scenario modules
+# and the helpers in `src/lib.rs` are compiled for the lib's test target only
+# (`cargo test -p pb-corpus`); a plain `cargo check` sees an empty library.
+[dev-dependencies]
+ferrobase-auth.workspace = true
+ferrobase-dbx.workspace = true
+ferrobase-jobs.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex = "0.4"
+
+ferrobase-db.workspace = true
+ferrobase-testkit = { path = "../../crates/ferrobase-testkit" }

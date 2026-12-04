@@ -6,7 +6,9 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use ferrobase_core::{App, RealtimeConnectEvent, RealtimeMessageEvent, RealtimeSubscribeEvent};
+use ferrobase_core::{
+    App, RealtimeConnectEvent, RealtimeMessageEvent, RealtimeSubscribeEvent, RequestContext,
+};
 use ferrobase_realtime::{
     AuthIdentity, BrokerError, CLIENT_IP_METADATA_KEY, Client, Message, MessageHook,
     MessageHookFuture, OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, OAUTH2_TOPIC, RealtimeSse,
@@ -22,10 +24,6 @@ use crate::connection::{
 use crate::error::ApiError;
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
-
-/// Generic message PocketBase uses when a raw realtime hook error bubbles out of
-/// the handler (`router.ToApiError` wraps non-API errors in a plain `400`).
-const REALTIME_HOOK_ERROR_MESSAGE: &str = "Something went wrong while processing your request.";
 
 /// Go's `net/http` `maxFormSize`: `request.ParseForm` reads at most
 /// `maxFormSize + 1` bytes and rejects anything longer with
@@ -53,19 +51,102 @@ async fn connect(State(app): State<Arc<App>>, request: Request) -> Response {
     // PocketBase's `OnRealtimeConnectRequest`: the client exists, but it is not
     // registered and no SSE headers/frames have been produced yet. A hook error
     // aborts here, so the broker never sees the client.
-    let mut event = RealtimeConnectEvent::new(client.id(), Vec::new());
-    if let Err(error) = app.trigger_realtime_connect(&mut event).await {
+    //
+    // Registering the client and starting the stream is the chain's terminal
+    // default (`apis/realtime.go:84` passes it as the one-off handler), so a
+    // handler that returns without `next()` answers PocketBase's empty `200 OK`
+    // and never connects. PocketBase handlers may subscribe the fresh client
+    // before it is registered; the event exposes that mutable list, read at
+    // `next()` time.
+    let request_context = Arc::new(crate::request_context::from_request(&request, None));
+    let mut event =
+        RealtimeConnectEvent::new(client.id(), Vec::new()).with_request(Some(request_context));
+    event.app = app.handle();
+    let out: Arc<std::sync::Mutex<Option<Response>>> = Arc::new(std::sync::Mutex::new(None));
+    let connect = Arc::new(std::sync::Mutex::new(Some((
+        Arc::clone(&app),
+        Arc::clone(&client),
+    ))));
+    let result = app
+        .hooks()
+        .on_realtime_connect
+        .trigger_chain(&mut event, {
+            let out = Arc::clone(&out);
+            let connect = Arc::clone(&connect);
+            move |event: &mut RealtimeConnectEvent| {
+                let out = Arc::clone(&out);
+                let connect = connect.lock().unwrap().take();
+                Box::pin(async move {
+                    // PocketBase always runs the register-and-stream default
+                    // after `e.Next()` (`apis/realtime.go:84`); a handler
+                    // response written first keeps its status/headers and the
+                    // SSE stream is appended after it (Go's `net/http`).
+                    if let Some((app, client)) = connect {
+                        // The message frames inherit the connect event's
+                        // request snapshot (PocketBase keeps `ce.RequestEvent`
+                        // for every `msgEvent`), read at `next()` time so a
+                        // handler replacement is honoured.
+                        let response = connect_default(
+                            app,
+                            client,
+                            event.subscriptions.clone(),
+                            event.request.clone(),
+                        )
+                        .await;
+                        *out.lock().unwrap() = Some(response);
+                    }
+                    Ok(())
+                })
+            }
+        })
+        .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "realtime connect hook failed");
+        // `apis/realtime.go:84` returns the raw hook error, which the router
+        // maps to the generic `400`. Anything already written wins over that
+        // error: Go's `ErrorHandler` returns early on `Written()`
+        // (`tools/router/router.go:166`) because the bytes are on the wire and
+        // cannot be recalled. That includes the register-and-stream default: a
+        // handler that calls `next()` and only then returns an error has
+        // already registered the client and queued the SSE stream, so both
+        // responses merge in write order before the envelope is considered
+        // (dropping the stream body still unregisters the client).
+        let hook_response = crate::hook_errors::response_override(&mut event);
+        let default_response = out.lock().unwrap().take();
+        if let Some(response) =
+            crate::hook_response::merge_default_response(hook_response, default_response)
+        {
+            return response;
+        }
         return hook_error_envelope(error).into_response();
     }
-    // PocketBase handlers may subscribe the fresh client before it is
-    // registered; the connect event exposes that mutable list.
-    if !event.subscriptions.is_empty() {
-        client.subscribe(event.subscriptions.iter().map(String::as_str));
+    // PocketBase always runs the register-and-stream default after `e.Next()`;
+    // a handler response written first keeps its status/headers and the SSE
+    // stream is appended after it, Go's `net/http` write order.
+    let hook_response = crate::hook_errors::response_override(&mut event);
+    let default_response = out.lock().unwrap().take();
+    crate::hook_response::merge_default_response(hook_response, default_response)
+        .unwrap_or_else(crate::record_hooks::default_skipped_response)
+}
+
+/// Registers the realtime client and builds the SSE response.
+///
+/// This is PocketBase's `OnRealtimeConnectRequest` default body: register the
+/// client on the broker, queue `PB_CONNECT` and return the SSE stream with its
+/// headers. Kept as a free function so the chain terminal can own its inputs.
+async fn connect_default(
+    app: Arc<App>,
+    client: Arc<Client>,
+    subscriptions: Vec<String>,
+    request: Option<Arc<RequestContext>>,
+) -> Response {
+    if !subscriptions.is_empty() {
+        client.subscribe(subscriptions.iter().map(String::as_str));
     }
 
     match RealtimeSse::connect(app.realtime_broker(), client) {
         Ok(stream) => {
-            let stream = install_message_hook(Arc::clone(&app), stream);
+            let stream = install_message_hook(Arc::clone(&app), stream, request);
             let mut response = Response::new(stream.into_body());
             *response.status_mut() = StatusCode::OK;
             *response.headers_mut() = sse_response_headers();
@@ -82,16 +163,28 @@ async fn connect(State(app): State<Arc<App>>, request: Request) -> Response {
 ///
 /// The no-hook path returns the untouched [`RealtimeSse`], preserving the exact
 /// wire bytes and cost. When the slot has a handler, every outgoing frame
-/// (`PB_CONNECT` included, like PocketBase) is routed through
-/// [`App::trigger_realtime_message`]; the handler may rewrite the event name or
-/// payload, and an error closes the stream without writing that frame.
-fn install_message_hook(app: Arc<App>, stream: RealtimeSse) -> RealtimeSse {
+/// (`PB_CONNECT` included, like PocketBase) is routed through the chain: the
+/// handler may rewrite the event name or payload, and **writing the frame is
+/// the chain's terminal default**. A handler that returns without
+/// `event.next()` therefore drops that frame (PocketBase never reaches
+/// `Message.WriteSSE`) while the connection stays open; one that calls `next()`
+/// sends the possibly rewritten frame. An error closes the stream without
+/// writing the frame, like PocketBase's message-send abort path.
+fn install_message_hook(
+    app: Arc<App>,
+    stream: RealtimeSse,
+    request: Option<Arc<RequestContext>>,
+) -> RealtimeSse {
     if app.hooks().on_realtime_message.is_empty() {
         return stream;
     }
 
     let hook: MessageHook = Arc::new(move |client, message| {
         let app = Arc::clone(&app);
+        // PocketBase's message event embeds the connect event's
+        // `*RequestEvent` (`apis/realtime.go:101-102`), so every frame of the
+        // stream carries the originating HTTP request snapshot.
+        let request = request.clone();
         let future: MessageHookFuture = Box::pin(async move {
             let mut subscriptions: Vec<String> = client.subscriptions().into_keys().collect();
             subscriptions.sort();
@@ -101,12 +194,34 @@ fn install_message_hook(app: Arc<App>, stream: RealtimeSse) -> RealtimeSse {
                 subscriptions,
                 message.name,
                 String::from_utf8_lossy(&message.data).into_owned(),
-            );
-            app.trigger_realtime_message(&mut event)
+            )
+            .with_request(request);
+            event.app = app.handle();
+            // The default body is the frame write: it stores the frame the
+            // stream should emit, so a stopped chain (no `next()`) leaves the
+            // slot empty and the frame is dropped.
+            let frame: Arc<std::sync::Mutex<Option<Message>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let frame_out = Arc::clone(&frame);
+            app.hooks()
+                .on_realtime_message
+                .trigger_chain(&mut event, move |event: &mut RealtimeMessageEvent| {
+                    let frame = Arc::clone(&frame_out);
+                    Box::pin(async move {
+                        *frame.lock().unwrap() = Some(Message::new(
+                            event.name.clone(),
+                            event.message.clone().into_bytes(),
+                        ));
+                        Ok(())
+                    })
+                })
                 .await
                 .map_err(|error| error.to_string())?;
 
-            Ok(Message::new(event.name, event.message.into_bytes()))
+            Ok(frame
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take())
         });
         future
     });
@@ -118,16 +233,20 @@ fn install_message_hook(app: Arc<App>, stream: RealtimeSse) -> RealtimeSse {
 ///
 /// Go's realtime handlers return the raw `OnRealtime*` error; the router wraps
 /// non-API errors in `NewBadRequestError("", err)`, which yields the generic
-/// message with an empty `data` object.
-fn hook_error_envelope(_error: ferrobase_core::Error) -> ApiError {
-    // `App::trigger_realtime_*` already logs the handler error with context.
-    ApiError::bad_request(REALTIME_HOOK_ERROR_MESSAGE)
+/// message with an empty `data` object. A typed `Error::Api` from the handler is
+/// rendered verbatim by the shared hook-error mapping.
+fn hook_error_envelope(error: ferrobase_core::Error) -> ApiError {
+    crate::hook_errors::hook_error(crate::hook_errors::HookStage::Request, &error)
 }
 
 async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
     let auth = request.extensions().get::<AuthContext>().cloned();
     // Captured before the request body is consumed.
     let client_ip = crate::request_log::client_ip(&app, &request);
+    // PocketBase's subscribe event embeds the live `*RequestEvent`
+    // (`core/events.go:508-513`); snapshot it before `read_subscribe_form`
+    // consumes the request.
+    let request_context = Arc::new(crate::request_context::from_request(&request, None));
     // Per-connection abort handle, installed by `abort_aware_make_service`
     // (plain HTTP) or `abort_aware_acceptor` (TLS). Absent when the router is
     // driven through `oneshot` (unit tests).
@@ -202,45 +321,111 @@ async fn subscribe(State(app): State<Arc<App>>, request: Request) -> Response {
 
     // PocketBase's `OnRealtimeSubscribeRequest`: the submitted list has been
     // validated but has not replaced the client's subscriptions yet. A handler
-    // may rewrite the list; an error aborts before anything is applied.
-    let mut event = RealtimeSubscribeEvent::new(client.id(), validated.subscriptions().to_vec());
-    if let Err(error) = app.trigger_realtime_subscribe(&mut event).await {
+    // may rewrite the list; an error aborts before anything is applied. Applying
+    // the list is the chain's terminal default, so a handler that returns
+    // without `event.next()` leaves the client untouched and answers Go's
+    // un-written `200 OK` (PocketBase's one-off default never runs).
+    let mut event = RealtimeSubscribeEvent::new(client.id(), validated.subscriptions().to_vec())
+        .with_request(Some(request_context));
+    event.app = app.handle();
+    let out: Arc<std::sync::Mutex<Option<Response>>> = Arc::new(std::sync::Mutex::new(None));
+    let result = app
+        .hooks()
+        .on_realtime_subscribe
+        .trigger_chain(&mut event, {
+            let broker = Arc::clone(&broker);
+            let client = Arc::clone(&client);
+            let auth_identity = auth_identity.clone();
+            let client_ip = client_ip.clone();
+            let out = Arc::clone(&out);
+            move |event: &mut RealtimeSubscribeEvent| {
+                let broker = Arc::clone(&broker);
+                let client = Arc::clone(&client);
+                let auth_identity = auth_identity.clone();
+                let client_ip = client_ip.clone();
+                let out = Arc::clone(&out);
+                Box::pin(async move {
+                    let subscriptions = event.subscriptions.clone();
+
+                    // Store the IP of the first `@oauth2` subscription request
+                    // so the redirect relay can fall back to it when the
+                    // connection IP changed (PocketBase
+                    // `realtimeSetSubscriptions`). Use the hook-mutated list,
+                    // matching the list the broker is about to apply.
+                    if subscriptions.len() == 1
+                        && subscriptions[0] == OAUTH2_TOPIC
+                        && client.subscription_count() == 0
+                        && let Some(ip) = client_ip
+                    {
+                        client.set_metadata(OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, json!(ip));
+                    }
+
+                    let response = match broker.update_subscriptions(
+                        client.id(),
+                        &subscriptions,
+                        auth_identity,
+                    ) {
+                        // The broker stored the new auth identity (or cleared it
+                        // for a guest request); per-subscription access checks
+                        // read it directly.
+                        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                        Err(BrokerError::ClientNotFound { .. }) => ApiError::new(
+                            StatusCode::NOT_FOUND,
+                            "Missing or invalid client id.",
+                            json!({}),
+                        )
+                        .into_response(),
+                        Err(BrokerError::AuthMismatch) => ApiError::forbidden(
+                            "The current and the previous request authorization don't match.",
+                        )
+                        .into_response(),
+                        Err(error) => {
+                            tracing::warn!(%error, "realtime subscription update failed");
+                            ApiError::internal(
+                                "Something went wrong while processing your request.",
+                            )
+                            .into_response()
+                        }
+                    };
+                    *out.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(response);
+                    Ok(())
+                })
+            }
+        })
+        .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "realtime subscribe hook failed");
+        // `apis/realtime.go:222` returns the raw hook error, which the router
+        // maps to the generic `400`. Anything already written wins over that
+        // error: Go's `ErrorHandler` returns early on `Written()`
+        // (`tools/router/router.go:166`) because the bytes are on the wire and
+        // cannot be recalled. That includes the list-apply default: a handler
+        // that calls `next()` and only then returns an error has already
+        // applied the (hook-mutated) subscriptions, so both responses merge in
+        // write order before the envelope is considered.
+        let hook_response = crate::hook_errors::response_override(&mut event);
+        let default_response = out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(response) =
+            crate::hook_response::merge_default_response(hook_response, default_response)
+        {
+            return response;
+        }
         return hook_error_envelope(error).into_response();
     }
-    let subscriptions = event.subscriptions;
-
-    // Store the IP of the first `@oauth2` subscription request so the redirect
-    // relay can fall back to it when the connection IP changed (PocketBase
-    // `realtimeSetSubscriptions`). Use the hook-mutated list, matching the list
-    // the broker is about to apply.
-    if subscriptions.len() == 1
-        && subscriptions[0] == OAUTH2_TOPIC
-        && client.subscription_count() == 0
-        && let Some(ip) = client_ip
-    {
-        client.set_metadata(OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, json!(ip));
-    }
-
-    match broker.update_subscriptions(client.id(), &subscriptions, auth_identity) {
-        // The broker stored the new auth identity (or cleared it for a guest
-        // request); per-subscription access checks read it directly.
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(BrokerError::ClientNotFound { .. }) => ApiError::new(
-            StatusCode::NOT_FOUND,
-            "Missing or invalid client id.",
-            json!({}),
-        )
-        .into_response(),
-        Err(BrokerError::AuthMismatch) => {
-            ApiError::forbidden("The current and the previous request authorization don't match.")
-                .into_response()
-        }
-        Err(error) => {
-            tracing::warn!(%error, "realtime subscription update failed");
-            ApiError::internal("Something went wrong while processing your request.")
-                .into_response()
-        }
-    }
+    // PocketBase always applies the (hook-mutated) list after `e.Next()`, even
+    // when the handler wrote a response: the handler's status/headers win and
+    // the default body (`204` on success, an error envelope otherwise) is
+    // appended after it, Go's `net/http` write order.
+    let hook_response = crate::hook_errors::response_override(&mut event);
+    let default_response = out
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    crate::hook_response::merge_default_response(hook_response, default_response)
+        .unwrap_or_else(crate::record_hooks::default_skipped_response)
 }
 
 enum ReadFormError {
@@ -602,6 +787,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Request as HttpRequest, header};
+    use ferrobase_core::ChainEvent;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -778,7 +964,8 @@ mod tests {
                 seen.lock()
                     .unwrap()
                     .push((event.client_id.clone(), event.subscriptions.clone()));
-                Ok(())
+                // The connect default (register + stream) is the chain terminal.
+                event.next().await
             })
         });
 
@@ -814,13 +1001,13 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["message"], REALTIME_HOOK_ERROR_MESSAGE);
+        assert_eq!(value["message"], crate::hook_errors::GENERIC_HOOK_MESSAGE);
         assert_eq!(value["data"], json!({}));
         assert_eq!(app.realtime_broker().total_clients(), 0);
     }
 
     #[tokio::test]
-    async fn subscribe_hook_fires_once_and_can_replace_the_subscription_list() {
+    async fn subscribe_hook_next_applies_the_replacement_list() {
         let mut app = test_app().await;
         type Seen = Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>;
         let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -832,7 +1019,8 @@ mod tests {
                     .unwrap()
                     .push((event.client_id.clone(), event.subscriptions.clone()));
                 event.subscriptions = vec!["hooked/one".to_owned(), "hooked/two".to_owned()];
-                Ok(())
+                // Applying the list is the chain default: `next()` runs it.
+                event.next().await
             })
         });
 
@@ -859,6 +1047,43 @@ mod tests {
         assert!(!client.has_subscription("users/rec1"));
     }
 
+    /// A handler that returns without `next()` stops the chain: the submitted
+    /// (or hook-rewritten) list is **not** applied and the endpoint answers Go's
+    /// un-written empty `200 OK` instead of the default `204 No Content`.
+    #[tokio::test]
+    async fn subscribe_without_next_leaves_the_subscriptions_untouched() {
+        let mut app = test_app().await;
+        app.hooks_mut().on_realtime_subscribe.bind(|event| {
+            // A rewrite that must never reach the broker.
+            event.subscriptions = vec!["hooked/one".to_owned(), "hooked/two".to_owned()];
+            Box::pin(async { Ok(()) })
+        });
+
+        let app = Arc::new(app);
+        let router = router(Arc::clone(&app));
+        let (_body, client_id) = open_connection(&router).await;
+        let client = app
+            .realtime_broker()
+            .client_by_id(&client_id)
+            .expect("registered client");
+        client.subscribe(["keep/one"]);
+
+        let (status, value) = post_subscription_update(&router, &client_id, &["users/rec1"]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a stopped chain answers 200, not the default 204"
+        );
+        assert_eq!(value, json!({}), "the stopped chain writes no body");
+        assert_eq!(
+            sorted_subscriptions(&client),
+            vec!["keep/one".to_owned()],
+            "the submitted list must not replace the existing subscriptions"
+        );
+        assert!(!client.has_subscription("users/rec1"));
+        assert!(!client.has_subscription("hooked/one"));
+    }
+
     #[tokio::test]
     async fn subscribe_hook_error_preserves_the_existing_subscriptions_and_status() {
         let mut app = test_app().await;
@@ -877,7 +1102,7 @@ mod tests {
 
         let (status, value) = post_subscription_update(&router, &client_id, &["users/rec1"]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(value["message"], REALTIME_HOOK_ERROR_MESSAGE);
+        assert_eq!(value["message"], crate::hook_errors::GENERIC_HOOK_MESSAGE);
         assert_eq!(value["data"], json!({}));
         assert_eq!(sorted_subscriptions(&client), vec!["keep/one".to_owned()]);
         assert!(app.realtime_broker().contains(&client_id));
@@ -920,7 +1145,8 @@ mod tests {
                     event.name = "renamed".to_owned();
                     event.message = "rewritten".to_owned();
                 }
-                Ok(())
+                // Writing the (rewritten) frame is the chain default.
+                event.next().await
             })
         });
 
@@ -946,6 +1172,47 @@ mod tests {
         assert_eq!(seen[1].1, "original");
         assert_eq!(seen[1].2, client_id);
         assert_eq!(seen[1].3, vec!["users/rec1".to_owned()]);
+    }
+
+    /// A message handler that returns without `next()` drops that frame: it is
+    /// never written to the stream, the connection stays open, and the next
+    /// delivered frame is the one whose handler called `next()`.
+    #[tokio::test]
+    async fn message_without_next_drops_the_frame() {
+        let mut app = test_app().await;
+        app.hooks_mut().on_realtime_message.bind(|event| {
+            Box::pin(async move {
+                if event.name == "skip/me" {
+                    // No `next()`: the default frame write must not run.
+                    Ok(())
+                } else {
+                    event.next().await
+                }
+            })
+        });
+
+        let app = Arc::new(app);
+        let router = router(Arc::clone(&app));
+        let (mut body, client_id) = open_connection(&router).await;
+
+        let (status, _) =
+            post_subscription_update(&router, &client_id, &["skip/me", "keep/me"]).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        app.realtime_broker().broadcast("skip/me?", "dropped");
+        app.realtime_broker().broadcast("keep/me?", "kept");
+
+        let frame = next_frame(&mut body).await;
+        assert_eq!(
+            frame,
+            format!("id:{client_id}\nevent:keep/me\ndata:kept\n\n"),
+            "the skipped frame must not be written; the next one must be"
+        );
+        assert_eq!(
+            app.realtime_broker().total_clients(),
+            1,
+            "skipping a frame must keep the connection open"
+        );
     }
 
     #[tokio::test]

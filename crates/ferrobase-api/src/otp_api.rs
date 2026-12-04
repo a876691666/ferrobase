@@ -17,6 +17,18 @@
 //! Only `/request-otp` is registered: PocketBase v0.42.3 has no
 //! `/auth-request-otp` route (the old Ferrobase alias was removed for
 //! drop-in route parity).
+//!
+//! # Unknown emails (enumeration protection)
+//!
+//! PocketBase's `recordRequestOTP` runs in this order
+//! (`apis/record_auth_otp_request.go`): the record lookup (`:35`), the
+//! plaintext OTP generation (`:44`), the `OnRecordRequestOTPRequest` trigger
+//! (`:50`), and only *then* the hook's one-off default callback, which writes
+//! the dummy `200 {"otpId":...}` when the event record is nil (`:51-58`).
+//! Ferrobase keeps that order — the handlers run first, the dummy response is
+//! produced after they all return — so a handler that aborts the hook never
+//! yields the dummy `200` and surfaces as PocketBase's generic `400` envelope
+//! instead.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,14 +40,18 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_auth::OTP_LENGTH;
 use ferrobase_auth::otp::{MIN_OTP_LENGTH, generate_otp, hash_otp, otp_has_expired, verify_otp};
-use ferrobase_core::App;
+use ferrobase_core::{
+    App, ModelAction, RecordAuthRequestEvent, RecordAuthWithOtpRequestEvent,
+    RecordRequestOtpRequestEvent,
+};
 use ferrobase_schema::{Collection, quote_identifier};
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value, json};
 
 use crate::auth_api::{
-    auth_collection, issue_response, missing_auth_collection, missing_auth_collection_context,
+    AuthResponseContext, auth_collection, issue_token, missing_auth_collection,
+    missing_auth_collection_context, record_response,
 };
 use crate::error::ApiError;
 use crate::record_mails;
@@ -73,10 +89,20 @@ pub(crate) async fn request_otp(
     let duration = options.otp.duration;
     let length = options.otp.length;
 
+    // Go's `recordRequestOTP` does not switch the request info context, so the
+    // hook macros see `default`; capture the request before the body is read.
+    let request_info =
+        crate::records::RequestInfo::from_http(&request, crate::records::REQUEST_CONTEXT_DEFAULT);
+    let auth = request
+        .extensions()
+        .get::<crate::auth::AuthContext>()
+        .cloned();
+
     let body = match read_object(request).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
+    let request_info = request_info.with_body(body.clone());
 
     let email = body
         .get("email")
@@ -113,43 +139,132 @@ pub(crate) async fn request_otp(
         Err(error) => return error.into_response(),
     };
 
-    let Some(record) = record else {
-        // Dummy id for missing records — the same enumeration protection as
-        // PocketBase's `e.JSON(200, {"otpId": GenerateDefaultRandomId()})`.
-        let otp_collection = app.collection(ferrobase_auth::COLLECTION_NAME_OTPS);
-        let dummy = otp_collection
-            .as_deref()
-            .map_or_else(|| generate_id(&collection), generate_id);
-        return Json(json!({ "otpId": dummy })).into_response();
+    // PocketBase generates the new OTP plaintext before firing
+    // `OnRecordRequestOTPRequest`, so the handler observes (and may replace)
+    // the code that is then hashed into `_otps` and mailed. The insert + the
+    // mail are the chain's default: a handler that returns without `next()`
+    // leaves the `_otps` table untouched and answers `200 OK` with an empty
+    // body.
+    let otp_code = match generate_new_otp(length) {
+        Ok(code) => code,
+        Err(error) => return error.into_response(),
     };
-
-    match create_otp(&app, &collection, &record, duration, length).await {
-        Ok(IssuedOtp { id, code }) => {
-            // A reused OTP (`code == None`, Go's ">9 recent codes" path) is not
-            // emailed again; only a freshly created row is delivered.
-            if let Some(code) = code {
-                match record_mails::send_record_otp(&app, &collection, &record, &id, &code).await {
-                    Ok(()) => {
-                        let email = record
-                            .get("email")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        if let Err(error) = assign_otp_sent_to(&app, &id, &email).await {
-                            tracing::warn!(%error, otp_id = %id, "failed to update OTP sentTo");
-                        }
-                    }
-                    Err(error) => {
-                        // Go deletes the OTP when its background send fails.
-                        tracing::warn!(%error, otp_id = %id, "failed to send OTP email");
-                        if let Err(error) = delete_otp(&app, &id).await {
-                            tracing::warn!(%error, otp_id = %id, "failed to delete undelivered OTP");
-                        }
+    let hook = &app.hooks().on_record_request_otp_request;
+    let event_record = record
+        .as_ref()
+        .and_then(|values| crate::auth_hooks::record_from_map(&collection, values));
+    let default_app = Arc::clone(&app);
+    let default_collection = Arc::clone(&collection);
+    let default_otp_code = otp_code.clone();
+    let response = crate::auth_hooks::trigger(
+        &app,
+        hook,
+        &collection,
+        || {
+            let mut event = RecordRequestOtpRequestEvent::new(
+                (*collection).clone(),
+                crate::auth_hooks::actor_from_auth(auth.as_ref()),
+                crate::auth_hooks::request_context(auth.as_ref(), Some(&request_info)),
+            )
+            .with_record(event_record)
+            .with_password(otp_code)
+            .with_request(crate::auth_hooks::hook_request(Some(&request_info)));
+            event.identity = Some(email.clone());
+            event
+        },
+        move |event| {
+            let app = Arc::clone(&default_app);
+            let collection = Arc::clone(&default_collection);
+            Box::pin(async move {
+                let otp_code = event.password.clone().unwrap_or(default_otp_code);
+                let mut record = record;
+                // A handler may supply the record for an identity that the
+                // default lookup did not resolve (PocketBase's custom
+                // record-find use case).
+                if let Some(hooked) = event.record.as_ref() {
+                    let hooked_id = hooked.id().to_owned();
+                    let current_id = record
+                        .as_ref()
+                        .and_then(|values| values.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !hooked_id.is_empty() && hooked_id != current_id {
+                        record =
+                            match crate::auth_hooks::load_record_map(&app, &collection, &hooked_id)
+                                .await
+                            {
+                                Ok(record) => record,
+                                Err(error) => return Ok(error.into_response()),
+                            };
                     }
                 }
-            }
-            Json(json!({ "otpId": id })).into_response()
-        }
+
+                let Some(record) = record else {
+                    // Dummy id for missing records — the same enumeration
+                    // protection as PocketBase's `e.JSON(200, {"otpId":
+                    // GenerateDefaultRandomId()})`. PocketBase writes it in the
+                    // hook's default callback, i.e. after the registered
+                    // handlers ran; Ferrobase writes it here for the same
+                    // reason: an aborting handler answers the generic `400`
+                    // instead of this `200`.
+                    let otp_collection = app.collection(ferrobase_auth::COLLECTION_NAME_OTPS);
+                    let dummy = otp_collection
+                        .as_deref()
+                        .map_or_else(|| generate_id(&collection), generate_id);
+                    return Ok(Json(json!({ "otpId": dummy })).into_response());
+                };
+
+                match create_otp(&app, &collection, &record, duration, otp_code).await {
+                    Ok(IssuedOtp { id, code }) => {
+                        // A reused OTP (`code == None`, Go's ">9 recent codes"
+                        // path) is not emailed again; only a freshly created
+                        // row is delivered.
+                        if let Some(code) = code {
+                            match record_mails::send_record_otp(
+                                &app,
+                                &collection,
+                                &record,
+                                &id,
+                                &code,
+                            )
+                            .await
+                            {
+                                Ok(recipient) => {
+                                    // PocketBase writes `sentTo` only when the
+                                    // delivered message has a `To[0]` address
+                                    // (`mails/record.go:91-113`); without a
+                                    // delivered message the row keeps
+                                    // `sentTo = ''`, so `auth-with-otp` does not
+                                    // auto-verify the record
+                                    // (`apis/record_auth_with_otp.go:69`). The
+                                    // write is `app.Save(otp)`, i.e. an OTP model
+                                    // update (see `assign_otp_sent_to`).
+                                    if let Some(sent_to) = recipient
+                                        && let Err(error) =
+                                            assign_otp_sent_to(&app, &id, &sent_to).await
+                                    {
+                                        tracing::warn!(%error, otp_id = %id, "failed to update OTP sentTo");
+                                    }
+                                }
+                                Err(error) => {
+                                    // Go deletes the OTP when its background send fails.
+                                    tracing::warn!(%error, otp_id = %id, "failed to send OTP email");
+                                    if let Err(error) = delete_otp(&app, &id).await {
+                                        tracing::warn!(%error, otp_id = %id, "failed to delete undelivered OTP");
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Json(json!({ "otpId": id })).into_response())
+                    }
+                    Err(error) => Ok(error.into_response()),
+                }
+            })
+        },
+    )
+    .await;
+    match response {
+        Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
@@ -341,77 +456,202 @@ pub(crate) async fn with_otp(
         return ApiError::bad_request(INVALID_OTP).into_response();
     }
 
-    // Single use: eagerly delete the OTP before anything that could fail.
-    if let Err(error) = delete_otp(&app, &otp_id).await {
-        tracing::warn!(%error, "failed to delete used otp");
-    }
-
-    // If the code was delivered to the record email, mark it verified and
-    // (when MFA is disabled) rotate the password/token key, mirroring
-    // `apis/record_auth_with_otp.go`.
-    if should_verify(
-        &record,
-        otp.get("sentTo")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-    ) && let Err(error) = mark_verified(&app, &collection, &record_ref, !mfa_enabled).await
-    {
-        tracing::warn!(%error, "failed to mark otp record as verified");
-    }
-
-    // Go's `recordAuthResponse` enforces the collection `authRule` after the
-    // OTP was consumed and the record verified, before the MFA step.
-    if let Err(error) = crate::auth_api::ensure_auth_rule(
+    // PocketBase fires `OnRecordAuthWithOTPRequest` after the OTP id, collection
+    // ref, expiry, rate limit and code were all validated, and before the OTP
+    // row is deleted / the record is marked verified / the auth response is
+    // built. That work is the chain's default: a handler that returns without
+    // `next()` leaves the OTP row in place and answers `200 OK` with an empty
+    // body.
+    //
+    // PocketBase deletes `e.OTP` and reads its `sentTo` in the hook callback,
+    // so a handler-replaced OTP record decides which row is consumed and
+    // whether the record is upgraded to verified.
+    let mut otp_id = otp_id;
+    let mut otp_sent_to = otp
+        .get("sentTo")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let with_otp_hook = &app.hooks().on_record_auth_with_otp_request;
+    let hook_record = crate::auth_hooks::record_from_map(&collection, &record);
+    let hook_otp = crate::auth_hooks::record_from_map(&otp_collection, &otp);
+    let default_app = Arc::clone(&app);
+    let default_collection = Arc::clone(&collection);
+    let default_auth = auth.clone();
+    let default_request_info = request_info.clone();
+    let response = crate::auth_hooks::trigger(
         &app,
+        with_otp_hook,
         &collection,
-        &record_ref,
-        auth.as_ref(),
-        Some(&request_info),
-    )
-    .await
-    {
-        return error.into_response();
-    }
+        || {
+            RecordAuthWithOtpRequestEvent::new(
+                (*collection).clone(),
+                crate::auth_hooks::actor_from_auth(auth.as_ref()),
+                crate::auth_hooks::request_context(auth.as_ref(), Some(&request_info)),
+            )
+            .with_record(hook_record)
+            .with_otp(hook_otp)
+            .with_request(crate::auth_hooks::hook_request(Some(&request_info)))
+        },
+        move |event| {
+            let app = Arc::clone(&default_app);
+            let collection = Arc::clone(&default_collection);
+            let auth = default_auth.clone();
+            let request_info = default_request_info.clone();
+            Box::pin(async move {
+                if let Some(hooked) = event.otp.as_ref()
+                    && !hooked.id().is_empty()
+                {
+                    otp_id = hooked.id().to_owned();
+                    otp_sent_to = hooked.get_str("sentTo");
+                }
 
-    // MFA: the OTP is the second factor when a matching `mfaId` is supplied;
-    // otherwise PocketBase starts a new MFA session and answers `401 {mfaId}`.
-    let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, &body) {
-        Ok(mfa_id) => mfa_id,
-        Err(error) => return error.into_response(),
-    };
-    match crate::mfa_api::check_mfa(
-        &app,
-        &collection,
-        &record_ref,
-        ferrobase_auth::mfa::MFA_METHOD_OTP,
-        mfa_id.as_deref(),
-        auth.as_ref(),
-        // Go's `checkMFA` consumes `e.RequestInfo()` (the `otp` context).
-        Some(&request_info),
-    )
-    .await
-    {
-        Ok(Some(mfa_id)) => {
-            return (StatusCode::UNAUTHORIZED, Json(json!({ "mfaId": mfa_id }))).into_response();
-        }
-        Ok(None) => {}
-        Err(error) => return error.into_response(),
-    }
+                // Single use: eagerly delete the OTP before anything that could
+                // fail.
+                if let Err(error) = delete_otp(&app, &otp_id).await {
+                    tracing::warn!(%error, "failed to delete used otp");
+                }
 
-    // Login alert for OTP auth (`authMethod = otp` in Go).
-    if let Err(error) = crate::auth_origins::track_auth_alert(
-        &app,
-        &collection,
-        &record_ref,
-        &client_ip,
-        &user_agent,
-    )
-    .await
-    {
-        tracing::warn!(%error, "failed to track auth origin");
-    }
+                // If the code was delivered to the record email, mark it
+                // verified and (when MFA is disabled) rotate the
+                // password/token key, mirroring
+                // `apis/record_auth_with_otp.go`.
+                if should_verify(&record, &otp_sent_to)
+                    && let Err(error) =
+                        mark_verified(&app, &collection, &record_ref, !mfa_enabled).await
+                {
+                    tracing::warn!(%error, "failed to mark otp record as verified");
+                }
 
-    match issue_response(&app, &collection, &record_ref, None).await {
+                // Go's `recordAuthResponse` enforces the collection `authRule`
+                // after the OTP was consumed and the record verified, before
+                // the MFA step.
+                if let Err(error) = crate::auth_api::ensure_auth_rule(
+                    &app,
+                    &collection,
+                    &record_ref,
+                    auth.as_ref(),
+                    Some(&request_info),
+                )
+                .await
+                {
+                    return Ok(error.into_response());
+                }
+
+                // PocketBase signs the token before `OnRecordAuthRequest` and
+                // runs the hook before the MFA decision, so the token is issued
+                // here and the shared response reuses it.
+                let token = match issue_token(&app, &collection, &record_ref).await {
+                    Ok(token) => token,
+                    Err(error) => return Ok(error.into_response()),
+                };
+                let auth_request_hook = &app.hooks().on_record_auth_request;
+                let auth_hook_record = crate::auth_hooks::record_from_map(&collection, &record);
+                let auth_hook_app = Arc::clone(&app);
+                let auth_hook_collection = Arc::clone(&collection);
+                let auth_hook_auth = auth.clone();
+                let auth_hook_request_info = request_info.clone();
+                let auth_hook_query_mfa_id = query_mfa_id.clone();
+                let auth_hook_body = body.clone();
+                let auth_hook_token = token.clone();
+                crate::auth_hooks::trigger(
+                    &app,
+                    auth_request_hook,
+                    &collection,
+                    || {
+                        RecordAuthRequestEvent::new(
+                            (*collection).clone(),
+                            crate::auth_hooks::actor_from_auth(auth.as_ref()),
+                            crate::auth_hooks::request_context(auth.as_ref(), Some(&request_info)),
+                        )
+                        .with_record(auth_hook_record)
+                        .with_token(token)
+                        .with_request(crate::auth_hooks::hook_request(Some(&request_info)))
+                    },
+                    move |event| {
+                        let app = Arc::clone(&auth_hook_app);
+                        let collection = Arc::clone(&auth_hook_collection);
+                        let auth = auth_hook_auth.clone();
+                        let request_info = auth_hook_request_info.clone();
+                        let query_mfa_id = auth_hook_query_mfa_id.clone();
+                        let body = auth_hook_body.clone();
+                        let client_ip = client_ip.clone();
+                        let user_agent = user_agent.clone();
+                        let record_ref = record_ref.clone();
+                        Box::pin(async move {
+                            let token = event.token.clone().unwrap_or(auth_hook_token);
+
+                            // MFA: the OTP is the second factor when a matching
+                            // `mfaId` is supplied; otherwise PocketBase starts
+                            // a new MFA session and answers `401 {mfaId}`.
+                            let mfa_id =
+                                match crate::mfa_api::resolve_mfa_id(query_mfa_id.clone(), &body) {
+                                    Ok(mfa_id) => mfa_id,
+                                    Err(error) => return Ok(error.into_response()),
+                                };
+                            match crate::mfa_api::check_mfa(
+                                &app,
+                                &collection,
+                                &record_ref,
+                                ferrobase_auth::mfa::MFA_METHOD_OTP,
+                                mfa_id.as_deref(),
+                                auth.as_ref(),
+                                // Go's `checkMFA` consumes `e.RequestInfo()`
+                                // (the `otp` context).
+                                Some(&request_info),
+                            )
+                            .await
+                            {
+                                Ok(Some(mfa_id)) => {
+                                    return Ok((
+                                        StatusCode::UNAUTHORIZED,
+                                        Json(json!({ "mfaId": mfa_id })),
+                                    )
+                                        .into_response());
+                                }
+                                Ok(None) => {}
+                                Err(error) => return Ok(error.into_response()),
+                            }
+
+                            // Login alert for OTP auth (`authMethod = otp` in Go).
+                            if let Err(error) = crate::auth_origins::track_auth_alert(
+                                &app,
+                                &collection,
+                                &record_ref,
+                                &client_ip,
+                                &user_agent,
+                            )
+                            .await
+                            {
+                                tracing::warn!(%error, "failed to track auth origin");
+                            }
+
+                            match record_response(
+                                app,
+                                &collection,
+                                &record_ref,
+                                token,
+                                None,
+                                AuthResponseContext {
+                                    auth: auth.as_ref(),
+                                    request: Some(&request_info),
+                                    auth_hook_fired: true,
+                                },
+                            )
+                            .await
+                            {
+                                Ok(response) => Ok(response),
+                                Err(error) => Ok(error.into_response()),
+                            }
+                        })
+                    },
+                )
+                .await
+            })
+        },
+    )
+    .await;
+    match response {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
@@ -452,14 +692,32 @@ struct IssuedOtp {
     code: Option<String>,
 }
 
+/// Generates the plaintext OTP with PocketBase's configured length.
+///
+/// Go builds `security.RandomStringWithAlphabet(collection.OTP.Length, digits)`
+/// before the request hook; Ferrobase keeps the previous clamp of a
+/// too-small/invalid configured length to [`OTP_LENGTH`] so the generated code
+/// is unchanged when no handler is bound.
+fn generate_new_otp(length: i64) -> Result<String, ApiError> {
+    let length = if length < i64::try_from(MIN_OTP_LENGTH).unwrap_or(4) {
+        OTP_LENGTH
+    } else {
+        usize::try_from(length).unwrap_or(OTP_LENGTH)
+    };
+    generate_otp(length).map_err(|_| ApiError::internal("Failed to generate OTP."))
+}
+
 /// Creates a new `_otps` row, or reuses the latest issued one once a record has
 /// more than 9 non-expired sessions (PocketBase's per-user creation limit).
+///
+/// `code` is the plaintext the request hook observed; the row stores its hash.
+/// The reuse branch discards it (PocketBase does not email a reused OTP).
 async fn create_otp(
     app: &App,
     collection: &Collection,
     record: &Map<String, Value>,
     duration: i64,
-    length: i64,
+    code: String,
 ) -> Result<IssuedOtp, ApiError> {
     let Some(otp_collection) = app.collection(ferrobase_auth::COLLECTION_NAME_OTPS) else {
         return Err(ApiError::internal(
@@ -488,16 +746,23 @@ async fn create_otp(
         });
     }
 
-    let length = if length < i64::try_from(MIN_OTP_LENGTH).unwrap_or(4) {
-        OTP_LENGTH
-    } else {
-        usize::try_from(length).unwrap_or(OTP_LENGTH)
-    };
-    let code = generate_otp(length).map_err(|_| ApiError::internal("Failed to generate OTP."))?;
     let hash = hash_otp(&code).map_err(|_| ApiError::internal("Failed to generate OTP."))?;
 
     let otp_id = generate_id(&otp_collection);
     let now = now_timestamp();
+    // The row the model slots observe. PocketBase creates the OTP through
+    // `app.Save(otp)` (`apis/record_auth_otp_request.go:91-96`), so every
+    // `OnModel*` slot fires for the stored `_otps` model; the SQL below is
+    // unchanged and still owns the persistence.
+    let row = json!({
+        "id": &otp_id,
+        "collectionRef": &collection_ref,
+        "recordRef": &record_ref,
+        "password": &hash,
+        "sentTo": "",
+        "created": &now,
+        "updated": &now,
+    });
     let sql = format!(
         "INSERT INTO {} (`id`, `collectionRef`, `recordRef`, `password`, `sentTo`, `created`, `updated`)
          VALUES (?1, ?2, ?3, ?4, '', ?5, ?5)",
@@ -511,13 +776,36 @@ async fn create_otp(
         SqlValue::Text(now),
     ];
 
-    app.db()
-        .with_write_retry(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
-        .await
-        .map_err(|error| {
+    let write_app = app.clone();
+    app.write_other_model(
+        otp_collection.name.clone(),
+        row,
+        ferrobase_core::ModelAction::Create,
+        move || {
+            let app = write_app;
+            async move {
+                app.db()
+                    .with_write_retry(move |conn| {
+                        conn.execute(&sql, params_from_iter(values.iter()))
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(ferrobase_core::Error::from)
+            }
+        },
+    )
+    .await
+    .map_err(|error| {
+        // PocketBase's `Save` returns the model-stage error (validation,
+        // before/execute handler or the INSERT itself) as the request-otp
+        // handler's error: a handler error is rendered by the router, a
+        // database failure keeps this endpoint's internal envelope.
+        if matches!(error, ferrobase_core::Error::Db(_)) {
             tracing::warn!(%error, "create otp failed");
-            ApiError::internal("Something went wrong while processing your request.")
-        })?;
+            return ApiError::internal("Something went wrong while processing your request.");
+        }
+        crate::hook_errors::hook_error(crate::hook_errors::HookStage::Request, &error)
+    })?;
 
     Ok(IssuedOtp {
         id: otp_id,
@@ -525,23 +813,88 @@ async fn create_otp(
     })
 }
 
-/// Stores the delivery address on the OTP row (`OTP.SetSentTo` + save), which
-/// `auth-with-otp` uses to decide whether the record becomes verified.
+/// Stores the delivery address on the OTP row (`OTP.SetSentTo` + `app.Save`),
+/// which `auth-with-otp` uses to decide whether the record becomes verified.
+///
+/// The address is the `To[0]` of the message the transport received
+/// (`mails/record.go:91-113`); when no message was delivered the caller skips
+/// this write entirely, so the row keeps `sentTo = ''`. PocketBase also skips it
+/// when the row already carries an address (`mails/record.go:109-111`), hence
+/// the `sentTo = ''` guard below.
+///
+/// The save is not a bare `UPDATE`: PocketBase calls `app.Save(otp)`, which runs
+/// `OnModelUpdate` → `OnModelValidate` → `OnModelUpdateExecute` →
+/// `OnModelAfterUpdate*` (`core/db.go:178-200`), so a handler bound to
+/// `on_model_update` tagged `_otps` observes the address being written. The
+/// statement keeps the old shape (only a row that is still `sentTo = ''` is
+/// written, `updated` moves to now), and a handler/write error is only warned
+/// about by the caller — Go's `mails/record.go:114-119` logs `Save`'s error and
+/// returns `nil` because the mail was already delivered.
 async fn assign_otp_sent_to(app: &App, otp_id: &str, to: &str) -> Result<(), String> {
+    let Some(otp_collection) = app.collection(ferrobase_auth::COLLECTION_NAME_OTPS) else {
+        return Err("the `_otps` collection is not registered".to_owned());
+    };
+    // Go's `FindOTPById` (`mails/record.go:96-105`): a row that is gone (already
+    // deleted or a non-existing id) is logged, not propagated — the mail was
+    // delivered regardless.
+    let id = otp_id.to_owned();
+    let collection_for_query = Arc::clone(&otp_collection);
+    let row = app
+        .db()
+        .with_conn_retry(move |conn| query_one_by_id(conn, &collection_for_query, &id))
+        .await;
+    let mut row = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            tracing::warn!(
+                otp_id = %otp_id,
+                "unable to find OTP to update its sentTo field (either it was already deleted or the id is non-existing)"
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            tracing::warn!(%error, otp_id = %otp_id, "unable to find OTP to update its sentTo field");
+            return Ok(());
+        }
+    };
+    // `mails/record.go:109-111`: already sent to another target.
+    if row
+        .get("sentTo")
+        .and_then(Value::as_str)
+        .is_some_and(|sent_to| !sent_to.is_empty())
+    {
+        return Ok(());
+    }
+
+    // The row the model slots observe and the caller intends to persist: the
+    // loaded OTP row plus the address/timestamp this save writes.
+    let updated = now_timestamp();
+    row.insert("sentTo".to_owned(), Value::String(to.to_owned()));
+    row.insert("updated".to_owned(), Value::String(updated.clone()));
+
+    let table = otp_collection.name.clone();
     let sql = format!(
         "UPDATE {} SET `sentTo` = ?1, `updated` = ?2 WHERE `id` = ?3 AND `sentTo` = ''",
-        quote_identifier(ferrobase_auth::COLLECTION_NAME_OTPS)
+        quote_identifier(&table)
     );
     let values = [
         SqlValue::Text(to.to_owned()),
-        SqlValue::Text(now_timestamp()),
+        SqlValue::Text(updated),
         SqlValue::Text(otp_id.to_owned()),
     ];
-    app.db()
-        .with_write_retry(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
-        .await
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    let write_app = app.clone();
+    app.write_other_model(table, Value::Object(row), ModelAction::Update, move || {
+        let app = write_app;
+        async move {
+            app.db()
+                .with_write_retry(move |conn| conn.execute(&sql, params_from_iter(values.iter())))
+                .await
+                .map(|_| ())
+                .map_err(ferrobase_core::Error::from)
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// Returns the newest non-expired OTP id when the record already has more than

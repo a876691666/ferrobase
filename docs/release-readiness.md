@@ -31,7 +31,7 @@ commit counts stay labeled as historical in
 | `cargo test --workspace` | **2,186 passed / 0 failed / 10 ignored** |
 | `cargo test -p ferrobase-template` | **154 passed / 0 failed / 0 ignored** |
 | `CONTEXT_VECTORS_STRICT=1 cargo test -p ferrobase-template --test context_vectors` | **196 cases = 193 pass + 3 P4 gaps, 0 fail** |
-| `SKIP_BUILD=1 PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run compat:oracle` | **537/537 on both runs** (run1 and run2 identical; 0 failed, 0 xfail, 0 skipped) |
+| `SKIP_BUILD=1 PB_ROOT=../pocketbase npm run compat:oracle` | **537/537 on both runs** (run1 and run2 identical; 0 failed, 0 xfail, 0 skipped) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — exit 0, 0 warnings |
 | `cargo fmt --all -- --check` | **PASS** — exit 0, no diff |
 | `npm run site:build` | **PASS** — 40 HTML pages OK |

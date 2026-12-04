@@ -65,6 +65,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Request, State};
@@ -198,10 +199,50 @@ impl RequestLogState {
     }
 }
 
+/// Request-scoped `SkipSuccessActivityLog` marker.
+///
+/// Mirrors PocketBase's `requestEventKeySkipSuccessActivityLog` (`apis/middlewares.go`):
+/// the activity logger installs one marker per request, a middleware/handler
+/// flips it, and a *successful* response is then not written to `_logs`.
+/// Failures are still logged.
+///
+/// Routes can opt in declaratively with
+/// [`crate::server::Route::skip_success_activity_log`]; handlers can do it per
+/// request through [`crate::server::RouteContext::skip_success_activity_log`];
+/// request-level middleware can flip
+/// [`SkipSuccessActivityLog::from_request`] → [`SkipSuccessActivityLog::mark`].
+#[derive(Clone, Debug, Default)]
+pub struct SkipSuccessActivityLog(Arc<AtomicBool>);
+
+impl SkipSuccessActivityLog {
+    /// Creates an unmarked flag.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks the request: successful responses are no longer stored in `_logs`.
+    pub fn mark(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the request opted out of success logging.
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Returns the marker installed on `request`, if the activity logger ran.
+    #[must_use]
+    pub fn from_request(request: &Request) -> Option<&Self> {
+        request.extensions().get::<Self>()
+    }
+}
+
 /// Logs one completed request, mirroring PocketBase's `activityLogger`.
 pub async fn middleware(
     State(state): State<RequestLogState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let started = Instant::now();
@@ -209,6 +250,10 @@ pub async fn middleware(
     // settings-dependent fields (`MaxDays`, `MinLevel`, `LogIP`, `LogAuthId`,
     // `TrustedProxy`, data-size cap) are resolved *after* the handler runs.
     let meta = RequestMeta::capture(&request);
+    // PocketBase's `SkipSuccessActivityLog`: install the per-request marker so
+    // a route middleware/handler can flip it while the request is in flight.
+    let skip_success = SkipSuccessActivityLog::new();
+    request.extensions_mut().insert(skip_success.clone());
     let response = next.run(request).await;
 
     // Go's `logRequest` reads `event.App.Settings()` after `e.Next()`, so the
@@ -229,7 +274,7 @@ pub async fn middleware(
         .cloned();
 
     let ok_state = is_ok_state(status);
-    if ok_state && should_skip_success(&meta) {
+    if ok_state && (skip_success.is_set() || should_skip_success(&meta)) {
         return response;
     }
 
@@ -679,6 +724,7 @@ fn hex(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ApiError;
     use axum::body::Body;
     use axum::http::{Method, Request as HttpRequest, header};
     use http_body_util::BodyExt;
@@ -931,6 +977,14 @@ mod tests {
         flush_interval: Duration,
         configure: impl FnOnce(&mut App),
     ) -> TestApp {
+        test_app_with_routes(flush_interval, configure, |_| {}).await
+    }
+
+    async fn test_app_with_routes(
+        flush_interval: Duration,
+        configure: impl FnOnce(&mut App),
+        routes: impl FnOnce(&mut crate::server::RouteTable),
+    ) -> TestApp {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -979,8 +1033,14 @@ mod tests {
         .unwrap();
 
         let app = Arc::new(app);
-        let (router, request_log) =
-            crate::router::router_with_request_log(Arc::clone(&app), flush_interval);
+        let mut table = crate::server::RouteTable::new();
+        routes(&mut table);
+        let (router, request_log) = crate::router::router_with_request_log_custom(
+            Arc::clone(&app),
+            flush_interval,
+            Some(table),
+        )
+        .expect("router");
         TestApp {
             router,
             app,
@@ -1542,5 +1602,71 @@ mod tests {
         );
         assert_eq!(store.total().unwrap(), 0);
         store.vacuum().expect("VACUUM after a batched flush");
+    }
+
+    // ---- SkipSuccessActivityLog -------------------------------------------
+
+    async fn skip_ok(context: crate::server::RouteContext) -> crate::server::Response {
+        context.skip_success_activity_log();
+        crate::server::Response::text("ok")
+    }
+
+    async fn skip_fail(context: crate::server::RouteContext) -> crate::server::Response {
+        context.skip_success_activity_log();
+        crate::server::Response::error(ApiError::internal("skipped failure"))
+    }
+
+    #[tokio::test]
+    async fn skip_success_activity_log_suppresses_only_successful_rows() {
+        let app = test_app_with_routes(
+            TEST_FLUSH_INTERVAL,
+            |_| {},
+            |table| {
+                table.get("/custom/skip", skip_ok);
+                table.get("/custom/skip-fail", skip_fail);
+                table
+                    .get("/custom/declarative-skip", || async { "ok" })
+                    .skip_success_activity_log();
+            },
+        )
+        .await;
+
+        for path in ["/custom/skip", "/custom/declarative-skip"] {
+            let response = app
+                .router
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
+
+        // Give a hypothetical (incorrect) async logger time to flush.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fetch_logs(&app).await["totalItems"], 0);
+
+        // Failures on a skipped route are still logged (PocketBase semantics).
+        let response = app
+            .router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/custom/skip-fail")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let logs = wait_for_logs(&app, 1).await;
+        assert_eq!(logs["totalItems"], 1);
+        assert_eq!(logs["items"][0]["data"]["status"], 500);
+        assert_eq!(logs["items"][0]["message"], "GET /custom/skip-fail");
     }
 }

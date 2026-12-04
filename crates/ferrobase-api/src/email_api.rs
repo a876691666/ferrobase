@@ -45,9 +45,37 @@
 //! `Store().Set` regardless); password reset arms it only after a successful
 //! send because Go returns early on failure.
 //!
+//! # Hooks
+//!
+//! Every handler fires the matching PocketBase auth request hook through
+//! [`ferrobase_core::AppHooks`] (tagged with the collection name **and** id):
+//!
+//! | Endpoint | Hook | Fires |
+//! |---|---|---|
+//! | `request-verification` | `on_record_request_verification_request` | after the record lookup and the resend limiter check, before the mail — also when the record is already verified (PocketBase's callback then answers `204` without mailing). The callback reads the record back: flipping `verified` skips the mail, rewriting `email` changes the recipient |
+//! | `confirm-verification` | `on_record_confirm_verification_request` | after the token check, before the record is marked verified |
+//! | `request-password-reset` | `on_record_request_password_reset_request` | after the record and resend limiter checks, before the mail |
+//! | `confirm-password-reset` | `on_record_confirm_password_reset_request` | after the token/password checks, before `set_password` |
+//! | `request-email-change` | `on_record_request_email_change_request` | after validation, before the confirmation mail |
+//! | `confirm-email-change` | `on_record_confirm_email_change_request` | after the token/password checks, before `set_email` |
+//!
+//! The handlers read `record` (request-verification), `password`
+//! (confirm-password-reset) and `new_email` (both email-change flows) back from
+//! the event, so a hook can replace them. For `request-verification` the
+//! read-back record decides the flow, exactly like PocketBase's callback: a
+//! record left verified answers `204` without a mail or a resend window, and a
+//! rewritten `email` becomes the recipient (and the token claim). A handler
+//! error aborts the flow with PocketBase's generic `400` envelope.
+//!
+//! Every trigger is a chain ([`crate::auth_hooks::trigger`]): the mail/write
+//! after the trigger point is the chain's terminal default, so a handler that
+//! returns without `next()` sends nothing, writes nothing and answers `200 OK`
+//! with an empty body. The event is read back once the chain returns, so a
+//! replacement made after `next()` is still honoured.
+//!
 //! # Not implemented
 //!
-//! * the `OnMailer*` / `OnRecord*Request*` hooks are not fired.
+//! * the `OnMailer*` hooks are not fired.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,7 +86,12 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_auth::jwt::{self, TokenType};
 use ferrobase_auth::password::{hash_password_with_cost, verify_password};
-use ferrobase_core::App;
+use ferrobase_core::{
+    App, RecordConfirmEmailChangeRequestEvent, RecordConfirmPasswordResetRequestEvent,
+    RecordConfirmVerificationRequestEvent, RecordRequestEmailChangeRequestEvent,
+    RecordRequestPasswordResetRequestEvent, RecordRequestVerificationRequestEvent,
+};
+use ferrobase_record::{Record, RequestContext};
 use ferrobase_schema::{Collection, CollectionType, FieldType, quote_identifier};
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
@@ -67,8 +100,9 @@ use serde_json::{Map, Value, json};
 use crate::auth::AuthContext;
 use crate::auth_api::{auth_collection, missing_auth_collection_context};
 use crate::error::ApiError;
+use crate::record_hooks;
 use crate::record_mails;
-use crate::records::now_timestamp;
+use crate::records::{REQUEST_CONTEXT_DEFAULT, RequestInfo, now_timestamp};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -93,6 +127,32 @@ const FAILED_VERIFICATION_SAVE: &str = "An error occurred while saving the verif
 /// PocketBase's auth email resend window
 /// (`time.AfterFunc(2*time.Minute, ...)` in the Go request handlers).
 const AUTH_RESEND_TTL: Duration = Duration::from_secs(2 * 60);
+
+/// Captures the request metadata an auth hook event carries.
+///
+/// The request body is only parsed after the handler read it, so the caller
+/// stores it on the returned value (or skips the capture when the hook is
+/// empty). This keeps the no-hook path free of header/body copies.
+fn capture_request_info(request: &Request, bound: bool) -> Option<RequestInfo> {
+    bound.then(|| RequestInfo::from_http(request, REQUEST_CONTEXT_DEFAULT))
+}
+
+/// Builds the [`RequestContext`] of an auth hook event from the captured
+/// request and the authenticated record (if any).
+fn hook_context(auth: Option<&AuthContext>, request: Option<&RequestInfo>) -> RequestContext {
+    record_hooks::request_context(auth, request)
+}
+
+/// Hydrates a stored row map into the record model an auth hook receives.
+///
+/// Returns `None` when the map cannot be hydrated; the caller then fires the
+/// hook without a record rather than failing the request.
+fn hook_record(collection: &Collection, values: &Map<String, Value>) -> Option<Record> {
+    let mut data = values.clone();
+    data.remove("collectionId");
+    data.remove("collectionName");
+    Record::from_data(Arc::new(collection.clone()), data).ok()
+}
 
 /// `getVerificationResendKey` in `apis/record_auth_verification_request.go`.
 ///
@@ -123,10 +183,16 @@ pub(crate) async fn request_verification(
         return ApiError::bad_request(SUPERUSERS_VERIFIED).into_response();
     }
 
+    let hook = &app.hooks().on_record_request_verification_request;
+    let mut request_info = capture_request_info(&request, !hook.is_empty());
+
     let body = match read_object(request).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
+    if let Some(info) = request_info.as_mut() {
+        info.body = Some(body.clone());
+    }
     let Some(email) = string_field(&body, "email") else {
         return ApiError::bad_request(LOAD_ERROR).into_response();
     };
@@ -137,29 +203,102 @@ pub(crate) async fn request_verification(
         return validation_error(data).into_response();
     }
 
-    // Unknown emails and already verified records are silent `204` responses in
-    // PocketBase. Only unverified records are emailed and rate limited.
+    // PocketBase's trigger surface (`apis/record_auth_verification_request.go`):
+    //
+    // * unknown email — eager `204` and a returned error, *before* the hook
+    //   (`:34-39`);
+    // * unverified record inside its 2 minute resend window — eager `204`,
+    //   *before* the hook (`:41-48`);
+    // * every other record — including an **already verified** one — reaches
+    //   `OnRecordRequestVerificationRequest` (`:53`). The default callback
+    //   checks `Record.Verified()` *after* the handlers (`:54-56`) and only an
+    //   unverified record is mailed and rate limited (`:58-73`).
+    //
+    // Because no response is written before the hook on that last path, a
+    // handler error surfaces as PocketBase's generic `400` envelope.
     if let Some(record) = load_by_email(&app, &collection, &email).await
-        && record.get("verified").and_then(Value::as_bool) != Some(true)
         && let Some(record_id) = record.get("id").and_then(Value::as_str)
     {
+        let already_verified = record.get("verified").and_then(Value::as_bool) == Some(true);
         let resend_key = verification_resend_key(&collection.id, record_id);
-        if app.store().has(&resend_key) {
+
+        // Go's limiter guard is `!record.Verified() && Store().Has(key)`: a
+        // verified record is never resend-limited, so its hook fires on every
+        // request. The key is built from the *stored* row (`resendKey` in
+        // `:41`), so a handler that replaces the record cannot move the window
+        // onto another row.
+        if !already_verified && app.store().has(&resend_key) {
             // Go writes 204 eagerly and reports "try again later" through its
             // error handler, keeping the response indistinguishable.
             return StatusCode::NO_CONTENT.into_response();
         }
 
-        // Go fires this mail in the background and always answers 204; keep the
-        // same response contract while delivering synchronously.
-        if let Err(error) = record_mails::send_record_verification(&app, &collection, &record).await
-        {
-            tracing::warn!(%error, "failed to send verification email");
-        }
+        // PocketBase fires this hook after the record lookup (and, for
+        // unverified records, the resend check) and before the callback's
+        // `Verified()` branch. The callback is the chain's default, so a
+        // handler that returns without `next()` skips the mail and the window.
+        let mut record = record;
+        let event_record = (!hook.is_empty())
+            .then(|| hook_record(&collection, &record))
+            .flatten();
+        let default_app = Arc::clone(&app);
+        let default_collection = Arc::clone(&collection);
+        let response = crate::auth_hooks::trigger(
+            &app,
+            hook,
+            &collection,
+            || {
+                RecordRequestVerificationRequestEvent::new(
+                    (*collection).clone(),
+                    None,
+                    hook_context(None, request_info.as_ref()),
+                )
+                .with_record(event_record)
+                .with_identity(&email, "email")
+                .with_request(crate::auth_hooks::hook_request(request_info.as_ref()))
+            },
+            move |event| {
+                let app = Arc::clone(&default_app);
+                let collection = Arc::clone(&default_collection);
+                Box::pin(async move {
+                    // Read the record back. PocketBase's default callback reads
+                    // `e.Record` for its `Verified()` branch (`:54-56`) and as
+                    // the mail target (`:61`), so a handler that flips
+                    // `verified` answers `204` without mailing, and a rewritten
+                    // `email` becomes the recipient (and the token claim). A
+                    // handler that clears the record keeps the loaded row, i.e.
+                    // the pre-hook behaviour.
+                    if let Some(hooked) = event.record.as_ref() {
+                        record = hooked.to_api_map();
+                    }
 
-        // Go arms the limiter after the send attempt, even when it failed:
-        // `Store().Set` sits outside the `if err != nil` block.
-        app.store().set(resend_key, AUTH_RESEND_TTL);
+                    // Post-hook `Verified()` (`:54-56`): no mail and no resend
+                    // window.
+                    if record.get("verified").and_then(Value::as_bool) != Some(true) {
+                        // Go fires this mail in the background and always
+                        // answers 204; keep the same response contract while
+                        // delivering synchronously.
+                        if let Err(error) =
+                            record_mails::send_record_verification(&app, &collection, &record).await
+                        {
+                            tracing::warn!(%error, "failed to send verification email");
+                        }
+
+                        // Go arms the limiter after the send attempt, even when
+                        // it failed: `Store().Set` sits outside the `if err !=
+                        // nil` block. Only a real send attempt reaches here.
+                        app.store().set(resend_key, AUTH_RESEND_TTL);
+                    }
+
+                    Ok(StatusCode::NO_CONTENT.into_response())
+                })
+            },
+        )
+        .await;
+        return match response {
+            Ok(response) => response,
+            Err(error) => error.into_response(),
+        };
     }
 
     StatusCode::NO_CONTENT.into_response()
@@ -182,10 +321,16 @@ pub(crate) async fn confirm_verification(
         return ApiError::bad_request(SUPERUSERS_VERIFIED).into_response();
     }
 
+    let hook = &app.hooks().on_record_confirm_verification_request;
+    let mut request_info = capture_request_info(&request, !hook.is_empty());
+
     let body = match read_object(request).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
+    if let Some(info) = request_info.as_mut() {
+        info.body = Some(body.clone());
+    }
     let Some(token) = string_field(&body, "token") else {
         return ApiError::bad_request(LOAD_ERROR).into_response();
     };
@@ -210,22 +355,66 @@ pub(crate) async fn confirm_verification(
         return ApiError::bad_request(INVALID_VERIFICATION_TOKEN).into_response();
     };
 
-    // Already verified records are left untouched (no `updated` bump).
-    if !record.verified {
-        // Similar to the OTP flow, enforce an extra password reset guard when
-        // password auth may be enabled later (less prone to pre-hijacking).
-        let password_auth_enabled = collection
-            .options
-            .as_auth()
-            .map(|options| options.password_auth.enabled)
-            .unwrap_or(false);
-        if let Err(error) = set_verified(&app, &collection, &record, !password_auth_enabled).await {
-            tracing::warn!(%error, "failed to save the verified state");
-            return ApiError::bad_request(FAILED_VERIFICATION_SAVE).into_response();
-        }
-    }
+    // PocketBase fires this hook after the token check and before
+    // `SetVerified` + Save; already-verified records reach it too and the
+    // default handler then skips the write. A handler that returns without
+    // `next()` skips the write.
+    let stored = if hook.is_empty() {
+        None
+    } else {
+        load_by_id(&app, &collection, &record.id).await
+    };
+    let event_record = stored
+        .as_ref()
+        .and_then(|values| hook_record(&collection, values));
+    let default_app = Arc::clone(&app);
+    let default_collection = Arc::clone(&collection);
+    let response = crate::auth_hooks::trigger(
+        &app,
+        hook,
+        &collection,
+        || {
+            RecordConfirmVerificationRequestEvent::new(
+                (*collection).clone(),
+                None,
+                hook_context(None, request_info.as_ref()),
+            )
+            .with_token(&token)
+            .with_record(event_record)
+            .with_request(crate::auth_hooks::hook_request(request_info.as_ref()))
+        },
+        move |_event| {
+            let app = Arc::clone(&default_app);
+            let collection = Arc::clone(&default_collection);
+            Box::pin(async move {
+                // Already verified records are left untouched (no `updated`
+                // bump).
+                if !record.verified {
+                    // Similar to the OTP flow, enforce an extra password reset
+                    // guard when password auth may be enabled later (less prone
+                    // to pre-hijacking).
+                    let password_auth_enabled = collection
+                        .options
+                        .as_auth()
+                        .map(|options| options.password_auth.enabled)
+                        .unwrap_or(false);
+                    if let Err(error) =
+                        set_verified(&app, &collection, &record, !password_auth_enabled).await
+                    {
+                        tracing::warn!(%error, "failed to save the verified state");
+                        return Ok(ApiError::bad_request(FAILED_VERIFICATION_SAVE).into_response());
+                    }
+                }
 
-    StatusCode::NO_CONTENT.into_response()
+                Ok(StatusCode::NO_CONTENT.into_response())
+            })
+        },
+    )
+    .await;
+    match response {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
 }
 
 /// `POST /api/collections/{collection}/request-password-reset`
@@ -250,10 +439,16 @@ pub(crate) async fn request_password_reset(
         return ApiError::bad_request(PASSWORD_AUTH_DISABLED).into_response();
     }
 
+    let hook = &app.hooks().on_record_request_password_reset_request;
+    let mut request_info = capture_request_info(&request, !hook.is_empty());
+
     let body = match read_object(request).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
+    if let Some(info) = request_info.as_mut() {
+        info.body = Some(body.clone());
+    }
     let Some(email) = string_field(&body, "email") else {
         return ApiError::bad_request(LOAD_ERROR).into_response();
     };
@@ -274,16 +469,55 @@ pub(crate) async fn request_password_reset(
             return StatusCode::NO_CONTENT.into_response();
         }
 
-        // Go fires this mail in the background and always answers 204; keep the
-        // same response contract while delivering synchronously.
-        match record_mails::send_record_password_reset(&app, &collection, &record).await {
-            Ok(()) => app.store().set(resend_key, AUTH_RESEND_TTL),
-            Err(error) => {
-                // Go returns from the background goroutine before calling
-                // `Store().Set`, so a failed send starts no cooldown.
-                tracing::warn!(%error, "failed to send password reset email");
-            }
-        }
+        // PocketBase fires this hook after the record and resend checks and
+        // before the (background) reset mail. The mail is the chain's default:
+        // a handler that returns without `next()` sends nothing.
+        let event_record = (!hook.is_empty())
+            .then(|| hook_record(&collection, &record))
+            .flatten();
+        let default_app = Arc::clone(&app);
+        let default_collection = Arc::clone(&collection);
+        let response = crate::auth_hooks::trigger(
+            &app,
+            hook,
+            &collection,
+            || {
+                RecordRequestPasswordResetRequestEvent::new(
+                    (*collection).clone(),
+                    None,
+                    hook_context(None, request_info.as_ref()),
+                )
+                .with_record(event_record)
+                .with_identity(&email, "email")
+                .with_request(crate::auth_hooks::hook_request(request_info.as_ref()))
+            },
+            move |_event| {
+                let app = Arc::clone(&default_app);
+                let collection = Arc::clone(&default_collection);
+                Box::pin(async move {
+                    // Go fires this mail in the background and always answers
+                    // 204; keep the same response contract while delivering
+                    // synchronously.
+                    match record_mails::send_record_password_reset(&app, &collection, &record).await
+                    {
+                        Ok(()) => app.store().set(resend_key, AUTH_RESEND_TTL),
+                        Err(error) => {
+                            // Go returns from the background goroutine before
+                            // calling `Store().Set`, so a failed send starts no
+                            // cooldown.
+                            tracing::warn!(%error, "failed to send password reset email");
+                        }
+                    }
+
+                    Ok(StatusCode::NO_CONTENT.into_response())
+                })
+            },
+        )
+        .await;
+        return match response {
+            Ok(response) => response,
+            Err(error) => error.into_response(),
+        };
     }
 
     StatusCode::NO_CONTENT.into_response()
@@ -303,10 +537,16 @@ pub(crate) async fn confirm_password_reset(
         return missing_auth_collection_context(&app, &name);
     };
 
+    let hook = &app.hooks().on_record_confirm_password_reset_request;
+    let mut request_info = capture_request_info(&request, !hook.is_empty());
+
     let body = match read_object(request).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
+    if let Some(info) = request_info.as_mut() {
+        info.body = Some(body.clone());
+    }
     let Some(token) = string_field(&body, "token") else {
         return ApiError::bad_request(LOAD_ERROR).into_response();
     };
@@ -369,12 +609,56 @@ pub(crate) async fn confirm_password_reset(
         .into_response();
     }
 
-    if let Err(error) = set_password(&app, &collection, &record, &password).await {
-        tracing::warn!(%error, "failed to reset the password");
-        return ApiError::bad_request(FAILED_SET_PASSWORD).into_response();
-    }
+    // PocketBase fires this hook after the token/password checks and before
+    // `SetPassword` + Save. The plaintext is carried on the event, so a handler
+    // may replace the new password (even after `next()`, because the event is
+    // read back once the chain returns) and the replacement is what gets
+    // hashed. A handler that returns without `next()` skips the write.
+    let stored = if hook.is_empty() {
+        None
+    } else {
+        load_by_id(&app, &collection, &record.id).await
+    };
+    let event_record = stored
+        .as_ref()
+        .and_then(|values| hook_record(&collection, values));
+    let default_app = Arc::clone(&app);
+    let default_collection = Arc::clone(&collection);
+    let default_password = password.clone();
+    let response = crate::auth_hooks::trigger(
+        &app,
+        hook,
+        &collection,
+        || {
+            RecordConfirmPasswordResetRequestEvent::new(
+                (*collection).clone(),
+                None,
+                hook_context(None, request_info.as_ref()),
+            )
+            .with_token(&token)
+            .with_password(password)
+            .with_record(event_record)
+            .with_request(crate::auth_hooks::hook_request(request_info.as_ref()))
+        },
+        move |event| {
+            let app = Arc::clone(&default_app);
+            let collection = Arc::clone(&default_collection);
+            Box::pin(async move {
+                let password = event.password.clone().unwrap_or(default_password);
+                if let Err(error) = set_password(&app, &collection, &record, &password).await {
+                    tracing::warn!(%error, "failed to reset the password");
+                    return Ok(ApiError::bad_request(FAILED_SET_PASSWORD).into_response());
+                }
 
-    StatusCode::NO_CONTENT.into_response()
+                Ok(StatusCode::NO_CONTENT.into_response())
+            })
+        },
+    )
+    .await;
+    match response {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
 }
 
 /// `POST /api/collections/{collection}/request-email-change`
@@ -402,10 +686,16 @@ pub(crate) async fn request_email_change(
         return ApiError::bad_request(SUPERUSERS_EMAIL_CHANGE).into_response();
     }
 
+    let hook = &app.hooks().on_record_request_email_change_request;
+    let mut request_info = capture_request_info(&request, !hook.is_empty());
+
     let body = match read_object(request).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
+    if let Some(info) = request_info.as_mut() {
+        info.body = Some(body.clone());
+    }
     let Some(new_email) = string_field(&body, "newEmail") else {
         return ApiError::bad_request(LOAD_ERROR).into_response();
     };
@@ -444,14 +734,56 @@ pub(crate) async fn request_email_change(
     let Some(record) = record else {
         return ApiError::bad_request(FAILED_REQUEST_EMAIL_CHANGE).into_response();
     };
-    if let Err(error) =
-        record_mails::send_record_change_email(&app, &collection, &record, &new_email).await
-    {
-        tracing::warn!(%error, "failed to send the email change confirmation");
-        return ApiError::bad_request(FAILED_REQUEST_EMAIL_CHANGE).into_response();
-    }
 
-    StatusCode::NO_CONTENT.into_response()
+    // PocketBase fires this hook after validation and before the synchronous
+    // confirmation mail; `event.new_email` is read back, so a handler may
+    // redirect the mail (and the token payload) to another address. The mail is
+    // the chain's default: a handler that returns without `next()` sends
+    // nothing.
+    let event_record = (!hook.is_empty())
+        .then(|| hook_record(&collection, &record))
+        .flatten();
+    let actor = record_hooks::actor_from_auth(Some(&auth));
+    let default_app = Arc::clone(&app);
+    let default_collection = Arc::clone(&collection);
+    let default_new_email = new_email.clone();
+    let response = crate::auth_hooks::trigger(
+        &app,
+        hook,
+        &collection,
+        || {
+            RecordRequestEmailChangeRequestEvent::new(
+                (*collection).clone(),
+                actor,
+                hook_context(Some(&auth), request_info.as_ref()),
+            )
+            .with_record(event_record)
+            .with_identity(&current_email, "email")
+            .with_new_email(new_email)
+            .with_request(crate::auth_hooks::hook_request(request_info.as_ref()))
+        },
+        move |event| {
+            let app = Arc::clone(&default_app);
+            let collection = Arc::clone(&default_collection);
+            Box::pin(async move {
+                let new_email = event.new_email.clone().unwrap_or(default_new_email);
+                if let Err(error) =
+                    record_mails::send_record_change_email(&app, &collection, &record, &new_email)
+                        .await
+                {
+                    tracing::warn!(%error, "failed to send the email change confirmation");
+                    return Ok(ApiError::bad_request(FAILED_REQUEST_EMAIL_CHANGE).into_response());
+                }
+
+                Ok(StatusCode::NO_CONTENT.into_response())
+            })
+        },
+    )
+    .await;
+    match response {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
 }
 
 /// `POST /api/collections/{collection}/confirm-email-change`
@@ -471,10 +803,16 @@ pub(crate) async fn confirm_email_change(
         return ApiError::bad_request(SUPERUSERS_EMAIL_CHANGE).into_response();
     }
 
+    let hook = &app.hooks().on_record_confirm_email_change_request;
+    let mut request_info = capture_request_info(&request, !hook.is_empty());
+
     let body = match read_object(request).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
+    if let Some(info) = request_info.as_mut() {
+        info.body = Some(body.clone());
+    }
     let Some(token) = string_field(&body, "token") else {
         return ApiError::bad_request(LOAD_ERROR).into_response();
     };
@@ -519,12 +857,55 @@ pub(crate) async fn confirm_email_change(
         return ApiError::bad_request("Invalid or expired token.").into_response();
     };
 
-    if let Err(error) = set_email(&app, &collection, &record, &new_email).await {
-        tracing::warn!(%error, "failed to confirm the email change");
-        return ApiError::bad_request(FAILED_EMAIL_CHANGE).into_response();
-    }
+    // PocketBase fires this hook after the token/password checks and before
+    // `SetEmail` + `SetVerified` + Save; `event.new_email` is read back, so a
+    // handler may replace the address that gets stored (even after `next()`).
+    // A handler that returns without `next()` skips the write.
+    let stored = if hook.is_empty() {
+        None
+    } else {
+        load_by_id(&app, &collection, &record.id).await
+    };
+    let event_record = stored
+        .as_ref()
+        .and_then(|values| hook_record(&collection, values));
+    let default_app = Arc::clone(&app);
+    let default_collection = Arc::clone(&collection);
+    let default_new_email = new_email.clone();
+    let response = crate::auth_hooks::trigger(
+        &app,
+        hook,
+        &collection,
+        || {
+            RecordConfirmEmailChangeRequestEvent::new(
+                (*collection).clone(),
+                None,
+                hook_context(None, request_info.as_ref()),
+            )
+            .with_token(&token)
+            .with_new_email(new_email)
+            .with_record(event_record)
+            .with_request(crate::auth_hooks::hook_request(request_info.as_ref()))
+        },
+        move |event| {
+            let app = Arc::clone(&default_app);
+            let collection = Arc::clone(&default_collection);
+            Box::pin(async move {
+                let new_email = event.new_email.clone().unwrap_or(default_new_email);
+                if let Err(error) = set_email(&app, &collection, &record, &new_email).await {
+                    tracing::warn!(%error, "failed to confirm the email change");
+                    return Ok(ApiError::bad_request(FAILED_EMAIL_CHANGE).into_response());
+                }
 
-    StatusCode::NO_CONTENT.into_response()
+                Ok(StatusCode::NO_CONTENT.into_response())
+            })
+        },
+    )
+    .await;
+    match response {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1150,6 +1531,7 @@ mod tests {
     use axum::http::Request as HttpRequest;
     use ferrobase_auth::jwt::Claims;
     use ferrobase_auth::password::hash_password;
+    use ferrobase_core::ChainEvent;
     use ferrobase_jobs::mailer::{Mailer, MemoryMailer};
     use ferrobase_schema::EmailTemplate;
     use http_body_util::BodyExt;
@@ -1203,14 +1585,26 @@ mod tests {
         (TestServer { app, router }, mailer)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn send(
-        router: &axum::Router,
+    /// One request sent by the email test helpers.
+    ///
+    /// Bundled so [`send`] stays a single input without an allow; the field
+    /// order mirrors the former argument order.
+    struct SendRequest<'a> {
+        router: &'a axum::Router,
         method: Method,
-        uri: &str,
-        body: &str,
-        token: Option<&str>,
-    ) -> (StatusCode, Value, usize) {
+        uri: &'a str,
+        body: &'a str,
+        token: Option<&'a str>,
+    }
+
+    async fn send(request: SendRequest<'_>) -> (StatusCode, Value, usize) {
+        let SendRequest {
+            router,
+            method,
+            uri,
+            body,
+            token,
+        } = request;
         let mut builder = HttpRequest::builder()
             .method(method)
             .uri(uri)
@@ -1231,7 +1625,14 @@ mod tests {
     }
 
     async fn post(router: &axum::Router, uri: &str, body: &str) -> (StatusCode, Value, usize) {
-        send(router, Method::POST, uri, body, None).await
+        send(SendRequest {
+            router,
+            method: Method::POST,
+            uri,
+            body,
+            token: None,
+        })
+        .await
     }
 
     async fn post_auth(
@@ -1240,7 +1641,14 @@ mod tests {
         body: &str,
         token: &str,
     ) -> (StatusCode, Value, usize) {
-        send(router, Method::POST, uri, body, Some(token)).await
+        send(SendRequest {
+            router,
+            method: Method::POST,
+            uri,
+            body,
+            token: Some(token),
+        })
+        .await
     }
 
     /// Seeds an auth record through SQL (bypassing the record create rules).
@@ -1587,25 +1995,25 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
 
-        let (status, body, _) = send(
-            &router,
-            Method::GET,
-            "/api/collections/users/request-verification",
-            "",
-            None,
-        )
+        let (status, body, _) = send(SendRequest {
+            router: &router,
+            method: Method::GET,
+            uri: "/api/collections/users/request-verification",
+            body: "",
+            token: None,
+        })
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["message"], "File not found.");
 
         // Non-GET methods hit the API router catch-all instead.
-        let (status, body, _) = send(
-            &router,
-            Method::DELETE,
-            "/api/collections/users/request-verification",
-            "",
-            None,
-        )
+        let (status, body, _) = send(SendRequest {
+            router: &router,
+            method: Method::DELETE,
+            uri: "/api/collections/users/request-verification",
+            body: "",
+            token: None,
+        })
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["message"], "The requested resource wasn't found.");
@@ -1676,7 +2084,8 @@ mod tests {
                 let subject = event.message.subject.clone();
                 Box::pin(async move {
                     seen.lock().unwrap().push((recipients, subject));
-                    Ok(())
+                    // The transport send is the chain's terminal default.
+                    event.next().await
                 })
             });
         })

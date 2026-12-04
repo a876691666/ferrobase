@@ -291,6 +291,26 @@ impl RouteContext {
         self.request.extensions().get::<AuthContext>()
     }
 
+    /// Marks this request with PocketBase's `SkipSuccessActivityLog` flag.
+    ///
+    /// A *successful* response is then not written to `_logs`; failures are
+    /// still logged. This is a no-op when the activity logger is not installed
+    /// (it always is for the routers built by this crate). The declarative
+    /// alternative is [`crate::server::Route::skip_success_activity_log`].
+    pub fn skip_success_activity_log(&self) {
+        if let Some(marker) =
+            crate::request_log::SkipSuccessActivityLog::from_request(&self.request)
+        {
+            marker.mark();
+        }
+    }
+
+    /// Returns the raw request for middleware-style handling.
+    #[must_use]
+    pub fn request_mut(&mut self) -> &mut Request {
+        &mut self.request
+    }
+
     /// Returns `true` when the request carries a `_superusers` record.
     #[must_use]
     pub fn is_superuser(&self) -> bool {

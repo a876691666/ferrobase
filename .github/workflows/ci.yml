@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - "lane/**"
   pull_request:
   workflow_dispatch:
 
@@ -48,6 +47,19 @@ jobs:
       # Ferrobase publishes no JS/Dart SDK: examples must use the upstream
       # `pocketbase` package, which resolves from npm/pub.dev.
       - run: node tools/check-sdk-package.mjs
+
+  agent-tooling:
+    name: agent wave tooling
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # The plan/board/report contract from AGENTS.md §2.1/§4; .scratch/ is
+      # local state, so CI can only run the tool's own tests, not a wave.
+      - run: npm run agents:test
 
   website:
     name: website build

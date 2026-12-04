@@ -5,6 +5,10 @@
 //! about observable behavior (reachability, headers, released ports, drained
 //! requests) rather than internal bookkeeping.
 
+mod common;
+
+use common::boot_app;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,35 +16,15 @@ use std::time::Duration;
 
 use axum::http::{StatusCode, header};
 use ferrobase_api::server::{RouteAuth, ServeError, ServeEvent, ServeTls, ServerBuilder};
-use ferrobase_core::{App, Config};
+use ferrobase_core::App;
 use tokio::sync::{Notify, oneshot};
 
-fn unique_dir(label: &str) -> std::path::PathBuf {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ferrobase-serve-lifecycle-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ))
-}
-
 async fn test_app(label: &str) -> Arc<App> {
-    let dir = unique_dir(label);
-    let config = Config::new(&dir, "127.0.0.1:0".parse::<SocketAddr>().unwrap(), true);
-    let mut app = App::new(config);
-    app.bootstrap().await.expect("bootstrap");
-    Arc::new(app)
+    Arc::new(boot_app(label).await)
 }
 
 async fn app_with_terminate_counter(label: &str) -> (Arc<App>, Arc<AtomicUsize>) {
-    let dir = unique_dir(label);
-    let config = Config::new(&dir, "127.0.0.1:0".parse::<SocketAddr>().unwrap(), true);
-    let mut app = App::new(config);
-    app.bootstrap().await.expect("bootstrap");
+    let mut app = boot_app(label).await;
     let terminated = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&terminated);
     app.hooks_mut().on_terminate.bind(move |_| {
@@ -446,5 +430,46 @@ async fn on_serve_hooks_run_by_priority_then_registration_order() {
     assert_eq!(
         *order.lock().unwrap(),
         vec!["low", "zero-a", "zero-b", "high"]
+    );
+}
+
+#[tokio::test]
+async fn on_serve_reads_and_writes_ui_extensions() {
+    let app = test_app("ui-extensions").await;
+    let first_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let second_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let mut builder = ServerBuilder::new(app);
+    builder.add_ui_extension("first");
+    let seen = Arc::clone(&first_seen);
+    builder.on_serve(move |event: &mut ServeEvent<'_>| {
+        seen.lock()
+            .unwrap()
+            .extend(event.ui_extensions().iter().cloned());
+        assert_eq!(event.ui_extensions(), ["first"]);
+        event.add_ui_extension("second");
+        Ok(())
+    });
+    let seen = Arc::clone(&second_seen);
+    builder.on_serve_with_priority(1, move |event: &mut ServeEvent<'_>| {
+        seen.lock()
+            .unwrap()
+            .extend(event.ui_extensions().iter().cloned());
+        Ok(())
+    });
+
+    // `prepare_with_listener` runs the OnServe hooks without accepting.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let (_router, request_log, _listener) = builder
+        .prepare_with_listener(listener)
+        .await
+        .expect("prepare router");
+    request_log.shutdown().await;
+
+    assert_eq!(*first_seen.lock().unwrap(), vec!["first".to_owned()]);
+    assert_eq!(
+        *second_seen.lock().unwrap(),
+        vec!["first".to_owned(), "second".to_owned()],
+        "hooks observe earlier writes in priority order"
     );
 }

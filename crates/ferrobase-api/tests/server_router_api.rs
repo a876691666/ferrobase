@@ -16,20 +16,25 @@
 //!   errors that keep malformed tables from panicking,
 //! * per-route body limits.
 
+mod common;
+
+use common::boot_app;
+
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use axum::response::Response as AxumResponse;
 use axum::response::sse::Event;
+use axum::response::{IntoResponse, Response as AxumResponse};
 use ferrobase_api::router_with_custom;
 use ferrobase_api::server::{
     BuildError, MethodSet, Response, RouteAuth, RouteContext, RouteSpec, RouteTable, ServerBuilder,
 };
-use ferrobase_core::{App, Config};
+use ferrobase_core::App;
 use ferrobase_schema::Collection;
 use http_body_util::BodyExt;
 use serde::Deserialize;
@@ -41,25 +46,8 @@ const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
 /// PocketBase's 413 message.
 const TOO_LARGE: &str = "Request entity too large.";
 
-fn unique_dir(label: &str) -> std::path::PathBuf {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ferrobase-router-api-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ))
-}
-
 async fn test_app(label: &str) -> Arc<App> {
-    let dir = unique_dir(label);
-    let config = Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
-    let mut app = App::new(config);
-    app.bootstrap().await.expect("bootstrap");
-    Arc::new(app)
+    Arc::new(boot_app(label).await)
 }
 
 async fn router_with(configure: impl FnOnce(&mut RouteTable)) -> Router {
@@ -819,6 +807,40 @@ async fn duplicate_any_and_conflicting_sets_are_build_errors() {
 }
 
 #[tokio::test]
+async fn trailing_slash_pair_is_reported_but_builds() {
+    // `route_decl`'s detector normalises a trailing `/` away, so `/x` and `/x/`
+    // collapse to one `(method, path)` key and are reported as `DuplicatePath`
+    // (pinned by `route_decl::tests::duplicate_path_is_reported`). The build
+    // does **not** reject the pair: `parse_path` strips exactly one trailing
+    // slash for trie validation and axum keeps the two patterns as separate
+    // routes. The docs state this split explicitly, so the guard is that both
+    // install and the build succeeds — turning it into a build error would
+    // contradict the documented behaviour.
+    let app = test_app("trailing-slash").await;
+    let mut builder = ServerBuilder::new(app);
+    builder.route_table().get("/custom/trailing", ping);
+    builder.route_table().get("/custom/trailing/", ping);
+
+    let manifest = builder.manifest();
+    assert!(
+        manifest.find(&Method::GET, "/custom/trailing").is_some(),
+        "the bare form must be installed"
+    );
+    assert!(
+        manifest.find(&Method::GET, "/custom/trailing/").is_some(),
+        "the trailing-slash form must be installed alongside it"
+    );
+
+    let router = builder
+        .build()
+        .expect("detect_conflicts reports DuplicatePath; the build must not reject it");
+    for path in ["/custom/trailing", "/custom/trailing/"] {
+        let response = send(&router, Method::GET, path, &[], Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn get_routes_are_listed_as_get_and_head() {
     let app = test_app("manifest").await;
     let mut builder = ServerBuilder::new(app);
@@ -972,4 +994,217 @@ async fn route_spec_installs_handler_auth_and_manifest_name() {
         response.into_body().collect().await.unwrap().to_bytes(),
         "from-spec"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Request-level middleware (`Router.BindFunc`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn global_bind_func_wraps_every_route_in_registration_order() {
+    let app = test_app("bind-func").await;
+    let mut builder = ServerBuilder::new(app);
+
+    let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    for name in ["first", "second"] {
+        let order = std::sync::Arc::clone(&order);
+        builder.route_table().bind_func(move |event| {
+            let path = event.path().to_owned();
+            order.lock().unwrap().push(format!("{name}:{path}"));
+            async move {
+                let mut response = event.next().await;
+                response
+                    .headers_mut()
+                    .insert("x-request-middleware", "seen".parse().unwrap());
+                response
+            }
+        });
+    }
+    builder.route_table().get("/custom/ping", ping);
+    let router = builder.build().expect("router");
+
+    // The built-in routes are wrapped too (PocketBase binds on the root router).
+    let response = send(&router, Method::GET, "/api/health", &[], Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-request-middleware")
+            .expect("global middleware must run for built-in routes"),
+        "seen"
+    );
+
+    let response = send(&router, Method::GET, "/custom/ping", &[], Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-request-middleware")
+            .expect("global middleware must run for custom routes"),
+        "seen"
+    );
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec![
+            "first:/api/health".to_owned(),
+            "second:/api/health".to_owned(),
+            "first:/custom/ping".to_owned(),
+            "second:/custom/ping".to_owned(),
+        ],
+        "first registered middleware must run first"
+    );
+}
+
+#[tokio::test]
+async fn bind_func_can_short_circuit_and_route_bind_func_is_scoped() {
+    let app = test_app("bind-func-short").await;
+    let mut builder = ServerBuilder::new(app);
+    builder.route_table().bind_func(|event| async move {
+        if event.path() == "/custom/blocked" {
+            return ferrobase_api::ApiError::forbidden("blocked by middleware").into_response();
+        }
+        event.next().await
+    });
+    builder.route_table().get("/custom/open", ping);
+    builder.route_table().get("/custom/blocked", ping);
+    builder
+        .route_table()
+        .get("/custom/scoped", ping)
+        .bind_func(|event| async move {
+            let mut response = event.next().await;
+            response
+                .headers_mut()
+                .insert("x-scoped", "yes".parse().unwrap());
+            response
+        });
+    let router = builder.build().expect("router");
+
+    let response = send(&router, Method::GET, "/custom/blocked", &[], Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(response).await,
+        json!({"status": 403, "message": "Blocked by middleware.", "data": {}})
+    );
+
+    let response = send(&router, Method::GET, "/custom/open", &[], Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers().get("x-scoped").is_none(),
+        "route middleware must not leak to sibling routes"
+    );
+
+    let response = send(&router, Method::GET, "/custom/scoped", &[], Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers().get("x-scoped").unwrap(), "yes");
+}
+
+// ---------------------------------------------------------------------------
+// Auth token from the `pb_auth` cookie
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn auth_token_is_loaded_from_the_pb_auth_cookie() {
+    let (app, _superuser_token, user_token) = auth_app("cookie-auth").await;
+    let mut builder = ServerBuilder::new(app);
+    builder
+        .route_table()
+        .get("/custom/record", record_probe)
+        .with_auth(RouteAuth::Record);
+    let router = builder.build().expect("router");
+
+    let cookie = format!("pb_auth={user_token}");
+    let response = send(
+        &router,
+        Method::GET,
+        "/custom/record",
+        &[("cookie", cookie.as_str())],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        json!({ "id": "acc_router", "collection": "accounts", "superuser": false })
+    );
+
+    // A malformed/expired cookie is treated as a guest token: 401, never 500.
+    for value in ["garbage", "pb_auth=; session=1", "pb_auth=not-a-token"] {
+        let response = send(
+            &router,
+            Method::GET,
+            "/custom/record",
+            &[("cookie", value)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{value}");
+    }
+
+    // `Authorization` always wins over the cookie.
+    let response = send(
+        &router,
+        Method::GET,
+        "/custom/record",
+        &[
+            ("cookie", "pb_auth=garbage"),
+            ("authorization", user_token.as_str()),
+        ],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+// ---------------------------------------------------------------------------
+// Per-route rate limit
+// ---------------------------------------------------------------------------
+
+async fn limited_router() -> Router {
+    let app = test_app("route-rate-limit").await;
+    let mut builder = ServerBuilder::new(app);
+    builder
+        .route_table()
+        .get("/custom/limited", ping)
+        .rate_limit(2, Duration::from_secs(60));
+    builder.build().expect("router")
+}
+
+fn request_from(uri: &str, ip: [u8; 4]) -> Request<Body> {
+    let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(std::net::SocketAddr::from((ip, 1234))));
+    request
+}
+
+#[tokio::test]
+async fn route_rate_limit_counts_by_real_ip_and_returns_429() {
+    let router = limited_router().await;
+
+    for expected in [StatusCode::OK, StatusCode::OK] {
+        let response = router
+            .clone()
+            .oneshot(request_from("/custom/limited", [203, 0, 113, 9]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+
+    let response = router
+        .clone()
+        .oneshot(request_from("/custom/limited", [203, 0, 113, 9]))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body_json(response).await,
+        json!({"status": 429, "message": "Too Many Requests.", "data": {}})
+    );
+
+    // Another client has its own window.
+    let response = router
+        .oneshot(request_from("/custom/limited", [198, 51, 100, 7]))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }

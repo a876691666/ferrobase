@@ -1,0 +1,5 @@
+error: `rate_limit` is not wired yet; only module, name, method and path are supported
+  --> tests/ui/route_not_wired_rate_limit.rs:11:62
+   |
+11 | #[ferrobase_hook_derive::route(module = "api", GET, "/feed", rate_limit = "10/s")]
+   |                                                              ^^^^^^^^^^

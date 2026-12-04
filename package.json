@@ -23,6 +23,16 @@
     "soak:72h": "node tools/soak/run-72h.mjs",
     "drill:backup": "node tools/drills/backup-restore.mjs",
     "compat:settings": "node tools/compat/settings-tests.mjs",
-    "contract:baseline": "node tools/contract/verify-baseline.mjs --check"
+    "contract:baseline": "node tools/contract/verify-baseline.mjs --check",
+    "corpus:matrix": "node tools/gen-parity-corpus.mjs",
+    "agents:fanout": "node tools/agents/wave.mjs fanout",
+    "agents:goal": "node tools/agents/goal.mjs template",
+    "agents:goal:check": "node tools/agents/goal.mjs check",
+    "agents:snapshot": "node tools/agents/wave.mjs snapshot",
+    "agents:plan": "node tools/agents/wave.mjs plan",
+    "agents:check": "node tools/agents/wave.mjs verify",
+    "agents:audit": "node tools/agents/wave.mjs audit",
+    "agents:brief": "node tools/agents/wave.mjs brief",
+    "agents:test": "node --test tools/agents/*.test.mjs"
   }
 }

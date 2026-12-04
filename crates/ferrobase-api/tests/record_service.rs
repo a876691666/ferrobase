@@ -5,58 +5,34 @@
 //! envelopes. The HTTP comparison tests drive the real router so a refactor of
 //! the shared helpers cannot silently change the wire output.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+mod common;
+
+use common::boot_app;
+
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use ferrobase_api::record_service::{RecordAppExt, delete_proxy_record, save_proxy_record};
+use ferrobase_api::record_service::{
+    RecordAppExt, RecordAuthExt, delete_proxy_record, save_proxy_record,
+};
 use ferrobase_api::router;
-use ferrobase_core::{App, Config};
+use ferrobase_core::App;
 use ferrobase_record::{ProxyRecord, Record};
 use ferrobase_schema::{Collection, Field, quote_identifier};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-fn unique_dir(label: &str) -> std::path::PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ferrobase-api-record-service-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ))
-}
-
 /// Bootstraps a throw-away app in a unique temp directory.
 async fn test_app() -> Arc<App> {
-    let config = Config::new(unique_dir("app"), "127.0.0.1:0".parse().unwrap(), true);
-    let mut app = App::new(config);
-    app.bootstrap().await.expect("bootstrap app");
-    Arc::new(app)
+    Arc::new(boot_app("app").await)
 }
 
 /// Saves a public base collection (all rules `""`) and returns the cached
 /// collection handle.
 async fn base_collection(app: &App, name: &str, fields: Vec<Field>) -> Arc<Collection> {
-    let mut collection = Collection::new_base(name);
-    for field in fields {
-        collection.add_field(field);
-    }
-    collection.create_rule = Some(String::new());
-    collection.update_rule = Some(String::new());
-    collection.delete_rule = Some(String::new());
-    collection.list_rule = Some(String::new());
-    collection.view_rule = Some(String::new());
-    app.save_collection(&mut collection, None)
-        .await
-        .expect("save collection");
-    app.collection(name).expect("cached collection")
+    common::base_collection(app, name, fields).await
 }
 
 async fn count_rows(app: &App, collection: &str) -> i64 {
@@ -187,6 +163,115 @@ async fn update_via_service_persists_changes_and_refreshes_original() {
             .expect("record exists")
             .get_str("title"),
         "again"
+    );
+}
+
+/// The service update fires the same `form.Load`-shaped before event as HTTP:
+/// the handler sees the loaded row with the submitted values applied, its
+/// `original()` snapshot is the old row, and a handler mutation is persisted.
+#[tokio::test]
+async fn update_via_service_before_sees_merged_record_and_original_row() {
+    let mut app = boot_app("app").await;
+    let collection = base_collection(
+        &app,
+        "svc_update_before",
+        vec![Field::text("title"), Field::text("note")],
+    )
+    .await;
+
+    let mut seed = Record::new(Arc::clone(&collection));
+    seed.set("title", "old");
+    seed.set("note", "keep-me");
+    app.record_service()
+        .save(&mut seed, None)
+        .await
+        .expect("seed record");
+    let id = seed.id().to_owned();
+
+    let captured: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+    let seen = Arc::clone(&captured);
+    app.hooks_mut().on_record_update.bind(move |event| {
+        let title = event.record.get_str("title");
+        let note = event.record.get_str("note");
+        let original_title = event
+            .record
+            .original()
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        seen.lock().unwrap().push((title, note, original_title));
+        // PocketBase hands the handler the saved `*core.Record`, so this
+        // mutation must reach the stored row.
+        event.record.set("note", "hooked");
+        Box::pin(async { Ok(()) })
+    });
+
+    let mut record = app
+        .record_service()
+        .find_by_id(&collection, &id)
+        .await
+        .expect("find record")
+        .expect("record exists");
+    record.set("title", "new");
+    let updated = app
+        .record_service()
+        .save(&mut record, None)
+        .await
+        .expect("service update");
+    assert!(!updated.created);
+
+    let seen = captured.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![("new".to_owned(), "keep-me".to_owned(), "old".to_owned())],
+        "the service before event carries the merged record and original() is \
+         the old row"
+    );
+    assert_eq!(
+        updated.record.get_str("note"),
+        "hooked",
+        "the before-slot mutation is persisted"
+    );
+
+    let stored = app
+        .record_service()
+        .find_by_id(&collection, &id)
+        .await
+        .expect("refetch")
+        .expect("stored row");
+    assert_eq!(stored.get_str("title"), "new");
+    assert_eq!(stored.get_str("note"), "hooked");
+}
+
+/// A service create hands the before handler an unsaved record: the original
+/// snapshot is empty (`core.NewRecord` in PocketBase).
+#[tokio::test]
+async fn service_create_before_original_snapshot_is_empty() {
+    let mut app = boot_app("app").await;
+    let collection = base_collection(&app, "svc_create_before", vec![Field::text("title")]).await;
+
+    let captured: Arc<Mutex<Vec<(bool, String)>>> = Arc::default();
+    let seen = Arc::clone(&captured);
+    app.hooks_mut().on_record_create.bind(move |event| {
+        seen.lock().unwrap().push((
+            event.record.original().is_empty(),
+            event.record.get_str("title"),
+        ));
+        Box::pin(async { Ok(()) })
+    });
+
+    let mut record = Record::new(Arc::clone(&collection));
+    record.set("title", "first");
+    app.record_service()
+        .save(&mut record, None)
+        .await
+        .expect("service create");
+
+    assert_eq!(
+        captured.lock().unwrap().clone(),
+        vec![(true, "first".to_owned())],
+        "create before events keep an empty original snapshot"
     );
 }
 
@@ -375,6 +460,260 @@ async fn rule_failures_map_exact_status_and_message() {
     assert_eq!(error.status, StatusCode::FORBIDDEN);
     assert_eq!(error.message, "Only superusers can perform this action.");
     assert_eq!(error.data, json!({}));
+}
+
+#[tokio::test]
+async fn find_first_by_filter_returns_a_hit_and_none_for_a_miss() {
+    let app = test_app().await;
+    let collection = base_collection(&app, "svc_find_first", vec![Field::text("title")]).await;
+    for title in ["one", "two"] {
+        let mut record = Record::new(Arc::clone(&collection));
+        record.set("title", title);
+        app.record_service()
+            .save(&mut record, None)
+            .await
+            .expect("seed record");
+    }
+
+    let found = app
+        .record_service()
+        .find_first_by_filter(&collection, "title = 'two'", ())
+        .await
+        .expect("find first record")
+        .expect("matching record");
+    assert_eq!(found.get_str("title"), "two");
+
+    // `{:name}` placeholders are filled from the params map.
+    let found = app
+        .record_service()
+        .find_first_by_filter(&collection, "title = {:title}", [("title", "one")])
+        .await
+        .expect("find first record by param")
+        .expect("matching record");
+    assert_eq!(found.get_str("title"), "one");
+
+    // An empty filter is "no WHERE clause" (Go's `FindRecordsByFilter`).
+    let any = app
+        .record_service()
+        .find_first_by_filter(&collection, "", ())
+        .await
+        .expect("empty filter")
+        .expect("a seeded record");
+    assert!(
+        ["one", "two"].contains(&any.get_str("title").as_str()),
+        "unexpected row: {}",
+        any.get_str("title")
+    );
+
+    // A miss is `Ok(None)`, not an error (Go returns `sql.ErrNoRows`).
+    let missing = app
+        .record_service()
+        .find_first_by_filter(&collection, "title = 'nope'", ())
+        .await
+        .expect("a miss must not be an error");
+    assert!(missing.is_none());
+
+    // A broken filter is the HTTP list endpoint's generic 400.
+    let error = app
+        .record_service()
+        .find_first_by_filter(&collection, "title =", ())
+        .await
+        .expect_err("invalid filter must fail");
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.message,
+        "Something went wrong while processing your request."
+    );
+    assert_eq!(error.data, json!({}));
+}
+
+#[tokio::test]
+async fn find_many_sorts_filters_and_paginates() {
+    let app = test_app().await;
+    let collection = base_collection(
+        &app,
+        "svc_find_many",
+        vec![Field::text("title"), Field::number("count")],
+    )
+    .await;
+    for (index, title) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        let mut record = Record::new(Arc::clone(&collection));
+        record.set("title", title);
+        record.set("count", index as i64 + 1);
+        app.record_service()
+            .save(&mut record, None)
+            .await
+            .expect("seed record");
+    }
+    let service = app.record_service();
+    let titles = |records: Vec<Record>| -> Vec<String> {
+        records
+            .iter()
+            .map(|record| record.get_str("title"))
+            .collect()
+    };
+
+    // `-title` is DESC; `limit + offset` is the SQL window.
+    assert_eq!(
+        titles(
+            service
+                .find_many(&collection, "", "-title", 2, 0)
+                .await
+                .expect("first page")
+        ),
+        vec!["d".to_owned(), "c".to_owned()]
+    );
+    assert_eq!(
+        titles(
+            service
+                .find_many(&collection, "", "-title", 2, 2)
+                .await
+                .expect("second page")
+        ),
+        vec!["b".to_owned(), "a".to_owned()]
+    );
+    assert_eq!(
+        titles(
+            service
+                .find_many(&collection, "", "title", 0, 0)
+                .await
+                .expect("ascending sort")
+        ),
+        vec![
+            "a".to_owned(),
+            "b".to_owned(),
+            "c".to_owned(),
+            "d".to_owned()
+        ]
+    );
+
+    // Filter + sort together.
+    assert_eq!(
+        titles(
+            service
+                .find_many(&collection, "count >= 3", "title", 0, 0)
+                .await
+                .expect("filtered page")
+        ),
+        vec!["c".to_owned(), "d".to_owned()]
+    );
+
+    // An unknown sort field is the generic 400.
+    let error = service
+        .find_many(&collection, "", "-missing", 0, 0)
+        .await
+        .expect_err("unknown sort field must fail");
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.message,
+        "Something went wrong while processing your request."
+    );
+}
+
+#[tokio::test]
+async fn count_matches_the_filter() {
+    let app = test_app().await;
+    let collection = base_collection(
+        &app,
+        "svc_count",
+        vec![Field::text("title"), Field::number("count")],
+    )
+    .await;
+    for (index, title) in ["a", "b", "c"].into_iter().enumerate() {
+        let mut record = Record::new(Arc::clone(&collection));
+        record.set("title", title);
+        record.set("count", index as i64);
+        app.record_service()
+            .save(&mut record, None)
+            .await
+            .expect("seed record");
+    }
+    let service = app.record_service();
+
+    assert_eq!(service.count(&collection, "").await.expect("count all"), 3);
+    assert_eq!(
+        service
+            .count(&collection, "count >= 1")
+            .await
+            .expect("filtered count"),
+        2
+    );
+    assert_eq!(
+        service
+            .count(&collection, "title = 'missing'")
+            .await
+            .expect("empty count"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn trusted_save_and_delete_bypass_nil_rules() {
+    let app = test_app().await;
+    let collection = base_collection(&app, "svc_trusted", vec![Field::text("title")]).await;
+    {
+        // PocketBase treats a nil rule as "superusers only".
+        let mut locked = (*collection).clone();
+        locked.create_rule = None;
+        locked.update_rule = None;
+        locked.delete_rule = None;
+        app.save_collection(&mut locked, Some(collection.as_ref()))
+            .await
+            .expect("lock the rules");
+    }
+    let collection = app.collection("svc_trusted").expect("cached collection");
+
+    // The rule path without an actor is the anonymous 403 ...
+    let mut record = Record::new(Arc::clone(&collection));
+    record.set("title", "trusted");
+    let denied = app
+        .record_service()
+        .save(&mut record, None)
+        .await
+        .expect_err("an anonymous create against a nil rule must fail");
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(denied.message, "Only superusers can perform this action.");
+
+    // ... while the trusted path (Go's `app.Save`) writes without an actor.
+    app.record_service()
+        .trusted_save(&mut record)
+        .await
+        .expect("trusted create");
+    assert!(!record.id().is_empty(), "trusted create must assign an id");
+    assert_eq!(count_rows(&app, "svc_trusted").await, 1);
+
+    // Updates follow the same split.
+    record.set("title", "updated");
+    let denied = app
+        .record_service()
+        .save(&mut record, None)
+        .await
+        .expect_err("an anonymous update against a nil rule must fail");
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    app.record_service()
+        .trusted_save(&mut record)
+        .await
+        .expect("trusted update");
+    let stored = app
+        .record_service()
+        .find_first_by_filter(&collection, "title = {:title}", [("title", "updated")])
+        .await
+        .expect("find updated record")
+        .expect("updated row");
+    assert_eq!(stored.id(), record.id());
+
+    // Deletes follow the same split.
+    let denied = app
+        .record_service()
+        .delete(&record, None)
+        .await
+        .expect_err("an anonymous delete against a nil rule must fail");
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    app.record_service()
+        .trusted_delete(&record)
+        .await
+        .expect("trusted delete");
+    assert_eq!(count_rows(&app, "svc_trusted").await, 0);
 }
 
 #[tokio::test]
@@ -649,5 +988,264 @@ async fn transaction_rolls_back_all_record_writes_on_error() {
         count_rows(&app, "svc_tx").await,
         0,
         "first insert rolled back"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Programmatic auth passwords (corpus auth-005)
+//
+// PocketBase's programmatic create is `record.SetPassword(pwd)` + `app.Save`,
+// which never goes through `forms.RecordUpsert` and therefore requires no
+// `passwordConfirm` (`core/record_model_auth.go:51`). The HTTP record endpoint
+// keeps the form requirement.
+// ---------------------------------------------------------------------------
+
+/// Saves a public auth collection (public `createRule`) with the default
+/// password-auth options and returns the cached handle.
+async fn auth_collection(app: &App, name: &str) -> Arc<Collection> {
+    let mut collection = Collection::new_auth(name);
+    collection.create_rule = Some(String::new());
+    collection.update_rule = Some(String::new());
+    collection.delete_rule = Some(String::new());
+    collection.list_rule = Some(String::new());
+    collection.view_rule = Some(String::new());
+    // Programmatic collection creation does not inject the `created`/`updated`
+    // autodate fields that the dashboard/system migrations normally send.
+    collection.ensure_timestamps();
+    app.save_collection(&mut collection, None)
+        .await
+        .expect("save auth collection");
+    app.collection(name).expect("cached auth collection")
+}
+
+/// Reads the raw stored `password` column of one auth record.
+async fn stored_password(app: &App, collection: &str, id: &str) -> String {
+    let table = quote_identifier(collection);
+    let id = id.to_owned();
+    app.db()
+        .with_conn(move |conn| {
+            conn.query_row(
+                &format!("SELECT `password` FROM {table} WHERE id = ?1"),
+                [id],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("read stored password")
+}
+
+#[tokio::test]
+async fn programmatic_auth_create_hashes_once_and_allows_password_login() {
+    let app = test_app().await;
+    let collection = auth_collection(&app, "svc_auth_create").await;
+
+    let mut record = Record::new(Arc::clone(&collection));
+    record.set("email", "member@example.com");
+    // Pb `SetPassword`: no `passwordConfirm` anywhere in the programmatic path.
+    record
+        .set_password("password123")
+        .expect("stage the password");
+    // Pb `ValidatePassword` works before the save, against the staged hash.
+    record
+        .validate_password("password123")
+        .expect("the staged password verifies");
+    assert!(
+        record.validate_password("wrong-password").is_err(),
+        "a wrong password must not verify"
+    );
+    // The plain value never reaches the record payload; the hash does.
+    assert!(
+        !record.json().to_string().contains("password123"),
+        "the plain password must not be serialized: {}",
+        record.json()
+    );
+
+    let outcome = app
+        .record_service()
+        .save(&mut record, None)
+        .await
+        .expect("create auth record without passwordConfirm");
+    assert!(outcome.created);
+    assert!(!record.id().is_empty(), "create must assign an id");
+    assert_eq!(count_rows(&app, "svc_auth_create").await, 1);
+
+    // The row stores exactly one bcrypt pass over the plain value.
+    let stored = stored_password(&app, "svc_auth_create", record.id()).await;
+    assert!(stored.starts_with("$2"), "not a bcrypt hash: {stored:?}");
+    assert!(
+        ferrobase_auth::password::verify_password("password123", &stored),
+        "the stored hash must verify the plain password"
+    );
+    // The save consumed the plain value but kept the hash on the model, like
+    // PocketBase's save interceptor (`core/field_password.go`).
+    assert!(
+        record.staged_password().is_none(),
+        "a successful save consumes the staged plain value"
+    );
+    assert!(
+        record.staged_password_hash().is_some(),
+        "the hash stays on the saved record for ValidatePassword"
+    );
+
+    // The hydrated record verifies the password (against the retained hash; the
+    // persisted `password` column is hidden from row reads like PocketBase's).
+    record
+        .validate_password("password123")
+        .expect("the retained hash verifies the password");
+    assert!(record.validate_password("wrong-password").is_err());
+
+    // ... and the HTTP login endpoint accepts the credentials.
+    let (status, body) = http_json(
+        &app,
+        Method::POST,
+        "/api/collections/svc_auth_create/auth-with-password",
+        json!({"identity": "member@example.com", "password": "password123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty()),
+        "login must answer a token: {body}"
+    );
+    assert_eq!(body["record"]["id"], json!(record.id()));
+}
+
+#[tokio::test]
+async fn programmatic_auth_create_without_password_still_fails() {
+    let app = test_app().await;
+    let collection = auth_collection(&app, "svc_auth_no_password").await;
+
+    let mut record = Record::new(Arc::clone(&collection));
+    record.set("email", "member@example.com");
+    let error = app
+        .record_service()
+        .save(&mut record, None)
+        .await
+        .expect_err("an auth create without a password must fail");
+
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.message, "Failed to create record.");
+    assert_eq!(
+        error.data["password"]["code"], "validation_required",
+        "unexpected envelope: {error:?}"
+    );
+    assert_eq!(
+        error.data["passwordConfirm"]["code"], "validation_required",
+        "unexpected envelope: {error:?}"
+    );
+    assert_eq!(count_rows(&app, "svc_auth_no_password").await, 0);
+}
+
+/// A superuser request auth, enough to act as PocketBase's trusted
+/// `app.Save` context without minting a token.
+fn superuser() -> ferrobase_api::auth::AuthContext {
+    ferrobase_api::auth::AuthContext {
+        record: ferrobase_api::auth::AuthRecord {
+            id: "superuser_record_01".to_owned(),
+            collection_id: "superusers_collection_id".to_owned(),
+            collection_name: "_superusers".to_owned(),
+        },
+        token: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn programmatic_password_update_needs_manage_access_like_the_http_form() {
+    let app = test_app().await;
+    let collection = auth_collection(&app, "svc_auth_update").await;
+
+    let mut record = Record::new(Arc::clone(&collection));
+    record.set("email", "member@example.com");
+    record.set_password("password123").expect("stage password");
+    app.record_service()
+        .save(&mut record, None)
+        .await
+        .expect("create auth record");
+
+    // `oldPassword` is a virtual form field, not record data, so an anonymous
+    // update that changes the password hits the same envelope as the HTTP form.
+    record
+        .set_password("newpassword1")
+        .expect("stage the new password");
+    let error = app
+        .record_service()
+        .save(&mut record, None)
+        .await
+        .expect_err("an anonymous password update must be rejected");
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.message, "Failed to update record.");
+    assert_eq!(error.data["oldPassword"]["code"], "validation_required");
+    assert!(
+        ferrobase_auth::password::verify_password(
+            "password123",
+            &stored_password(&app, "svc_auth_update", record.id()).await
+        ),
+        "a rejected update must not change the password"
+    );
+
+    // The staged value survives the failure, so a superuser actor (PocketBase's
+    // trusted programmatic context) can apply it.
+    app.record_service()
+        .save(&mut record, Some(&superuser()))
+        .await
+        .expect("superuser password update");
+    let stored = stored_password(&app, "svc_auth_update", record.id()).await;
+    assert!(
+        ferrobase_auth::password::verify_password("newpassword1", &stored),
+        "the update must persist a hash of the new password"
+    );
+    record
+        .validate_password("newpassword1")
+        .expect("the saved record verifies the new password");
+}
+
+#[tokio::test]
+async fn http_auth_create_still_requires_password_confirm() {
+    let app = test_app().await;
+    let _ = auth_collection(&app, "svc_auth_http").await;
+
+    // The HTTP form path keeps PocketBase's `passwordConfirm` requirement ...
+    let (status, body) = http_json(
+        &app,
+        Method::POST,
+        "/api/collections/svc_auth_http/records",
+        json!({"email": "member@example.com", "password": "password123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["message"], "Failed to create record.");
+    assert_eq!(
+        body["data"]["passwordConfirm"]["code"],
+        "validation_required"
+    );
+    assert_eq!(
+        count_rows(&app, "svc_auth_http").await,
+        0,
+        "a form create without passwordConfirm must not persist"
+    );
+
+    // ... while the confirmed form body still creates the record, so the
+    // assertion above is about the confirmation and not about a broken
+    // endpoint.
+    let (status, body) = http_json(
+        &app,
+        Method::POST,
+        "/api/collections/svc_auth_http/records",
+        json!({
+            "email": "member@example.com",
+            "password": "password123",
+            "passwordConfirm": "password123",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(count_rows(&app, "svc_auth_http").await, 1);
+
+    let stored = stored_password(&app, "svc_auth_http", body["id"].as_str().unwrap()).await;
+    assert!(
+        ferrobase_auth::password::verify_password("password123", &stored),
+        "the form path must store a verifiable hash"
     );
 }

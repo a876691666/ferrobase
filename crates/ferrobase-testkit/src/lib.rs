@@ -11,8 +11,20 @@
 //!   base URL (multipart, streaming, file downloads, realtime).
 //! * [`EventLog`]/[`RecordingHooks`] record lifecycle and record/model hook
 //!   ordering.
-//! * [`request`] plus [`assert_envelope`], [`assert_json_eq`] and
-//!   [`assert_no_open_write_txn`] cover the common HTTP/envelope/DB assertions.
+//! * [`Reply`] carries the contract assertions as chainable methods
+//!   ([`Reply::assert_envelope`], [`Reply::assert_data`],
+//!   [`Reply::assert_field_error`], [`Reply::assert_no_token`]),
+//!   with [`assert_envelope`], [`assert_json_eq`] and
+//!   [`assert_no_open_write_txn`] as the free-function forms.
+//! * [`Fixture`] packages the boot/collection/seed/login setup a PocketBase
+//!   extension test repeats: public collections through the real collections
+//!   API, users and superusers through the real auth endpoints, and a running
+//!   [`TestServer`] returned by [`Fixture::run`].
+//! * [`SseClient`] drives `/api/realtime` (handshake, `PB_CONNECT`,
+//!   subscriptions and one [`SseEvent`] per frame) and [`Multipart`] builds
+//!   `multipart/form-data` bodies byte-identical to Go's `multipart.Writer`.
+//! * [`auth`] exposes the same real-HTTP token helpers standalone
+//!   ([`superuser_token`], [`login_token`], [`seed_superuser`]).
 //!
 //! # Unmerged core APIs
 //!
@@ -41,22 +53,37 @@
 //! let reply = app
 //!     .oneshot(Method::GET, "/api/nope", None, HeaderMap::new())
 //!     .await;
-//! assert_envelope(&reply, 404, "File not found.", 404);
+//! reply.assert_envelope(404, "File not found.");
 //! # }
 //! ```
 
 mod app;
 mod asserts;
+pub mod auth;
 mod client;
+mod error;
+pub mod fixture;
 mod hooks;
+pub mod multipart;
+mod random;
 mod server;
+pub mod sse;
 mod temp;
 
 pub use app::{TestApp, TestAppBuilder};
 pub use asserts::{
     JsonDiff, assert_envelope, assert_json_eq, assert_no_open_write_txn, json_pointer_diff,
+    json_pointer_subset_diff,
+};
+pub use auth::{
+    DEFAULT_SUPERUSER_EMAIL, DEFAULT_SUPERUSER_PASSWORD, auth_headers, login, login_over_http,
+    login_token, login_token_over_http, register_user, seed_superuser, superuser_token,
 };
 pub use client::{Reply, request, request_raw};
+pub use error::{FixtureError, FixtureResult};
+pub use fixture::{FieldSet, Fixture, FixtureContext, FixtureSuperuser, FixtureUser, SeededUser};
 pub use hooks::{EventLog, RecordingHooks};
+pub use multipart::{Multipart, post_multipart};
 pub use server::TestServer;
+pub use sse::{DEFAULT_EVENT_TIMEOUT, SseClient, SseEvent};
 pub use temp::{TempDir, free_port};

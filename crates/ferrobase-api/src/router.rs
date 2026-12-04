@@ -51,8 +51,8 @@ pub(crate) fn router_with_request_log_custom(
     flush_interval: Duration,
     custom_routes: Option<crate::server::RouteTable>,
 ) -> Result<(Router, crate::request_log::RequestLogState), crate::server::BuildError> {
-    let router = build_router(&app, custom_routes)?;
-    Ok(freeze_router(app, router, flush_interval))
+    let (router, middlewares) = build_router(&app, custom_routes)?;
+    Ok(freeze_router(app, router, middlewares, flush_interval))
 }
 
 /// Builds the routed application before the global middleware is installed.
@@ -66,10 +66,19 @@ pub(crate) fn router_with_request_log_custom(
 pub(crate) fn build_router(
     app: &Arc<App>,
     custom_routes: Option<crate::server::RouteTable>,
-) -> Result<Router, crate::server::BuildError> {
-    let (custom_router, custom_fallback) = match custom_routes {
+) -> Result<(Router, Vec<crate::server::Middleware>), crate::server::BuildError> {
+    // PocketBase's `e.App`: install the weak self handle **before** any route is
+    // built so every hook event fired by a served app carries `Some(AppHandle)`.
+    // This is the single funnel for `router()`, `router_with_request_log()`,
+    // `ServerBuilder` (including its `OnServe` additions, which run before this
+    // call and are covered by the early install in `ServerBuilder::new`) and
+    // `router_with_custom()`. Installation is idempotent, so repeated builds for
+    // the same app are no-ops.
+    app.install_self_handle(app);
+
+    let (custom_router, custom_fallback, middlewares) = match custom_routes {
         Some(table) => table.into_router_parts(Arc::clone(app))?,
-        None => (Router::<Arc<App>>::new(), None),
+        None => (Router::<Arc<App>>::new(), None, Vec::new()),
     };
 
     // PocketBase serves the built dashboard at `/_/`. In dev it omits cache
@@ -213,7 +222,7 @@ pub(crate) fn build_router(
         None => router.fallback(public_or_not_found),
     };
 
-    Ok(router.with_state(Arc::clone(app)).merge(ui))
+    Ok((router.with_state(Arc::clone(app)).merge(ui), middlewares))
 }
 
 /// Applies the global middleware stack and starts the request-log writer.
@@ -224,6 +233,7 @@ pub(crate) fn build_router(
 pub(crate) fn freeze_router(
     app: Arc<App>,
     router: Router,
+    middlewares: Vec<crate::server::Middleware>,
     flush_interval: Duration,
 ) -> (Router, crate::request_log::RequestLogState) {
     let cors_policy = CorsPolicy::new(&app.config().allowed_origins);
@@ -233,6 +243,10 @@ pub(crate) fn freeze_router(
         crate::request_log::RequestLogState::start_with_interval(Arc::clone(&app), flush_interval);
     let request_log_handle = request_log.clone();
     let rate_limit = crate::rate_limit::RateLimitState::new(Arc::clone(&app));
+    let middleware_chain = crate::server::middleware::ChainState {
+        layers: Arc::new(middlewares),
+        app: Arc::clone(&app),
+    };
 
     let router = router
         // PocketBase's `rejectUnknownToken` (priority 9999): after the rate
@@ -241,6 +255,12 @@ pub(crate) fn freeze_router(
         // consumes a guest rate-limit token (and is subject to the body limit)
         // before the 401 is emitted.
         .layer(middleware::from_fn(crate::auth::reject_unknown_token))
+        // Embedder middleware (`Router.BindFunc`, priority 0): after the body
+        // limit and before `rejectUnknownToken`, matching PocketBase's band.
+        .layer(middleware::from_fn_with_state(
+            middleware_chain,
+            crate::server::middleware::apply,
+        ))
         // PocketBase's `pbBodyLimit` (-990): after the security, log, auth and
         // rate-limit layers, before every route handler. It owns the 32 MiB
         // global limit (with the batch/backup/record exceptions).
@@ -274,6 +294,10 @@ pub(crate) fn freeze_router(
             crate::request_log::middleware,
         ))
         .layer(middleware::from_fn_with_state(app, crate::auth::load_auth))
+        // PocketBase's `middleware.LoadAuthContextFromCookie` analog: when no
+        // Authorization header is present, lift the `pb_auth` cookie into it so
+        // the token loader sees it.
+        .layer(middleware::from_fn(auth_token_from_cookie))
         .layer(middleware::from_fn_with_state(cors_policy, cors))
         // Go's `net/http.ServeMux` canonicalizes the request path *before* any
         // PocketBase middleware runs, so its `307` carries none of the default
@@ -284,6 +308,41 @@ pub(crate) fn freeze_router(
         ));
 
     (router, request_log_handle)
+}
+
+/// Cookie PocketBase's `LoadAuthContextFromCookie` helper reads.
+///
+/// The helper dates from the echo-based server (`middleware.LoadAuthContextFromCookie`);
+/// PocketBase v0.42 no longer binds it globally, but the cookie name is part of
+/// the public SSR contract.
+pub const AUTH_COOKIE_NAME: &str = "pb_auth";
+
+/// Lifts the `pb_auth` cookie into `Authorization` when the header is absent.
+///
+/// This is the observer-side equivalent of `middleware.LoadAuthContextFromCookie`:
+/// the token loader then runs unchanged, so a cookie token is validated with
+/// the same JWT rules and an expired/invalid value is treated as a guest token
+/// (the later `rejectUnknownToken` answers 401, never 500). A malformed cookie
+/// value is ignored rather than failing the request.
+async fn auth_token_from_cookie(mut request: Request, next: Next) -> Response {
+    if !request.headers().contains_key(header::AUTHORIZATION)
+        && let Some(token) = cookie_value(request.headers(), AUTH_COOKIE_NAME)
+        && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
+    {
+        request.headers_mut().insert(header::AUTHORIZATION, value);
+    }
+    next.run(request).await
+}
+
+/// Value of a request cookie by name, without percent-decoding (Go returns the
+/// raw cookie value).
+fn cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    raw.split(';')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| key.trim() == name)
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
 }
 
 #[derive(Debug, Serialize)]

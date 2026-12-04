@@ -11,6 +11,10 @@
 //! allocation. Streaming from the local file handle only keeps a 64 KiB read
 //! buffer plus a small bounded channel resident.
 
+mod common;
+
+use common::unique_dir;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -109,17 +113,6 @@ const RECORD_ID: &str = "rec_stream_0000001";
 const SMALL_RECORD_ID: &str = "rec_stream_0000002";
 const BIG_SIZE: usize = 50 * 1024 * 1024;
 const SMALL_SIZE: usize = 10 * 1024 * 1024;
-
-fn unique_dir(label: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ferrobase-stream-{label}-{}-{nanos}",
-        std::process::id()
-    ))
-}
 
 async fn start_server() -> (Arc<App>, Router, PathBuf) {
     let data_dir = unique_dir("download");

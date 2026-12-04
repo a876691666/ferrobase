@@ -2,6 +2,12 @@
 
 > Baseline: M0 (`ferrobase` workspace, health parity, typed hooks).
 > Rule: one lane = one crate/directory. No lane edits another lane's files.
+>
+> **The eight lanes are a roster, not a wave.** Wave size, lane ownership and
+> the acceptance command per lane live in `.scratch/<slug>/wave-plan.json` and
+> are checked by `node tools/agents/wave.mjs plan <slug>` (AGENTS.md §2.1).
+> At most five lanes run at once. This document owns only *who may write which
+> paths* and the lane-specific rules.
 
 ## 1. Why lanes, not 8 agents editing the API
 
@@ -24,28 +30,37 @@ parallel agents redefining `Collection`, `Record` or `App` in eight places.
 | 8 | harness | `tests/compat/**`, `tools/compat/**`, `tests/playwright/**` | Go-vs-Rust differential runner, normalization, case format, UI smoke skeleton | Go oracle |
 
 Integration (main agent): `ferrobase-core`, `ferrobase-db`, `ferrobase-api`,
-`ferrobase-cli`, `ferrobase-plugin-api`, root `Cargo.toml`, `docs/`.
+`ferrobase-cli`, `ferrobase-plugin-api`, root `Cargo.toml`, root `Cargo.lock`,
+`docs/`. A lane boundary must never include an integration path — a lane that
+needs a change there reports it instead of editing.
 
 ## 3. Hard rules for every lane
 
 1. **Stay inside your owned paths.** Reading anything is fine; writing outside is
    not. If you need a change in `core`, `api`, `db` or the root manifest, report
    it instead of editing.
-2. **Do not edit the root `Cargo.toml`.** Add dependencies to your own crate's
-   `Cargo.toml` (direct versions are fine).
+2. **The root manifest is parent-owned.** Do not edit the root `Cargo.toml` or
+   `Cargo.lock`; adding a dependency to your own crate's `Cargo.toml` is
+   allowed (and is how lanes get `rusqlite`, `image`, …).
 3. **Never run `cargo fmt --all`** (it reformats other lanes). Use
    `cargo fmt -p <your-crate>` or `rustfmt <your files>`.
-4. **Do not run `cargo test --workspace`.** Use `cargo test -p <your-crate>`.
-   Concurrent cargo invocations share `Cargo.lock`; if you see “Blocking waiting
-   for file lock”, wait and retry.
-5. **Do not commit.** The main agent reviews and commits.
+4. **Never run `cargo test --workspace`, `cargo clippy --workspace` or
+   `npm run compat:oracle`.** The lane command is `cargo test -p <your-crate>`.
+   Those full-tree commands belong to the single integration gate
+   (AGENTS.md §5) and contend on `target/` and `Cargo.lock` when lanes run them
+   concurrently. Concurrent cargo invocations can still print “Blocking waiting
+   for file lock”; wait and retry.
+5. **Do not commit, branch, stash, reset or create worktrees.** The main agent
+   reviews and commits (AGENTS.md §3).
 6. **No JavaScript runtime**, no goja, no `pb_hooks`.
 7. Every public type/function gets rustdoc; every behavior gets a unit test.
 8. **Do not depend on `ferrobase-core`** (it is the integration layer). Accept
    `serde_json::Value` or define your own types. `ferrobase-db` may be used if
    really needed; prefer `rusqlite::Connection` directly.
-9. Report back with: files created, test command + result, public API summary,
-   known gaps, and integration notes.
+9. **Report to the brief's path** — `.scratch/<slug>/agents/<owner>.md` — with
+   the raw output of the lane command, files created, public API summary, known
+   gaps and integration notes. The parent's board and reports are checked by
+   `npm run agents:check -- <slug>`.
 
 ## 4. Shared conventions
 
@@ -54,9 +69,9 @@ Integration (main agent): `ferrobase-core`, `ferrobase-db`, `ferrobase-api`,
 - Timestamps use PocketBase's format: `YYYY-MM-DD HH:MM:SS.sssZ` (UTC).
 - Errors are typed; no `unwrap()` on user input or IO.
 - Tests must be deterministic; use temp dirs and unique names.
-- Go reference: `/Users/zhangjingshi/Documents/projects/pocketbase`.
-- Go oracle binary: `/tmp/pb-oracle` (already built; rebuild from
-  `examples/base` if needed).
+- Go reference and oracle binary: resolved by `tools/compat/oracle.mjs`
+  (`PB_ROOT`, default `../pocketbase`) — never hard-code the checkout path.
+  See AGENTS.md §8.
 
 ## 5. Wave 2 (after wave 1 lands)
 
@@ -69,8 +84,8 @@ Integration agents work on:
 - admin UI mount + superuser CLI + migrations;
 - differential expansion and Playwright.
 
-The main agent owns the merge and runs `cargo test --workspace` plus
-`npm run compat:oracle` after every wave.
+The main agent owns the merge and runs the single integration gate
+(AGENTS.md §5) after every wave has landed — not once per wave.
 
 ## 6. Definition of done for a lane
 
@@ -78,4 +93,5 @@ The main agent owns the merge and runs `cargo test --workspace` plus
 - `cargo clippy -p <crate> --all-targets -- -D warnings` passes (if clippy is
   available).
 - Public API documented; no `TODO` left in the happy path.
-- A short lane report is delivered.
+- The report exists at the brief's path and quotes the lane command and its
+  output (AGENTS.md §4).

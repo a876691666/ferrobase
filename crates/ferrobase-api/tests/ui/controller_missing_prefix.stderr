@@ -1,0 +1,7 @@
+error: `#[controller]` requires `prefix = "..."`
+  --> tests/ui/controller_missing_prefix.rs:13:1
+   |
+13 | #[ferrobase_hook_derive::controller(module = "api")]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `ferrobase_hook_derive::controller` (in Nightly builds, run with -Z macro-backtrace for more info)

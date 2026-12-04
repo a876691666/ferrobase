@@ -13,6 +13,7 @@ ferrobase-jobs.workspace = true
 ferrobase-plugin-api.workspace = true
 ferrobase-record.workspace = true
 ferrobase-schema.workspace = true
+ferrobase-filter.workspace = true
 ferrobase-realtime.workspace = true
 aes-gcm.workspace = true
 arc-swap.workspace = true

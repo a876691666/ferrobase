@@ -35,8 +35,8 @@ port, and it is not affiliated with PocketBase.
   custom Rust reimplementation, missing. See
   [`docs/audit/low-level-alignment.md`](docs/audit/low-level-alignment.md).
 - **Hook** — a typed lifecycle callback. PB exposes 88 `On*` hooks; Ferrobase
-  currently wires only bootstrap/terminate and must not advertise unwired
-  record hooks as usable.
+  wires all 88 (87 `AppHooks` slots plus `OnServe`), each with PocketBase's
+  tag/priority/chain semantics, so a hook may be advertised as usable.
 - **Notify watcher** — PB's `fsnotify` watcher on `<dataDir>/.notify/` that
   reloads settings/collections changed by another process. Ferrobase watches
   the same directory through the `notify` crate and writes the same
@@ -64,4 +64,7 @@ This effort follows the ask-matt main flow: grill (done) → spec → tickets �
 implement (TDD) → review. The design record is
 [`docs/rfc/0001-dbx-layer.md`](docs/rfc/0001-dbx-layer.md); the accepted
 decision is [`docs/adr/0006-dbx-query-layer.md`](docs/adr/0006-dbx-query-layer.md).
-Ticket files live under `docs/tickets/dbx-runtime-alignment/`.
+Historical tickets from the dbx-runtime alignment live under
+`docs/tickets/dbx-runtime-alignment/` (read-only). Current tickets are
+`.scratch/<feature>/issues/` per
+[`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md).

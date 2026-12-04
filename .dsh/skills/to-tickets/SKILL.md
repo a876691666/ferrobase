@@ -32,6 +32,7 @@ Break the work into **tracer bullet** tickets.
 - A completed slice is demoable or verifiable on its own
 - Each slice is sized to fit in a single fresh context window
 - Any prefactoring should be done first
+- Its file set is disjoint from every ticket running in the same wave; if two tickets need one file they are one ticket or serial (AGENTS.md §2)
 
 </vertical-slice-rules>
 
@@ -52,6 +53,7 @@ Ask the user:
 - Does the granularity feel right? (too coarse / too fine)
 - Are the blocking edges correct — does each ticket only depend on tickets that genuinely gate it?
 - Should any tickets be merged or split further?
+- Which tickets can run in the same wave, and are their `File boundary` globs disjoint? (2–5 lanes per wave; a collision means merge or serial.)
 
 Iterate until the user approves the breakdown.
 
@@ -73,6 +75,14 @@ Do NOT close or modify any parent issue.
 **What to build:** the end-to-end behaviour this ticket makes work, from the user's perspective — not a layer-by-layer implementation list.
 
 **Blocked by:** the numbers/titles of the tickets that gate this one, or "None — can start immediately".
+
+**Owner:** the lane owner for the wave, or `parent` for serial work (AGENTS.md §2.1).
+
+**File boundary:** the one glob prefix this ticket may write, e.g. `crates/ferrobase-filter/src/**` (AGENTS.md §2).
+
+**Acceptance command:** the single command that proves this ticket alone, e.g. `cargo test -p ferrobase-filter --test parser`.
+
+**Seams:** the public seams /tdd may test at, when they are not obvious.
 
 **Status:** ready-for-agent
 
@@ -102,4 +112,13 @@ The end-to-end behaviour this ticket makes work, from the user's perspective —
 
 </issue-template>
 
-In either form, avoid specific file paths or code snippets — they go stale fast. Exception: if a prototype produced a snippet that encodes a decision more precisely than prose can (state machine, reducer, schema, type shape), inline it and note briefly that it came from a prototype. Trim to the decision-rich parts — not a working demo, just the important bits.
+Every ticket, in either form, also carries `Owner`, `File boundary`,
+`Acceptance command` and (when the seams are not obvious) `Seams`; the local
+template above shows the shape.
+
+In either form, avoid specific file paths or code snippets — they go stale fast.
+Two exceptions: `File boundary` is *where paths belong* (a glob contract, not an
+implementation map — never restate a path outside it), and a prototype snippet
+that encodes a decision more precisely than prose can (state machine, reducer,
+schema, type shape), inlined and trimmed to the decision-rich parts — not a
+working demo.

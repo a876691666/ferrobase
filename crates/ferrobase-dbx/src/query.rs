@@ -2,7 +2,8 @@
 //!
 //! [`Query`] is the low-level statement (`dbx.Query` in Go): SQL text plus
 //! positional `?N` values. [`SelectQuery`] is the structured SELECT builder
-//! (`dbx.SelectQuery`) with filters, ordering and paging.
+//! (`dbx.SelectQuery`) with filters, joins, `DISTINCT`, ordering, paging and a
+//! count companion; [`crate::ListQuery`] is the record-list shape built on it.
 //!
 //! Every value is bound through [`BuildContext`]; no value is interpolated into
 //! the SQL string. Execution is explicit: pass the [`Database`] to
@@ -20,9 +21,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{DbxError, Result};
 use crate::expression::{
-    BuildContext, Expression, SqlExpr, quote_simple_column_name, quote_simple_table_name,
+    BuildContext, Expression, SqlExpr, quote_identifier, quote_simple_column_name,
+    quote_simple_table_name,
 };
 use crate::params::Params;
+use crate::raw::RawExpr;
 
 /// A low-level SQL statement with positional `?N` values.
 ///
@@ -384,6 +387,95 @@ impl Query {
     }
 }
 
+/// The join keyword a [`Join`] renders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JoinKind {
+    /// `LEFT JOIN` (the resolver's dotted-sort join shape).
+    #[default]
+    Left,
+    /// `INNER JOIN` (PocketBase's `RecordQuery.InnerJoin`, e.g. the
+    /// `json_each` multi-value file probe).
+    Inner,
+}
+
+/// One trusted join step appended to a [`SelectQuery`] (or a
+/// [`crate::ListQuery`], which delegates to one).
+///
+/// Mirrors the resolver's join shape (`table` may be a quoted table name or a
+/// table-valued expression such as `json_each(...)`); `on` is trusted resolver
+/// SQL. The alias is quoted by the renderer, exactly like the resolver's own
+/// `LEFT JOIN` rendering. [`Join::with_params`] adds bound values for an `ON`
+/// condition that uses anonymous `?` placeholders (for the multi-value file
+/// probe, where the searched filename must not be interpolated).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Join {
+    table: String,
+    alias: String,
+    on: String,
+    kind: JoinKind,
+    params: Vec<Value>,
+}
+
+impl Join {
+    /// Create a `LEFT JOIN` step from trusted SQL pieces.
+    pub fn new(table: impl Into<String>, alias: impl Into<String>, on: impl Into<String>) -> Self {
+        Self {
+            table: table.into(),
+            alias: alias.into(),
+            on: on.into(),
+            kind: JoinKind::Left,
+            params: Vec::new(),
+        }
+    }
+
+    /// Create an `INNER JOIN` step from trusted SQL pieces.
+    pub fn inner(
+        table: impl Into<String>,
+        alias: impl Into<String>,
+        on: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: JoinKind::Inner,
+            ..Self::new(table, alias, on)
+        }
+    }
+
+    /// Bind the values for anonymous `?` placeholders in the `ON` condition.
+    ///
+    /// The placeholders are renumbered into the enclosing statement's `?N`
+    /// sequence, the same way [`crate::RawExpr`] rebases filter fragments.
+    pub fn with_params(mut self, params: impl IntoIterator<Item = Value>) -> Self {
+        self.params = params.into_iter().collect();
+        self
+    }
+
+    /// The joined table name or table-valued expression.
+    pub fn table(&self) -> &str {
+        &self.table
+    }
+
+    /// The join alias (quoted when rendered).
+    pub fn alias(&self) -> &str {
+        &self.alias
+    }
+
+    /// The trusted `ON` condition (with anonymous `?` placeholders when
+    /// [`Join::with_params`] supplied values).
+    pub fn on(&self) -> &str {
+        &self.on
+    }
+
+    /// The join keyword.
+    pub fn kind(&self) -> JoinKind {
+        self.kind
+    }
+
+    /// Values bound to the `ON` condition's anonymous placeholders.
+    pub fn params(&self) -> &[Value] {
+        &self.params
+    }
+}
+
 /// A structured `SELECT`.
 ///
 /// Build it through [`crate::Builder::select`], set the table with
@@ -405,14 +497,41 @@ impl Query {
 /// );
 /// ```
 pub struct SelectQuery {
-    columns: Vec<String>,
+    projection: Projection,
     table: String,
     where_terms: Vec<WhereTerm>,
-    order_by: Vec<String>,
+    joins: Vec<Join>,
+    distinct: bool,
+    order_by: Vec<OrderTerm>,
     limit: Option<usize>,
     offset: Option<usize>,
+    /// Count the base rows by primary key rather than counting joined rows.
+    ///
+    /// The record-list shape ([`crate::ListQuery`]) always counts
+    /// `DISTINCT "table".id`; a plain single-table [`SelectQuery`] keeps
+    /// `COUNT(*)`, which is what the rule/unique probes expect.
+    count_by_id: bool,
     /// Optional caller cancellation, enforced by SQLite's progress handler.
     cancel: Option<CancellationToken>,
+}
+
+/// What a [`SelectQuery`] puts between `SELECT` and `FROM`.
+enum Projection {
+    /// A column list (empty or containing `"*"` means `SELECT *`).
+    Columns(Vec<String>),
+    /// `"table".*`: the record-list base projection, so joined columns never
+    /// leak into the serialized record.
+    TableAll,
+}
+
+/// One ORDER BY term.
+enum OrderTerm {
+    /// A caller term (`"column"`, `"column ASC"`, `"column DESC"`): parsed and
+    /// quote-checked by the renderer.
+    Column(String),
+    /// Trusted resolver SQL (`"alias"."column" ASC`, `RANDOM()`,
+    /// `"_rowid_" ASC`), emitted verbatim.
+    Raw(String),
 }
 
 struct WhereTerm {
@@ -425,9 +544,11 @@ impl fmt::Debug for SelectQuery {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SelectQuery")
-            .field("columns", &self.columns)
+            .field("projection", &self.projection)
             .field("table", &self.table)
             .field("where_terms", &self.where_terms.len())
+            .field("joins", &self.joins.len())
+            .field("distinct", &self.distinct)
             .field("order_by", &self.order_by)
             .field("limit", &self.limit)
             .field("offset", &self.offset)
@@ -436,22 +557,61 @@ impl fmt::Debug for SelectQuery {
     }
 }
 
+impl fmt::Debug for Projection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Columns(columns) => formatter.debug_tuple("Columns").field(columns).finish(),
+            Self::TableAll => formatter.write_str("TableAll"),
+        }
+    }
+}
+
+impl fmt::Debug for OrderTerm {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Column(term) => formatter.debug_tuple("Column").field(term).finish(),
+            Self::Raw(term) => formatter.debug_tuple("Raw").field(term).finish(),
+        }
+    }
+}
+
 impl SelectQuery {
     /// Create a SELECT over `columns`; an empty list or `"*"` selects all
     /// columns.
     ///
     /// Simple identifiers are quoted. Use [`crate::Builder::new_query`] for
-    /// SQL expressions, aggregates or joins.
+    /// SQL expressions or aggregates; trusted relation joins enter through
+    /// [`SelectQuery::join`]/[`SelectQuery::joins`].
     pub fn new(columns: &[&str]) -> Self {
         Self {
-            columns: columns.iter().map(|column| (*column).to_owned()).collect(),
+            projection: Projection::Columns(
+                columns.iter().map(|column| (*column).to_owned()).collect(),
+            ),
             table: String::new(),
             where_terms: Vec::new(),
+            joins: Vec::new(),
+            distinct: false,
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            count_by_id: false,
             cancel: None,
         }
+    }
+
+    /// Start the record-list page shape: `SELECT ["DISTINCT"] "table".*`.
+    ///
+    /// Used by [`crate::ListQuery`], which is a thin wrapper over this builder,
+    /// and by record-list hooks that hand a pre-built query to a handler. The
+    /// projection is `"table".*` so joined columns never leak into the
+    /// serialized record, and the count renderer uses `COUNT(DISTINCT
+    /// "table".id)`.
+    pub fn select_all_from(table: impl Into<String>) -> Self {
+        let mut query = Self::new(&[]);
+        query.table = table.into();
+        query.projection = Projection::TableAll;
+        query.count_by_id = true;
+        query
     }
 
     /// Attach a cancellation token to this SELECT.
@@ -482,6 +642,66 @@ impl SelectQuery {
         self
     }
 
+    /// Render the page projection with `SELECT DISTINCT`.
+    ///
+    /// Joins that can multiply base rows (relation joins, `json_each`) need it
+    /// so every base record appears once; [`SelectQuery::to_count_sql`] then
+    /// deduplicates by the base `id`.
+    pub fn with_distinct(mut self, distinct: bool) -> Self {
+        self.with_distinct_mut(distinct);
+        self
+    }
+
+    /// Render the page projection with `SELECT DISTINCT` through a mutable
+    /// reference.
+    ///
+    /// The borrowing counterpart of [`SelectQuery::with_distinct`]; see
+    /// [`SelectQuery::and_where_mut`] for why the record query hooks need it.
+    pub fn with_distinct_mut(&mut self, distinct: bool) -> &mut Self {
+        self.distinct = distinct;
+        self
+    }
+
+    /// Append one trusted join step.
+    ///
+    /// The join renders between `FROM "table"` and `WHERE`, with its `ON`
+    /// values rebased into the statement's `?N` sequence before the filter
+    /// values. Table names and `ON` SQL are trusted resolver output.
+    pub fn join(mut self, join: Join) -> Self {
+        self.join_mut(join);
+        self
+    }
+
+    /// Append one trusted join step through a mutable reference.
+    ///
+    /// The borrowing counterpart of [`SelectQuery::join`]; see
+    /// [`SelectQuery::and_where_mut`] for why the record query hooks need it.
+    pub fn join_mut(&mut self, join: Join) -> &mut Self {
+        self.joins.push(join);
+        self
+    }
+
+    /// Append several trusted join steps in order.
+    pub fn joins(mut self, joins: impl IntoIterator<Item = Join>) -> Self {
+        self.joins_mut(joins);
+        self
+    }
+
+    /// Append several trusted join steps in order through a mutable reference.
+    ///
+    /// The borrowing counterpart of [`SelectQuery::joins`]; see
+    /// [`SelectQuery::and_where_mut`] for why the record query hooks need it.
+    pub fn joins_mut(&mut self, joins: impl IntoIterator<Item = Join>) -> &mut Self {
+        self.joins.extend(joins);
+        self
+    }
+
+    /// Number of join steps appended so far.
+    #[must_use]
+    pub fn join_count(&self) -> usize {
+        self.joins.len()
+    }
+
     /// Replace the WHERE clause.
     ///
     /// Named `where_` because `where` is a Rust keyword; Go dbx calls this
@@ -495,7 +715,24 @@ impl SelectQuery {
     }
 
     /// Append `AND <expression>` to the WHERE clause.
+    ///
+    /// Builder-style: returns `self` so it keeps chaining. The borrowing
+    /// counterpart is [`SelectQuery::and_where_mut`].
     pub fn and_where(mut self, expression: impl Expression + 'static) -> Self {
+        self.and_where_mut(expression);
+        self
+    }
+
+    /// Append `AND <expression>` to the WHERE clause through a mutable
+    /// reference.
+    ///
+    /// [`SelectQuery`] is a consuming builder, so a caller that only holds
+    /// `&mut SelectQuery` (the record query events hand their handler the live
+    /// query handle) cannot call [`SelectQuery::and_where`] without moving the
+    /// query out. This variant keeps the builder usable behind a mutable
+    /// reference and returns it, so the chain keeps working:
+    /// `event.query_mut().unwrap().and_where_mut(expr).limit_mut(10);`.
+    pub fn and_where_mut(&mut self, expression: impl Expression + 'static) -> &mut Self {
         self.where_terms.push(WhereTerm {
             joiner: " AND ",
             expression: Box::new(expression),
@@ -507,8 +744,19 @@ impl SelectQuery {
     ///
     /// Terms are emitted in call order and SQLite's `AND`-before-`OR`
     /// precedence applies. Wrap the parts in [`crate::and`]/[`crate::or`]
-    /// explicitly when precedence matters.
+    /// explicitly when precedence matters. The borrowing counterpart is
+    /// [`SelectQuery::or_where_mut`].
     pub fn or_where(mut self, expression: impl Expression + 'static) -> Self {
+        self.or_where_mut(expression);
+        self
+    }
+
+    /// Append `OR <expression>` to the WHERE clause through a mutable
+    /// reference.
+    ///
+    /// The borrowing counterpart of [`SelectQuery::or_where`]; see
+    /// [`SelectQuery::and_where_mut`].
+    pub fn or_where_mut(&mut self, expression: impl Expression + 'static) -> &mut Self {
         self.where_terms.push(WhereTerm {
             joiner: " OR ",
             expression: Box::new(expression),
@@ -518,22 +766,113 @@ impl SelectQuery {
 
     /// Append one ORDER BY term: `"column"`, `"column ASC"` or
     /// `"column DESC"`.
+    ///
+    /// Builder-style: returns `self` so it keeps chaining. The borrowing
+    /// counterpart is [`SelectQuery::order_by_mut`].
     pub fn order_by(mut self, order: impl Into<String>) -> Self {
-        self.order_by.push(order.into());
+        self.order_by_mut(order);
+        self
+    }
+
+    /// Append one ORDER BY term through a mutable reference.
+    ///
+    /// The borrowing counterpart of [`SelectQuery::order_by`]; see
+    /// [`SelectQuery::and_where_mut`].
+    pub fn order_by_mut(&mut self, order: impl Into<String>) -> &mut Self {
+        self.order_by.push(OrderTerm::Column(order.into()));
+        self
+    }
+
+    /// Append one trusted `ORDER BY` term, emitted verbatim.
+    ///
+    /// Used by [`crate::ListQuery`] for resolver SQL that is not a plain column
+    /// (`"alias"."column" ASC`, `RANDOM()`, `"_rowid_" ASC`).
+    pub(crate) fn order_by_raw(mut self, term: impl Into<String>) -> Self {
+        self.order_by.push(OrderTerm::Raw(term.into()));
+        self
+    }
+
+    /// Append several trusted `ORDER BY` terms in order.
+    pub(crate) fn order_by_raw_terms(mut self, terms: impl IntoIterator<Item = String>) -> Self {
+        self.order_by.extend(terms.into_iter().map(OrderTerm::Raw));
+        self
+    }
+
+    /// Append trusted `ORDER BY` terms (resolver-rendered SQL), emitted
+    /// verbatim in call order.
+    ///
+    /// This is the hook-facing seam for ordering that is not a plain column:
+    /// `"author"."name" ASC`, `RANDOM()`, `"_rowid_" ASC`. [`SelectQuery::order_by`]
+    /// takes a caller column and quote-checks it; this one does not, so callers
+    /// must pass trusted SQL only (never end-user input). The borrowing
+    /// counterpart is [`SelectQuery::order_by_terms_mut`].
+    pub fn order_by_terms(mut self, terms: impl IntoIterator<Item = String>) -> Self {
+        self.order_by_terms_mut(terms);
+        self
+    }
+
+    /// Append trusted `ORDER BY` terms through a mutable reference.
+    ///
+    /// The borrowing counterpart of [`SelectQuery::order_by_terms`]; see
+    /// [`SelectQuery::and_where_mut`].
+    pub fn order_by_terms_mut(&mut self, terms: impl IntoIterator<Item = String>) -> &mut Self {
+        self.order_by.extend(terms.into_iter().map(OrderTerm::Raw));
         self
     }
 
     /// Limit the number of returned rows.
+    ///
+    /// Builder-style: returns `self` so it keeps chaining. The borrowing
+    /// counterpart is [`SelectQuery::limit_mut`].
     pub fn limit(mut self, limit: usize) -> Self {
+        self.limit_mut(limit);
+        self
+    }
+
+    /// Limit the number of returned rows through a mutable reference.
+    ///
+    /// The borrowing counterpart of [`SelectQuery::limit`]; see
+    /// [`SelectQuery::and_where_mut`].
+    pub fn limit_mut(&mut self, limit: usize) -> &mut Self {
         self.limit = Some(limit);
         self
     }
 
     /// Skip rows before returning them. Emits `LIMIT -1` (unbounded) when no
     /// explicit limit was set, which is SQLite's required form for OFFSET.
+    ///
+    /// Builder-style: returns `self` so it keeps chaining. The borrowing
+    /// counterpart is [`SelectQuery::offset_mut`].
     pub fn offset(mut self, offset: usize) -> Self {
+        self.offset_mut(offset);
+        self
+    }
+
+    /// Skip rows before returning them through a mutable reference.
+    ///
+    /// The borrowing counterpart of [`SelectQuery::offset`]; see
+    /// [`SelectQuery::and_where_mut`].
+    pub fn offset_mut(&mut self, offset: usize) -> &mut Self {
         self.offset = Some(offset);
         self
+    }
+
+    /// The page size bound with [`SelectQuery::limit`], if any.
+    ///
+    /// Lets a caller that received the query back (a record-list hook) derive
+    /// the response's `perPage` from the handle it executed.
+    #[must_use]
+    pub fn limit_value(&self) -> Option<usize> {
+        self.limit
+    }
+
+    /// The offset bound with [`SelectQuery::offset`], if any.
+    ///
+    /// Lets a caller that received the query back derive the response's `page`
+    /// (`offset / perPage + 1`) from the handle it executed.
+    #[must_use]
+    pub fn offset_value(&self) -> Option<usize> {
+        self.offset
     }
 
     /// Render the SELECT with `?N` placeholders for WHERE and paging values.
@@ -541,13 +880,25 @@ impl SelectQuery {
         self.render(false)
     }
 
-    /// Render `SELECT COUNT(*) FROM "table" [WHERE ...]` for the same filter.
+    /// Render the row-count companion for the same filter and joins.
     ///
-    /// Ordering and paging are ignored, matching [`SelectQuery::count`]. This is
-    /// the aggregate form used by rule/unique probes that need the count SQL
-    /// without executing it through the write-side [`ferrobase_db::Database`].
+    /// Ordering and paging are ignored, matching [`SelectQuery::count`].
+    ///
+    /// The aggregate depends on the query's shape, because a join can multiply
+    /// base rows and PocketBase's list count counts each base record once:
+    ///
+    /// - a query with joins, `SELECT DISTINCT`, or the record-list shape
+    ///   ([`crate::ListQuery`]) renders
+    ///   `SELECT COUNT(DISTINCT "table".id) FROM ...`;
+    /// - a plain single-table query keeps `SELECT COUNT(*) FROM ...`, which is
+    ///   the aggregate the rule/unique probes already rely on.
     pub fn to_count_sql(&self) -> Result<SqlExpr> {
         self.render(true)
+    }
+
+    /// Whether the count aggregates `DISTINCT "table".id`.
+    fn counts_distinct_rows(&self) -> bool {
+        self.count_by_id || self.distinct || !self.joins.is_empty()
     }
 
     fn render(&self, count_only: bool) -> Result<SqlExpr> {
@@ -555,19 +906,32 @@ impl SelectQuery {
             return Err(DbxError::MissingTable);
         }
 
+        let table = quote_simple_table_name(&self.table);
         let mut ctx = BuildContext::new();
         if count_only {
-            ctx.push_sql("SELECT COUNT(*) FROM ");
-            ctx.push_sql(&quote_simple_table_name(&self.table));
-            render_where(&mut ctx, &self.where_terms)?;
+            if self.counts_distinct_rows() {
+                ctx.push_sql("SELECT COUNT(DISTINCT ");
+                ctx.push_sql(&table);
+                ctx.push_sql(".id) FROM ");
+            } else {
+                ctx.push_sql("SELECT COUNT(*) FROM ");
+            }
+        } else {
+            ctx.push_sql("SELECT ");
+            if self.distinct {
+                ctx.push_sql("DISTINCT ");
+            }
+            render_projection(&mut ctx, &self.projection, &table);
+            ctx.push_sql(" FROM ");
+        }
+        ctx.push_sql(&table);
+        render_joins(&mut ctx, &self.joins)?;
+        render_where(&mut ctx, &self.where_terms)?;
+
+        if count_only {
             return Ok(ctx.finish());
         }
 
-        ctx.push_sql("SELECT ");
-        render_columns(&mut ctx, &self.columns);
-        ctx.push_sql(" FROM ");
-        ctx.push_sql(&quote_simple_table_name(&self.table));
-        render_where(&mut ctx, &self.where_terms)?;
         render_order_by(&mut ctx, &self.order_by)?;
 
         match (self.limit, self.offset) {
@@ -632,12 +996,14 @@ impl SelectQuery {
             .collect()
     }
 
-    /// Count the rows matching the WHERE clause.
+    /// Count the rows matching the WHERE clause (and joins).
     ///
-    /// Paging and ordering are ignored, matching `dbx.SelectQuery.Count`.
+    /// Paging and ordering are ignored, matching `dbx.SelectQuery.Count`; the
+    /// aggregate shape follows [`SelectQuery::to_count_sql`].
     pub async fn count(&self, db: &Database) -> Result<usize> {
-        // `to_count_sql` is already `SELECT COUNT(*)`; execute it directly rather
-        // than wrapping it again (which would count the single aggregate row).
+        // `to_count_sql` is already the aggregate statement; execute it directly
+        // rather than wrapping it again (which would count the single aggregate
+        // row).
         let row = fetch_rows(db, self.to_count_sql()?, self.cancel.clone())
             .await?
             .into_iter()
@@ -693,6 +1059,31 @@ fn render_columns(ctx: &mut BuildContext, columns: &[String]) {
     }
 }
 
+fn render_projection(ctx: &mut BuildContext, projection: &Projection, table: &str) {
+    match projection {
+        Projection::Columns(columns) => render_columns(ctx, columns),
+        Projection::TableAll => {
+            ctx.push_sql(table);
+            ctx.push_sql(".*");
+        }
+    }
+}
+
+fn render_joins(ctx: &mut BuildContext, joins: &[Join]) -> Result<()> {
+    for join in joins {
+        ctx.push_sql(match join.kind {
+            JoinKind::Left => " LEFT JOIN ",
+            JoinKind::Inner => " INNER JOIN ",
+        });
+        ctx.push_sql(&join.table);
+        ctx.push_sql(" AS ");
+        ctx.push_sql(&quote_identifier(&join.alias));
+        ctx.push_sql(" ON ");
+        RawExpr::new(join.on.clone(), join.params.clone()).build(ctx)?;
+    }
+    Ok(())
+}
+
 fn render_where(ctx: &mut BuildContext, terms: &[WhereTerm]) -> Result<()> {
     if terms.is_empty() {
         return Ok(());
@@ -707,7 +1098,7 @@ fn render_where(ctx: &mut BuildContext, terms: &[WhereTerm]) -> Result<()> {
     Ok(())
 }
 
-fn render_order_by(ctx: &mut BuildContext, order_by: &[String]) -> Result<()> {
+fn render_order_by(ctx: &mut BuildContext, order_by: &[OrderTerm]) -> Result<()> {
     if order_by.is_empty() {
         return Ok(());
     }
@@ -716,22 +1107,30 @@ fn render_order_by(ctx: &mut BuildContext, order_by: &[String]) -> Result<()> {
         if index > 0 {
             ctx.push_sql(", ");
         }
-        let invalid = || DbxError::InvalidOrderBy(term.clone());
-        let mut parts = term.split_whitespace();
-        let column = parts
-            .next()
-            .ok_or_else(|| DbxError::InvalidOrderBy(term.clone()))?;
-        let direction = parts.next();
-        if parts.next().is_some() {
-            return Err(invalid());
+        match term {
+            OrderTerm::Column(term) => render_column_order(ctx, term)?,
+            OrderTerm::Raw(term) => ctx.push_sql(term),
         }
-        ctx.push_sql(&quote_simple_column_name(column));
-        match direction {
-            None => {}
-            Some(direction) if direction.eq_ignore_ascii_case("ASC") => ctx.push_sql(" ASC"),
-            Some(direction) if direction.eq_ignore_ascii_case("DESC") => ctx.push_sql(" DESC"),
-            Some(_) => return Err(invalid()),
-        }
+    }
+    Ok(())
+}
+
+fn render_column_order(ctx: &mut BuildContext, term: &str) -> Result<()> {
+    let invalid = || DbxError::InvalidOrderBy(term.to_owned());
+    let mut parts = term.split_whitespace();
+    let column = parts
+        .next()
+        .ok_or_else(|| DbxError::InvalidOrderBy(term.to_owned()))?;
+    let direction = parts.next();
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    ctx.push_sql(&quote_simple_column_name(column));
+    match direction {
+        None => {}
+        Some(direction) if direction.eq_ignore_ascii_case("ASC") => ctx.push_sql(" ASC"),
+        Some(direction) if direction.eq_ignore_ascii_case("DESC") => ctx.push_sql(" DESC"),
+        Some(_) => return Err(invalid()),
     }
     Ok(())
 }
@@ -1237,7 +1636,16 @@ impl Executable for SelectQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ListQuery;
     use serde_json::json;
+
+    fn authors_join() -> Join {
+        Join::new(
+            r#""authors""#,
+            "posts_author",
+            r#""posts_author"."id" = "posts"."author""#,
+        )
+    }
 
     #[test]
     fn sample_subquery_wraps_the_view_and_binds_the_limit() {
@@ -1262,5 +1670,125 @@ mod tests {
             .expect("sample statement");
         assert_eq!(statement.sql, "SELECT * FROM (SELECT 1 AS id) LIMIT ?1");
         assert_eq!(statement.params, vec![json!(0)]);
+    }
+
+    #[test]
+    fn select_query_page_with_joins_and_distinct_matches_the_list_shape() {
+        let select = SelectQuery::select_all_from("posts")
+            .with_distinct(true)
+            .join(authors_join())
+            .where_(RawExpr::new("published = ?", vec![json!(true)]))
+            .order_by_raw(r#""posts_author"."name" ASC"#)
+            .limit(30)
+            .offset(60);
+        assert_eq!(select.join_count(), 1);
+
+        let expression = select.to_sql().expect("page");
+        assert_eq!(
+            expression.sql,
+            r#"SELECT DISTINCT "posts".* FROM "posts" LEFT JOIN "authors" AS "posts_author" ON "posts_author"."id" = "posts"."author" WHERE published = ?1 ORDER BY "posts_author"."name" ASC LIMIT ?2 OFFSET ?3"#
+        );
+        assert_eq!(expression.params, vec![json!(true), json!(30), json!(60)]);
+
+        let list = ListQuery::new("posts")
+            .with_distinct(true)
+            .join(authors_join())
+            .where_(RawExpr::new("published = ?", vec![json!(true)]))
+            .order_by(r#""posts_author"."name" ASC"#)
+            .limit(30)
+            .offset(60);
+        assert_eq!(expression, list.to_sql().expect("list page"));
+    }
+
+    #[test]
+    fn mutable_builder_variants_render_the_same_statement_as_the_consuming_chain() {
+        let consuming = SelectQuery::select_all_from("posts")
+            .and_where(RawExpr::new("published = ?", vec![json!(true)]))
+            .or_where(RawExpr::new("featured = ?", vec![json!(true)]))
+            .order_by("title ASC")
+            .limit(10)
+            .offset(20);
+
+        let mut borrowed = SelectQuery::select_all_from("posts");
+        borrowed
+            .and_where_mut(RawExpr::new("published = ?", vec![json!(true)]))
+            .or_where_mut(RawExpr::new("featured = ?", vec![json!(true)]))
+            .order_by_mut("title ASC")
+            .limit_mut(10)
+            .offset_mut(20);
+
+        assert_eq!(
+            borrowed.to_sql().expect("borrowed page"),
+            consuming.to_sql().expect("consuming page")
+        );
+        assert_eq!(borrowed.limit_value(), Some(10));
+        assert_eq!(borrowed.offset_value(), Some(20));
+    }
+
+    #[test]
+    fn mutable_join_distinct_and_order_variants_match_the_consuming_chain() {
+        let consuming = SelectQuery::select_all_from("posts")
+            .with_distinct(true)
+            .join(authors_join())
+            .order_by_terms(vec![r#""posts_author"."name" ASC"#.to_owned()])
+            .joins(Vec::new());
+
+        let mut borrowed = SelectQuery::select_all_from("posts");
+        borrowed
+            .with_distinct_mut(true)
+            .join_mut(authors_join())
+            .order_by_terms_mut(vec![r#""posts_author"."name" ASC"#.to_owned()])
+            .joins_mut(Vec::new());
+
+        assert_eq!(
+            borrowed.to_sql().expect("borrowed page"),
+            consuming.to_sql().expect("consuming page")
+        );
+        assert_eq!(borrowed.join_count(), 1);
+    }
+
+    #[test]
+    fn select_query_count_with_joins_and_distinct_ignores_order_and_paging() {
+        let select = SelectQuery::select_all_from("posts")
+            .with_distinct(true)
+            .join(authors_join())
+            .where_(RawExpr::new("published = ?", vec![json!(true)]))
+            .order_by_raw(r#""posts_author"."name" ASC"#)
+            .limit(30)
+            .offset(60);
+
+        let count = select.to_count_sql().expect("count");
+        assert_eq!(
+            count.sql,
+            r#"SELECT COUNT(DISTINCT "posts".id) FROM "posts" LEFT JOIN "authors" AS "posts_author" ON "posts_author"."id" = "posts"."author" WHERE published = ?1"#
+        );
+        assert_eq!(count.params, vec![json!(true)]);
+
+        let list = ListQuery::new("posts")
+            .with_distinct(true)
+            .join(authors_join())
+            .where_(RawExpr::new("published = ?", vec![json!(true)]))
+            .order_by(r#""posts_author"."name" ASC"#)
+            .limit(30)
+            .offset(60);
+        assert_eq!(count, list.to_count_sql().expect("list count"));
+    }
+
+    #[test]
+    fn select_query_count_without_joins_or_distinct_keeps_count_star() {
+        let count = SelectQuery::new(&["*"])
+            .from_table("posts")
+            .where_(RawExpr::new("published = ?", vec![json!(true)]))
+            .order_by("title ASC")
+            .limit(10)
+            .offset(0)
+            .to_count_sql()
+            .expect("plain count");
+
+        assert_eq!(
+            count.sql,
+            r#"SELECT COUNT(*) FROM "posts" WHERE published = ?1"#
+        );
+        assert_eq!(count.params, vec![json!(true)]);
     }
 }

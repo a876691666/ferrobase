@@ -14,6 +14,10 @@
 //!   backup upload are unlimited,
 //! * a body without `Content-Length` (chunked) is limited while streaming.
 
+mod common;
+
+use common::unique_dir;
+
 use std::sync::Arc;
 
 use axum::Router;
@@ -30,19 +34,6 @@ use tower::ServiceExt;
 const LIMIT: usize = 32 * 1024 * 1024;
 /// Exact Go response bytes (`router.NewApiError(413, "Request entity too large", nil)`).
 const GO_413_BODY: &str = r#"{"data":{},"message":"Request entity too large.","status":413}"#;
-
-fn unique_dir(label: &str) -> std::path::PathBuf {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ferrobase-body-limit-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ))
-}
 
 /// Builds a router whose public directory serves `/` (a static route that never
 /// reads the request body, so the limit must come from the global middleware).

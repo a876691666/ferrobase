@@ -450,6 +450,7 @@ mod tests {
     use crate::router;
     use axum::body::Body;
     use axum::http::{Request as HttpRequest, header};
+    use ferrobase_core::ChainEvent;
     use ferrobase_jobs::mailer::MemoryMailer;
     use http_body_util::BodyExt;
     use std::sync::Mutex;
@@ -1579,7 +1580,8 @@ mod tests {
                 let subject = event.message.subject.clone();
                 Box::pin(async move {
                     seen.lock().unwrap().push((recipients, subject));
-                    Ok(())
+                    // The transport send is the chain's terminal default.
+                    event.next().await
                 })
             });
         })

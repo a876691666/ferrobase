@@ -11,7 +11,9 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use ferrobase_core::{App, FileEvent, FileRef};
 use ferrobase_files::mime;
-use ferrobase_files::{ThumbSize, is_servable_thumb_size};
+use ferrobase_files::{
+    StoredFileReader, ThumbSize, file_key, is_servable_thumb_size, validate_key,
+};
 use ferrobase_record::Record;
 use ferrobase_schema::{Collection, FieldType, quote_identifier};
 use rusqlite::types::Value as SqlValue;
@@ -242,27 +244,80 @@ pub(crate) async fn token(State(app): State<Arc<App>>, request: Request) -> Resp
             // succeeds, so the event carries the signed value and a handler may
             // replace it before the JSON response. Skip the record load and the
             // owned payload when no handler is bound (the no-hook fast path).
-            let mut token = token;
-            if !app.hooks().on_file_token.is_empty() {
-                let record = load_event_record(&app, &collection, &auth.record.id).await;
-                let mut event = FileEvent::token(
-                    FileRef::for_record(&collection.id, &collection.name, &auth.record.id),
-                    collection.as_ref().clone(),
-                    record,
-                    token.clone(),
-                );
-                if let Err(error) = app.trigger_file_token(&mut event).await {
-                    // PocketBase's generic error handler renders an unwrapped
-                    // hook error as the standard 500 envelope.
-                    tracing::warn!(%error, record_id = %auth.record.id, "file token hook failed");
-                    return ApiError::internal(
-                        "Something went wrong while processing your request.",
-                    )
-                    .into_response();
-                }
-                token = event.token.unwrap_or(token);
+            let hook = &app.hooks().on_file_token;
+            if hook.is_empty() {
+                return Json(json!({ "token": token })).into_response();
             }
-            Json(json!({ "token": token })).into_response()
+            let record = load_event_record(&app, &collection, &auth.record.id).await;
+            // PocketBase's file events embed `*RequestEvent`, so `e.Request` is
+            // the live token request (`core/events.go:420-437`).
+            let hook_request = Arc::new(crate::request_context::from_request(&request, None));
+            let mut event = FileEvent::token(
+                FileRef::for_record(&collection.id, &collection.name, &auth.record.id),
+                collection.as_ref().clone(),
+                record,
+                token,
+            )
+            .with_request(Some(hook_request));
+            event.app = app.handle();
+            // The `{"token": ...}` response is the chain's terminal default:
+            // PocketBase's `apis/file.go:78` passes it as the one-off handler,
+            // so a handler that returns without `next()` answers the empty
+            // `200 OK` instead of the token. The token is read at `next()`
+            // time, so a pre-`next()` replacement wins.
+            let out: Arc<std::sync::Mutex<Option<Response>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            if let Err(handler_error) = hook
+                .trigger_chain(&mut event, {
+                    let out = Arc::clone(&out);
+                    move |event: &mut FileEvent| {
+                        let token = event.token.clone().unwrap_or_default();
+                        let out = Arc::clone(&out);
+                        Box::pin(async move {
+                            // PocketBase always runs this one-off default after
+                            // `e.Next()` (`apis/file.go:78`); a response the
+                            // handler wrote first keeps its status/headers and
+                            // the token JSON is appended (Go's `net/http`).
+                            *out.lock().unwrap() =
+                                Some(Json(json!({ "token": token })).into_response());
+                            Ok(())
+                        })
+                    }
+                })
+                .await
+            {
+                // `apis/file.go:78` returns the raw `OnFileTokenRequest`
+                // error, so the unified mapping renders it as the handler's
+                // own envelope or the generic `400` (not the 500 used for
+                // internal failures). Anything already written wins over the
+                // error: Go's `ErrorHandler` returns early on `Written()`
+                // (`tools/router/router.go:166`) because the bytes are on the
+                // wire and cannot be recalled. That includes the one-off
+                // default body: a handler that calls `next()` and only then
+                // returns an error has already run it, so both responses are
+                // merged in write order (the hook's status/headers, then the
+                // default body) before deciding about the envelope.
+                tracing::warn!(%handler_error, record_id = %auth.record.id, "file token hook failed");
+                let hook_response = crate::hook_errors::response_override(&mut event);
+                let default_response = out.lock().unwrap().take();
+                if let Some(response) =
+                    crate::hook_response::merge_default_response(hook_response, default_response)
+                {
+                    return response;
+                }
+                return crate::hook_errors::hook_error(
+                    crate::hook_errors::HookStage::Request,
+                    &handler_error,
+                )
+                .into_response();
+            }
+            // PocketBase's one-off token default always runs after `e.Next()`;
+            // a response the handler wrote first keeps its status/headers and
+            // the token JSON is appended after it, Go's `net/http` write order.
+            let hook_response = crate::hook_errors::response_override(&mut event);
+            let default_response = out.lock().unwrap().take();
+            crate::hook_response::merge_default_response(hook_response, default_response)
+                .unwrap_or_else(crate::record_hooks::default_skipped_response)
         }
         Err(_) => ApiError::internal("Failed to create file token.").into_response(),
     }
@@ -415,9 +470,14 @@ pub(crate) async fn serve(
         .ok()
         .and_then(|options| options.thumbs)
         .unwrap_or_default();
-    let thumb_size = query_value(&request, "thumb")
+    // PocketBase's `thumbSize` is the raw query value: a non-empty value that
+    // did not produce a thumbnail fills `ThumbError` even when the size is not
+    // servable (`apis/file.go:198-200`).
+    let requested_thumb = query_value(&request, "thumb").filter(|value| !value.is_empty());
+    let thumb_size = requested_thumb
+        .as_ref()
         .filter(|value| is_servable_thumb_size(value, &allowed_thumbs))
-        .and_then(|value| ThumbSize::parse(&value).ok());
+        .and_then(|value| ThumbSize::parse(value).ok());
 
     // PocketBase resolves the original attributes first and only generates a
     // thumbnail for the image types it knows how to re-encode. A valid but
@@ -441,6 +501,11 @@ pub(crate) async fn serve(
     } else {
         None
     };
+    // PocketBase's `ThumbError`: set when the requested `?thumb=` fell back to
+    // the original file, either because generation failed or because the
+    // size/format is unsupported. A handler can read it and serve its own
+    // thumbnail (the bytes already fall back to the original file).
+    let mut thumb_error: Option<String> = None;
     let mut thumb_file = None;
     if let Some(size) = &thumb_size
         && let Some(original) = &original
@@ -456,7 +521,7 @@ pub(crate) async fn serve(
             // content type over so the thumbnail path does not issue a second
             // metadata request for the same object (Go's `Thumb` receives it
             // from `FileField`).
-            if let Ok(Some(info)) = storage
+            match storage
                 .ensure_thumb_with_source(
                     files_collection_id.clone(),
                     files_record_id.clone(),
@@ -467,48 +532,216 @@ pub(crate) async fn serve(
                 )
                 .await
             {
-                thumb_file = Some(info);
+                Ok(Some(info)) => thumb_file = Some(info),
+                Ok(None) => {}
+                Err(error) => thumb_error = Some(error.to_string()),
             }
+        } else {
+            // Go's semaphore/context deadline is what surfaces as `ThumbError`
+            // when the worker wait expires.
+            thumb_error = Some("context deadline exceeded".to_owned());
         }
+    }
+    if requested_thumb.is_some() && thumb_file.is_none() && thumb_error.is_none() {
+        thumb_error = Some(format!(
+            "the thumb size {:?} or the original file format are not supported",
+            requested_thumb.as_deref().unwrap_or_default()
+        ));
     }
 
     // PocketBase's `OnFileDownloadRequest` stage: everything about the request
     // is resolved (record, file field, protected-file auth, thumbnail fallback)
-    // but no bytes have been read yet. A handler error aborts before the body is
-    // opened and is mapped by the router to the generic 500 envelope.
+    // but no bytes have been read yet. `apis/file.go:207` returns the raw hook
+    // error, so the router maps it to the generic 400 envelope; only the
+    // handler's own `fsys.Serve` failure becomes the 404 this stage adds.
     //
     // The served name reflects the representation selected above: the lazily
     // generated thumbnail when one exists, otherwise the requested filename.
     //
+    // The response action is the chain's terminal default: PocketBase passes
+    // `fsys.Serve(...)` as the one-off handler, so a handler that returns
+    // without `next()` serves nothing and answers the empty `200 OK`. The tail
+    // is moved into the terminal and only resolves the representation metadata
+    // once `next()` runs, so an aborting handler still costs no storage I/O.
+    let download_hook = &app.hooks().on_file_download;
+    let served_name = thumb_file
+        .as_ref()
+        .map(|info| info.name.clone())
+        .unwrap_or_else(|| filename.clone());
+    // PocketBase's file events embed `*RequestEvent` (`core/events.go:425-437`),
+    // so build the same snapshot the API-layer builder produces for the hook.
+    // Skipped on the no-hook fast path below (`None`).
+    let hook_request = (!download_hook.is_empty())
+        .then(|| Arc::new(crate::request_context::from_request(&request, None)));
+    let mut plan_input = DownloadPlanInput {
+        request,
+        storage,
+        files_collection_id,
+        files_record_id,
+        filename: filename.clone(),
+        thumb_file,
+        thumb_size,
+        default_served_path: None,
+    };
     // Skip the event construction entirely when no handler is bound, so the
-    // normal download path keeps its exact pre-hook cost (the `AsyncHook`
-    // trigger would be a no-op, but building the owned payload is not).
-    if !app.hooks().on_file_download.is_empty() {
-        let served_name = thumb_file
-            .as_ref()
-            .map(|info| info.name.clone())
-            .unwrap_or_else(|| filename.clone());
-        let event_record = Record::from_data(Arc::clone(&collection), record.clone()).ok();
-        let mut event = FileEvent::download(
-            FileRef::for_record(&collection.id, &collection.name, &record_id)
-                .with_file(&field.name, &filename)
-                .with_served_name(served_name.clone()),
-            collection.as_ref().clone(),
-            event_record,
-        )
-        .with_token(download_token);
-        if let Err(error) = app.trigger_file_download(&mut event).await {
-            tracing::warn!(
-                %error,
-                collection = %collection.name,
-                record_id = %record_id,
-                filename = %filename,
-                served_name = %served_name,
-                "file download hook failed"
-            );
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
+    // normal download path keeps its exact pre-hook cost.
+    if download_hook.is_empty() {
+        return serve_download(plan_input, None, None).await;
+    }
+    // PocketBase's `ServedPath`: the flat storage key of the representation the
+    // response will serve (original file or thumbnail). A handler may replace
+    // it; equality with this default means "serve the resolved representation".
+    let default_served_path = match plan_input.thumb_file.as_ref() {
+        Some(info) => info.key.clone(),
+        None => match file_key(
+            &plan_input.files_collection_id,
+            &plan_input.files_record_id,
+            &plan_input.filename,
+        ) {
+            Ok(key) => key,
+            Err(_) => return ApiError::not_found().into_response(),
+        },
+    };
+    plan_input.default_served_path = Some(default_served_path.clone());
+    let event_record = Record::from_data(Arc::clone(&collection), record.clone()).ok();
+    let mut event = FileEvent::download(
+        FileRef::for_record(&collection.id, &collection.name, &record_id)
+            .with_file(&field.name, &filename),
+        collection.as_ref().clone(),
+        event_record,
+    )
+    .with_token(download_token)
+    .with_request(hook_request)
+    .with_served_path(default_served_path)
+    .with_served_name(served_name.clone());
+    if let Some(thumb_error) = thumb_error {
+        event = event.with_thumb_error(thumb_error);
+    }
+    event.app = app.handle();
+    let out: Arc<std::sync::Mutex<Option<Response>>> = Arc::new(std::sync::Mutex::new(None));
+    let tail = Arc::new(std::sync::Mutex::new(Some(plan_input)));
+    if let Err(handler_error) = download_hook
+        .trigger_chain(&mut event, {
+            let out = Arc::clone(&out);
+            let tail = Arc::clone(&tail);
+            move |event: &mut FileEvent| {
+                let out = Arc::clone(&out);
+                let tail = tail.lock().unwrap().take();
+                Box::pin(async move {
+                    // PocketBase always runs `fsys.Serve` after `e.Next()`
+                    // (`apis/file.go:207`), so a handler-written response keeps
+                    // its status/headers and the file bytes are appended after
+                    // it (Go's `net/http`).
+                    if let Some(input) = tail {
+                        // `ServedPath`/`ServedName` are read after the chain, so
+                        // a handler can reroute the bytes or rename the
+                        // download (`apis/file.go:209`).
+                        let served_path = event.served_path.clone();
+                        let served_name = event.served_name.clone().filter(|name| !name.is_empty());
+                        let response = serve_download(input, served_path, served_name).await;
+                        *out.lock().unwrap() = Some(response);
+                    }
+                    Ok(())
+                })
+            }
+        })
+        .await
+    {
+        tracing::warn!(
+            %handler_error,
+            collection = %collection.name,
+            record_id = %record_id,
+            filename = %filename,
+            served_name = %served_name,
+            "file download hook failed"
+        );
+        // `apis/file.go:207` returns the raw hook error, which the router maps
+        // to the generic `400`. Anything already written wins over that error:
+        // Go's `ErrorHandler` returns early on `Written()`
+        // (`tools/router/router.go:166`) because the bytes are on the wire and
+        // cannot be recalled. That includes the default `fsys.Serve` body: a
+        // handler that calls `next()` and only then returns an error has
+        // already produced the file bytes (or the serve error body), so both
+        // responses merge in write order before the envelope is considered.
+        let hook_response = crate::hook_errors::response_override(&mut event);
+        let default_response = out.lock().unwrap().take();
+        if let Some(response) =
+            crate::hook_response::merge_default_response(hook_response, default_response)
+        {
+            return response;
         }
+        return crate::hook_errors::hook_error(
+            crate::hook_errors::HookStage::Request,
+            &handler_error,
+        )
+        .into_response();
+    }
+    // PocketBase's `fsys.Serve` always runs after `e.Next()`; a response the
+    // handler wrote first keeps its status/headers and the file bytes are
+    // appended after it, Go's `net/http` write order.
+    let hook_response = crate::hook_errors::response_override(&mut event);
+    let default_response = out.lock().unwrap().take();
+    crate::hook_response::merge_default_response(hook_response, default_response)
+        .unwrap_or_else(crate::record_hooks::default_skipped_response)
+}
+
+/// Everything the download response tail needs once the hook chain lets it run.
+///
+/// The values are owned so the terminal default can be a `'static` chain
+/// element; the representation metadata itself is resolved inside
+/// [`serve_download`], after `next()`, exactly where PocketBase's one-off
+/// `fsys.Serve` closure runs.
+struct DownloadPlanInput {
+    request: Request,
+    storage: ferrobase_files::AsyncStorage,
+    files_collection_id: String,
+    files_record_id: String,
+    filename: String,
+    thumb_file: Option<ferrobase_files::ThumbFileInfo>,
+    thumb_size: Option<ThumbSize>,
+    /// `ServedPath` resolved before the hook; `None` on the no-hook fast path,
+    /// where nothing can rewrite it.
+    default_served_path: Option<String>,
+}
+
+/// Builds the file download response (PocketBase's `fsys.Serve` default).
+///
+/// `served_path`/`served_name` are the values the hook left in the event. A
+/// `served_path` different from [`DownloadPlanInput::default_served_path`] is a
+/// PocketBase-style reroute: the response serves that storage key instead of
+/// the resolved record file. `served_name` is only a rename when it differs
+/// from the automatically selected representation name.
+async fn serve_download(
+    input: DownloadPlanInput,
+    served_path: Option<String>,
+    served_name: Option<String>,
+) -> Response {
+    let DownloadPlanInput {
+        request,
+        storage,
+        files_collection_id,
+        files_record_id,
+        filename,
+        thumb_file,
+        thumb_size,
+        default_served_path,
+    } = input;
+
+    let force_download = download_requested(&request);
+    // A handler may replace PocketBase's `ServedPath` to serve another stored
+    // object (`apis/file.go:209` passes the mutable event field to
+    // `fsys.Serve`).
+    if let (Some(default), Some(path)) = (default_served_path.as_deref(), served_path.as_deref())
+        && path != default
+    {
+        return serve_rerouted(
+            request,
+            storage,
+            path.to_owned(),
+            served_name.unwrap_or_default(),
+            force_download,
+        )
+        .await;
     }
 
     // Resolve the representation metadata before negotiating the response.
@@ -523,7 +756,6 @@ pub(crate) async fn serve(
     // that need the size first (suffix ranges, malformed headers) still
     // resolve metadata with a `HEAD` and open a body only when bytes are going
     // to be sent.
-    let force_download = download_requested(&request);
     let remote = storage.is_remote();
     let stream_offset = remote_stream_offset(&request);
     let mut preopened = None;
@@ -591,6 +823,16 @@ pub(crate) async fn serve(
             Err(_) => return ApiError::not_found().into_response(),
         }
     };
+
+    // PocketBase's `ServedName` is what `http.ServeContent` uses for
+    // content-type negotiation and `Content-Disposition`, so a handler that
+    // renamed the download wins over the automatically selected name.
+    if let Some(name) = served_name
+        && !name.is_empty()
+        && served.name != name
+    {
+        served.name = name;
+    }
 
     let mut plan = plan_content(&request, served.content(force_download));
 
@@ -695,6 +937,102 @@ pub(crate) async fn serve(
     // response.
     response.headers_mut().remove("x-frame-options");
     response
+}
+
+/// Serves a hook-rewritten `ServedPath` (PocketBase's `fsys.Serve(e.ServedPath,
+/// e.ServedName)` with a path other than the resolved record file).
+///
+/// The key is validated and then opened through the object store directly, so a
+/// reroute can point at any stored object (another record file, a thumbnail, a
+/// plugin-mounted layout) and keeps the normal `ServeContent` negotiation:
+/// `HEAD`/`304`/`412`/`416` never read the body, and a range opens exactly at
+/// the negotiated offset. Any storage error is PocketBase's generic `404`
+/// (`apis/file.go:211-213` wraps the `fsys.Serve` failure in `NotFoundError`).
+async fn serve_rerouted(
+    request: Request,
+    storage: ferrobase_files::AsyncStorage,
+    served_path: String,
+    served_name: String,
+    force_download: bool,
+) -> Response {
+    if validate_key(&served_path).is_err() {
+        return ApiError::not_found().into_response();
+    }
+    let Some(attributes) = attributes_by_key(&storage, &served_path).await else {
+        return ApiError::not_found().into_response();
+    };
+    let name = if served_name.is_empty() {
+        served_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&served_path)
+            .to_owned()
+    } else {
+        served_name
+    };
+    let served = ServedMeta {
+        name,
+        stored_content_type: attributes.content_type,
+        size: attributes.size,
+        modified: attributes.modified,
+        thumb: false,
+    };
+    let plan = plan_content(&request, served.content(force_download));
+    let source = if plan.needs_body() {
+        match open_by_key(&storage, &served_path, plan.stream_start().unwrap_or(0)).await {
+            Some(reader) => Some(ServedBody::from(reader.body)),
+            None => return ApiError::not_found().into_response(),
+        }
+    } else {
+        None
+    };
+    let mut response = plan.finish(source);
+    response
+        .extensions_mut()
+        .insert(crate::router::ServedFileHeaders);
+    response.headers_mut().remove("x-frame-options");
+    response
+}
+
+/// Metadata for a flat storage key, on the blocking pool (S3 is blocking).
+async fn attributes_by_key(
+    storage: &ferrobase_files::AsyncStorage,
+    key: &str,
+) -> Option<ferrobase_files::ObjectAttributes> {
+    let storage = storage.shared();
+    let key = key.to_owned();
+    tokio::task::spawn_blocking(move || storage.object_store().attributes(&key))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Opens a flat storage key at `offset`, on the blocking pool.
+async fn open_by_key(
+    storage: &ferrobase_files::AsyncStorage,
+    key: &str,
+    offset: u64,
+) -> Option<StoredFileReader> {
+    let storage = storage.shared();
+    let key = key.to_owned();
+    tokio::task::spawn_blocking(move || -> ferrobase_files::Result<StoredFileReader> {
+        let reader = storage.object_store().open_range(&key, offset)?;
+        Ok(StoredFileReader {
+            name: key.rsplit('/').next().unwrap_or_default().to_owned(),
+            content_type: reader.attributes.content_type,
+            size: reader.attributes.size,
+            modified: reader.attributes.modified,
+            original_name: reader
+                .attributes
+                .metadata
+                .get(ferrobase_files::META_ORIGINAL_FILENAME)
+                .cloned(),
+            body: reader.body,
+        })
+    })
+    .await
+    .ok()?
+    .ok()
 }
 
 /// The offset a remote `GET` can start streaming from without a metadata
@@ -1276,6 +1614,139 @@ pub(crate) fn plan_content(request: &Request, content: ServedContent) -> Content
     *response.status_mut() = status;
     // `HEAD` advertises the same metadata but sends no representation bytes,
     // so the body is never opened for it.
+    ContentPlan {
+        response,
+        body: if is_head { None } else { body },
+    }
+}
+
+/// Negotiates a static-file response exactly like Go's `http.ServeContent`,
+/// without the stored-file `Cache-Control`/CSP headers.
+///
+/// This is the shared core of PocketBase's `apis.Static` handler: it is called
+/// with the representation metadata the filesystem stat reported, and returns
+/// a [`ContentPlan`] whose body the caller attaches after opening the file.
+/// The response carries `Last-Modified` and `Accept-Ranges`, handles the RFC
+/// 7232 preconditions (`304`/`412`), `Range`/`If-Range` (`206`/`416`, including
+/// `multipart/byteranges`) and keeps `HEAD` bodyless.
+pub(crate) fn plan_static_content(
+    request: &Request,
+    size: u64,
+    modified: Option<SystemTime>,
+    content_type: &str,
+) -> ContentPlan {
+    let is_head = request.method() == Method::HEAD;
+
+    let mut response = Response::new(Body::empty());
+    if let Some(modified) = modified {
+        set_header(
+            response.headers_mut(),
+            header::LAST_MODIFIED,
+            httpdate::fmt_http_date(modified),
+        );
+    }
+    let complete = |response: Response| ContentPlan {
+        response,
+        body: None,
+    };
+
+    let range = match check_preconditions_for_headers(
+        request.headers(),
+        modified.map(DateTime::<Utc>::from),
+    ) {
+        Precondition::Failed => {
+            *response.status_mut() = StatusCode::PRECONDITION_FAILED;
+            if is_head {
+                *response.body_mut() = Body::new(EmptyUnboundedBody);
+            } else {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+            }
+            return complete(response);
+        }
+        Precondition::NotModified => {
+            // Go's `writeNotModified`: no Content-Type/Content-Length
+            // (never set yet here) and a body with an unknown size hint so
+            // axum does not add `Content-Length: 0`.
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            *response.body_mut() = Body::new(EmptyUnboundedBody);
+            return complete(response);
+        }
+        Precondition::Proceed(range) => range,
+    };
+
+    let mut ranges = match parse_range(range.as_deref(), size) {
+        Ok(ranges) => ranges,
+        // Go 1.22+: an empty file ignores the Range header and returns 200.
+        Err(RangeError::NoOverlap) if size == 0 => Vec::new(),
+        Err(RangeError::NoOverlap) => {
+            response.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{size}")).unwrap(),
+            );
+            return complete(range_error(
+                response,
+                is_head,
+                "invalid range: failed to overlap",
+            ));
+        }
+        Err(RangeError::Invalid) => {
+            return complete(range_error(response, is_head, "invalid range"));
+        }
+    };
+    // Range flood protection: a range set larger than the file is ignored.
+    if ranges
+        .iter()
+        .fold(0u64, |total, range| total.saturating_add(range.length))
+        > size
+    {
+        ranges.clear();
+    }
+
+    let status;
+    let body;
+    match ranges.len() {
+        0 => {
+            let headers = response.headers_mut();
+            set_header(headers, header::ACCEPT_RANGES, "bytes");
+            set_header(headers, header::CONTENT_TYPE, content_type);
+            set_header(headers, header::CONTENT_LENGTH, size.to_string());
+            status = StatusCode::OK;
+            body = Some(BodySpec::Full { size });
+        }
+        1 => {
+            let range = ranges[0];
+            let headers = response.headers_mut();
+            set_header(headers, header::CONTENT_TYPE, content_type);
+            set_header(headers, header::CONTENT_RANGE, content_range(range, size));
+            set_header(headers, header::ACCEPT_RANGES, "bytes");
+            set_header(headers, header::CONTENT_LENGTH, range.length.to_string());
+            status = StatusCode::PARTIAL_CONTENT;
+            body = Some(BodySpec::Range(range));
+        }
+        _ => {
+            let boundary = multipart_boundary();
+            let length = multipart_len(&ranges, size, content_type, &boundary);
+            let headers = response.headers_mut();
+            set_header(
+                headers,
+                header::CONTENT_TYPE,
+                format!("multipart/byteranges; boundary={boundary}"),
+            );
+            set_header(headers, header::ACCEPT_RANGES, "bytes");
+            set_header(headers, header::CONTENT_LENGTH, length.to_string());
+            status = StatusCode::PARTIAL_CONTENT;
+            body = Some(BodySpec::Multipart {
+                boundary,
+                ranges,
+                size,
+                content_type: content_type.to_owned(),
+            });
+        }
+    }
+
+    *response.status_mut() = status;
     ContentPlan {
         response,
         body: if is_head { None } else { body },
@@ -1903,6 +2374,7 @@ mod tests {
 
     use axum::http::Request as HttpRequest;
     use base64::Engine as _;
+    use ferrobase_core::ChainEvent;
     use ferrobase_files::{SaveOptions, Storage, Upload, storage_root};
     use ferrobase_schema::{Collection, Field};
     use http_body_util::BodyExt;
@@ -2274,13 +2746,15 @@ mod tests {
     // on_file_download / on_file_token hook wiring
     // ------------------------------------------------------------------
 
-    type SeenFileEvents = Arc<Mutex<Vec<(FileRef, Option<String>, Option<String>)>>>;
+    type SeenFileEvents =
+        Arc<Mutex<Vec<(FileRef, Option<String>, Option<String>, Option<String>)>>>;
 
     fn record_file_event(event: &FileEvent, seen: &SeenFileEvents) {
         seen.lock().unwrap().push((
             event.file.clone(),
             event.record.as_ref().map(|record| record.id().to_owned()),
             event.token.clone(),
+            event.served_name.clone(),
         ));
     }
 
@@ -2312,7 +2786,7 @@ mod tests {
         let server = test_server_with("download-hook", move |app| {
             app.hooks_mut().on_file_download.bind(move |event| {
                 record_file_event(event, &seen_hook);
-                Box::pin(async { Ok(()) })
+                Box::pin(async move { event.next().await })
             });
         })
         .await;
@@ -2326,13 +2800,13 @@ mod tests {
 
         let events = seen.lock().unwrap();
         assert_eq!(events.len(), 1, "one trigger per served request");
-        let (file, record_id, token) = &events[0];
+        let (file, record_id, token, served_name) = &events[0];
         assert_eq!(file.collection_id, collection.id);
         assert_eq!(file.collection_name, collection.name);
         assert_eq!(file.record_id, TEXT_RECORD);
         assert_eq!(file.field, "doc");
         assert_eq!(file.filename, filename);
-        assert_eq!(file.served_name, filename);
+        assert_eq!(served_name.as_deref(), Some(filename.as_str()));
         assert_eq!(record_id.as_deref(), Some(TEXT_RECORD));
         assert_eq!(token, &None);
     }
@@ -2342,11 +2816,11 @@ mod tests {
         let calls = Arc::new(AtomicU64::new(0));
         let calls_hook = Arc::clone(&calls);
         let server = test_server_with("download-hook-shapes", move |app| {
-            app.hooks_mut().on_file_download.bind(move |_| {
+            app.hooks_mut().on_file_download.bind(move |event| {
                 let calls = Arc::clone(&calls_hook);
                 Box::pin(async move {
                     calls.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
+                    event.next().await
                 })
             });
         })
@@ -2377,7 +2851,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_hook_error_maps_to_the_pb_500_envelope() {
+    async fn download_hook_error_maps_to_the_pb_400_envelope() {
         let server = test_server_with("download-hook-abort", |app| {
             app.hooks_mut().on_file_download.bind(|_| {
                 Box::pin(async { Err(ferrobase_core::hooks::hook_error("download blocked")) })
@@ -2389,11 +2863,11 @@ mod tests {
         let uri = format!("/api/files/{}/{TEXT_RECORD}/{filename}", collection.name);
 
         let response = send_get(&server, &uri).await;
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             body_json(response).await,
             json!({
-                "status": 500,
+                "status": 400,
                 "message": "Something went wrong while processing your request.",
                 "data": {}
             })
@@ -2407,7 +2881,7 @@ mod tests {
         let server = test_server_with("token-hook", move |app| {
             app.hooks_mut().on_file_token.bind(move |event| {
                 record_file_event(event, &seen_hook);
-                Box::pin(async { Ok(()) })
+                Box::pin(async move { event.next().await })
             });
         })
         .await;
@@ -2428,12 +2902,13 @@ mod tests {
 
         let events = seen.lock().unwrap();
         assert_eq!(events.len(), 1, "one trigger per token request");
-        let (file, seen_record, seen_token) = &events[0];
+        let (file, seen_record, seen_token, served_name) = &events[0];
         assert_eq!(file.collection_id, collection.id);
         assert_eq!(file.collection_name, collection.name);
         assert_eq!(file.record_id, record_id);
         assert!(file.field.is_empty());
         assert!(file.filename.is_empty());
+        assert!(served_name.is_none(), "a token event serves no file");
         assert_eq!(seen_record.as_deref(), Some(record_id.as_str()));
         assert_eq!(seen_token.as_deref(), Some(minted.as_str()));
     }
@@ -2443,7 +2918,7 @@ mod tests {
         let server = test_server_with("token-hook-overwrite", |app| {
             app.hooks_mut().on_file_token.bind(|event| {
                 event.token = Some("hooked-token".to_owned());
-                Box::pin(async { Ok(()) })
+                Box::pin(async move { event.next().await })
             });
         })
         .await;
@@ -2463,7 +2938,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_hook_error_maps_to_the_pb_500_envelope() {
+    async fn token_hook_error_maps_to_the_pb_400_envelope() {
         let server = test_server_with("token-hook-abort", |app| {
             app.hooks_mut().on_file_token.bind(|_| {
                 Box::pin(async { Err(ferrobase_core::hooks::hook_error("token blocked")) })
@@ -2481,11 +2956,11 @@ mod tests {
             &[("authorization", authorization.as_str())],
         )
         .await;
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             body_json(response).await,
             json!({
-                "status": 500,
+                "status": 400,
                 "message": "Something went wrong while processing your request.",
                 "data": {}
             })

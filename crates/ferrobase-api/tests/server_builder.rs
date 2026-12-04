@@ -10,6 +10,10 @@
 //! * a custom fallback has the lowest priority,
 //! * custom routes inherit the global CORS/security/body-limit layers.
 
+mod common;
+
+use common::boot_app;
+
 use std::sync::Arc;
 
 use axum::Router;
@@ -20,7 +24,7 @@ use ferrobase_api::router_with_custom;
 use ferrobase_api::server::{
     BuildError, Response, RouteAuth, RouteContext, RouteTable, ServerBuilder,
 };
-use ferrobase_core::{App, Config};
+use ferrobase_core::App;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -28,25 +32,8 @@ use tower::ServiceExt;
 /// PocketBase's global body limit.
 const BODY_LIMIT: usize = 32 * 1024 * 1024;
 
-fn unique_dir(label: &str) -> std::path::PathBuf {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ferrobase-server-builder-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ))
-}
-
 async fn test_app(label: &str) -> Arc<App> {
-    let dir = unique_dir(label);
-    let config = Config::new(&dir, "127.0.0.1:0".parse().unwrap(), true);
-    let mut app = App::new(config);
-    app.bootstrap().await.expect("bootstrap");
-    Arc::new(app)
+    Arc::new(boot_app(label).await)
 }
 
 async fn router_with(configure: impl FnOnce(&mut RouteTable)) -> Router {

@@ -25,8 +25,11 @@
 //! own DDL and history row, while migrations committed earlier in the same run
 //! stay applied — exactly what `ferrobase migrate up` does.
 
+use std::sync::Arc;
+
 use anyhow::Context as _;
 use ferrobase_core::App;
+use ferrobase_core::app::AppMigrations;
 use ferrobase_db::MigrationsRunner;
 
 /// Applies every pending compiled migration before the server starts
@@ -43,8 +46,12 @@ use ferrobase_db::MigrationsRunner;
 /// Errors are returned with the failing migration's file name, so `serve` can
 /// abort with an actionable message. The failed migration's transaction —
 /// DDL and `_migrations` row — is rolled back by the runner.
-pub async fn apply_on_start(app: &App, runner: &MigrationsRunner) -> anyhow::Result<Vec<String>> {
-    let applied = runner
+pub async fn apply_on_start(
+    app: &Arc<App>,
+    runner: &MigrationsRunner,
+    app_registry: &AppMigrations,
+) -> anyhow::Result<Vec<String>> {
+    let mut applied = runner
         .up(app.db())
         .await
         .context("failed to apply pending migrations at startup")?;
@@ -52,6 +59,18 @@ pub async fn apply_on_start(app: &App, runner: &MigrationsRunner) -> anyhow::Res
     for file in &applied {
         tracing::info!(migration = %file, "applied migration");
     }
+
+    // PocketBase applies its `AppMigrations` in the same startup step; the
+    // app-aware steps run after the SQL registry and each one owns a data
+    // transaction wrapped in an auxiliary one (`AppMigrations::up`).
+    let app_applied = app_registry
+        .up(app)
+        .await
+        .context("failed to apply pending app-aware migrations at startup")?;
+    for file in &app_applied {
+        tracing::info!(migration = %file, "applied app-aware migration");
+    }
+    applied.extend(app_applied);
 
     Ok(applied)
 }

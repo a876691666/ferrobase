@@ -24,10 +24,13 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{RawPathParams, Request, State};
 use axum::http::{Method, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as AxumResponse};
@@ -40,8 +43,11 @@ use tower::{Layer, Service, ServiceExt};
 
 use crate::auth::AuthContext;
 use crate::error::ApiError;
+use crate::request_log::SkipSuccessActivityLog;
 use crate::server::context::{RouteBodyLimit, RouteWildcard, payload_too_large};
 use crate::server::manifest::RouteManifest;
+use crate::server::middleware::{Continuation, Middleware, RouteEvent};
+use crate::server::static_files::StaticDirectory;
 
 /// Authentication policy enforced by a route.
 ///
@@ -70,6 +76,20 @@ pub enum RouteAuth {
     Record,
     /// Requires a valid `_superusers` record.
     Superuser,
+}
+
+/// A fixed-window rate limit applied to one route.
+///
+/// Despite the name, `Route::rate_limit`'s first argument is the number of
+/// allowed requests per `window`; the response is PocketBase's `429 Too Many
+/// Requests.` envelope and the client key is `RequestEvent.RealIP` (the same
+/// trusted-proxy / socket-address resolution the global limiter uses).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateLimit {
+    /// Requests allowed per window.
+    pub max_requests: u32,
+    /// Window length. Sub-second windows are rounded up to 1s.
+    pub window: Duration,
 }
 
 /// Set of HTTP methods registered on one route.
@@ -351,6 +371,9 @@ pub struct Route {
     auth: RouteAuth,
     name: Option<String>,
     body_limit: Option<usize>,
+    skip_success_activity_log: bool,
+    rate_limit: Option<RateLimit>,
+    middlewares: Vec<Middleware>,
     handlers: Vec<RouteHandler>,
 }
 
@@ -362,6 +385,9 @@ impl Route {
             auth: RouteAuth::None,
             name: None,
             body_limit: None,
+            skip_success_activity_log: false,
+            rate_limit: None,
+            middlewares: Vec::new(),
             handlers: Vec::new(),
         }
     }
@@ -420,6 +446,71 @@ impl Route {
         self.body_limit
     }
 
+    /// Requests a successful response on this route not to be written to
+    /// `_logs` (PocketBase's `SkipSuccessActivityLog` middleware).
+    ///
+    /// Failures are still logged, exactly like upstream. The handler can also
+    /// opt in per request through
+    /// [`crate::server::RouteContext::skip_success_activity_log`].
+    pub fn skip_success_activity_log(&mut self) -> &mut Self {
+        self.skip_success_activity_log = true;
+        self
+    }
+
+    /// Whether successful requests on this route are excluded from `_logs`.
+    #[must_use]
+    pub fn skips_success_activity_log(&self) -> bool {
+        self.skip_success_activity_log
+    }
+
+    /// Applies a fixed-window rate limit to this route.
+    ///
+    /// The counter is keyed by `RequestEvent.RealIP` (trusted proxy headers,
+    /// then the socket address). Exceeding it answers PocketBase's
+    /// `429 Too Many Requests.` envelope; a request whose IP cannot be
+    /// resolved is allowed and logged, matching the global limiter.
+    ///
+    /// ```ignore
+    /// table
+    ///     .post("/custom/login", login)
+    ///     .rate_limit(10, Duration::from_secs(60));
+    /// ```
+    pub fn rate_limit(&mut self, max_requests: u32, window: Duration) -> &mut Self {
+        self.rate_limit = Some(RateLimit {
+            max_requests,
+            window,
+        });
+        self
+    }
+
+    /// Configured rate limit, if any.
+    #[must_use]
+    pub fn max_requests_per_window(&self) -> Option<RateLimit> {
+        self.rate_limit
+    }
+
+    /// Registers a request-level middleware for this route
+    /// (PocketBase's `Route.BindFunc`).
+    ///
+    /// The middleware runs after the global PocketBase layers and before the
+    /// route's auth guard and handler. See [`crate::server::middleware`] for
+    /// the `event.next()` contract.
+    pub fn bind_func<F, Fut>(&mut self, middleware: F) -> &mut Self
+    where
+        F: Fn(RouteEvent) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = AxumResponse> + Send + 'static,
+    {
+        self.middlewares
+            .push(crate::server::middleware::boxed(middleware));
+        self
+    }
+
+    /// Registers an already-boxed request-level middleware.
+    pub fn bind(&mut self, middleware: Middleware) -> &mut Self {
+        self.middlewares.push(middleware);
+        self
+    }
+
     /// Applies a tower layer to every handler registered on this route so far.
     ///
     /// The layer runs inside PocketBase's global middleware stack and inside
@@ -456,6 +547,9 @@ impl fmt::Debug for Route {
             .field("auth", &self.auth)
             .field("name", &self.name)
             .field("body_limit", &self.body_limit)
+            .field("skip_success_activity_log", &self.skip_success_activity_log)
+            .field("rate_limit", &self.rate_limit)
+            .field("middlewares", &self.middlewares.len())
             .finish_non_exhaustive()
     }
 }
@@ -467,8 +561,9 @@ struct Reservation {
     subtree: bool,
 }
 
-/// Custom-route router plus the optional global fallback router.
-type RouterParts = (Router<Arc<App>>, Option<Router<Arc<App>>>);
+/// Custom-route router plus the optional global fallback router, plus the
+/// root middleware registered through `bind_func`.
+type RouterParts = (Router<Arc<App>>, Option<Router<Arc<App>>>, Vec<Middleware>);
 
 /// Builder-side route table.
 ///
@@ -483,6 +578,9 @@ pub struct RouteTable {
     routes: Vec<Route>,
     fallbacks: Vec<Router<Arc<App>>>,
     reservations: Vec<Reservation>,
+    /// Root request-level middleware (PocketBase `Router.BindFunc`). Applied to
+    /// the whole built router, built-in routes included.
+    middlewares: Vec<Middleware>,
 }
 
 /// A declarative route registration for embedders and compiled plugins.
@@ -503,11 +601,14 @@ pub struct RouteSpec {
 
 type RouteInstaller = Box<dyn FnOnce(&mut RouteTable, RouteMeta) + Send>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 struct RouteMeta {
     auth: RouteAuth,
     name: Option<String>,
     body_limit: Option<usize>,
+    skip_success_activity_log: bool,
+    rate_limit: Option<RateLimit>,
+    middlewares: Vec<Middleware>,
 }
 
 impl RouteSpec {
@@ -582,6 +683,15 @@ impl RouteSpec {
                 if let Some(limit) = meta.body_limit {
                     route.body_limit(limit);
                 }
+                if meta.skip_success_activity_log {
+                    route.skip_success_activity_log();
+                }
+                if let Some(limit) = meta.rate_limit {
+                    route.rate_limit(limit.max_requests, limit.window);
+                }
+                for middleware in meta.middlewares {
+                    route.bind(middleware);
+                }
             }),
         }
     }
@@ -607,6 +717,36 @@ impl RouteSpec {
         self
     }
 
+    /// Excludes successful requests on this route from `_logs`.
+    #[must_use]
+    pub fn skip_success_activity_log(mut self) -> Self {
+        self.meta.skip_success_activity_log = true;
+        self
+    }
+
+    /// Applies a fixed-window rate limit to this route.
+    #[must_use]
+    pub fn rate_limit(mut self, max_requests: u32, window: Duration) -> Self {
+        self.meta.rate_limit = Some(RateLimit {
+            max_requests,
+            window,
+        });
+        self
+    }
+
+    /// Registers a request-level middleware for this route.
+    #[must_use]
+    pub fn bind_func<F, Fut>(mut self, middleware: F) -> Self
+    where
+        F: Fn(RouteEvent) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = AxumResponse> + Send + 'static,
+    {
+        self.meta
+            .middlewares
+            .push(crate::server::middleware::boxed(middleware));
+        self
+    }
+
     pub(crate) fn install(self, table: &mut RouteTable) {
         (self.install)(table, self.meta);
     }
@@ -617,6 +757,140 @@ impl RouteTable {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Registers request-level middleware on the whole router
+    /// (PocketBase's `Router.BindFunc`).
+    ///
+    /// The middleware runs for **every** request the built router serves,
+    /// including the built-in API routes, the dashboard and the fallback. It
+    /// sits inside PocketBase's body-limit layer and outside
+    /// `rejectUnknownToken`, i.e. the upstream priority-0 band. Registration
+    /// order is execution order: the first middleware registered is the
+    /// outermost.
+    ///
+    /// ```ignore
+    /// builder.route_table().bind_func(|event| async move {
+    ///     let response = event.next().await;
+    ///     // inspect or rewrite `response`
+    ///     response
+    /// });
+    /// ```
+    pub fn bind_func<F, Fut>(&mut self, middleware: F) -> &mut Self
+    where
+        F: Fn(RouteEvent) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = AxumResponse> + Send + 'static,
+    {
+        self.middlewares
+            .push(crate::server::middleware::boxed(middleware));
+        self
+    }
+
+    /// Registers an already-boxed root middleware.
+    pub fn bind(&mut self, middleware: Middleware) -> &mut Self {
+        self.middlewares.push(middleware);
+        self
+    }
+
+    /// Number of root middlewares registered through [`Self::bind_func`].
+    #[must_use]
+    pub fn middleware_count(&self) -> usize {
+        self.middlewares.len()
+    }
+
+    /// Mounts a directory as a static route under `url_prefix`
+    /// (PocketBase's `apis.Static(os.DirFS(dir), false)`).
+    ///
+    /// Registers `GET {prefix}` (redirect to the trailing-slash form) and
+    /// `GET {prefix}/{*path}`. The directory's `index.html` is served for
+    /// directory requests; a missing entry is PocketBase's `404 File not
+    /// found.` envelope.
+    pub fn static_dir(
+        &mut self,
+        url_prefix: impl Into<String>,
+        dir: impl Into<PathBuf>,
+    ) -> &mut Route {
+        self.static_dir_with_index_fallback(url_prefix, dir, false)
+    }
+
+    /// [`Self::static_dir`] with PocketBase's SPA `indexFallback` behavior.
+    ///
+    /// With `index_fallback`, a missing path is answered with the root
+    /// `index.html` (the `apis.Static(fsys, true)` mode used by SPA bundles).
+    pub fn static_dir_with_index_fallback(
+        &mut self,
+        url_prefix: impl Into<String>,
+        dir: impl Into<PathBuf>,
+        index_fallback: bool,
+    ) -> &mut Route {
+        let prefix = normalize_static_prefix(&url_prefix.into());
+        let root = Arc::new(StaticDirectory::new(dir.into(), index_fallback));
+
+        if !prefix.is_empty() {
+            let bare = Arc::clone(&root);
+            self.get(prefix.clone(), move |request: Request| {
+                let bare = Arc::clone(&bare);
+                async move { bare.dispatch(Some(""), request).await }
+            });
+        }
+
+        // Go's `{path...}` pattern also matches the bare trailing-slash form,
+        // which renders the directory's `index.html`.
+        let root_path = if prefix.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{prefix}/")
+        };
+        let root_index = Arc::clone(&root);
+        self.get(root_path, move |request: Request| {
+            let root_index = Arc::clone(&root_index);
+            async move { root_index.dispatch(Some(""), request).await }
+        });
+
+        let wildcard_path = if prefix.is_empty() {
+            "/{*path}".to_owned()
+        } else {
+            format!("{prefix}/{{*path}}")
+        };
+        let catch_all = Arc::clone(&root);
+        self.get(
+            wildcard_path,
+            move |params: RawPathParams, request: Request| {
+                let catch_all = Arc::clone(&catch_all);
+                async move {
+                    let relative = params
+                        .iter()
+                        .find_map(|(name, value)| (name == "path").then_some(value));
+                    // An empty wildcard is treated as the directory root.
+                    catch_all
+                        .dispatch(Some(relative.unwrap_or_default()), request)
+                        .await
+                }
+            },
+        )
+    }
+
+    /// Alias of [`Self::static_dir`] for an OS filesystem root
+    /// (PocketBase's `os.DirFS` + `apis.Static`).
+    ///
+    /// Ferrobase has no `embed.FS` equivalent; embedded assets are materialized
+    /// to a directory and mounted here.
+    pub fn static_fs(
+        &mut self,
+        url_prefix: impl Into<String>,
+        root: impl Into<PathBuf>,
+    ) -> &mut Route {
+        self.static_dir(url_prefix, root)
+    }
+
+    /// Static route with the SPA fallback enabled.
+    pub fn static_fs_with_index_fallback(
+        &mut self,
+        url_prefix: impl Into<String>,
+        root: impl Into<PathBuf>,
+        index_fallback: bool,
+    ) -> &mut Route {
+        self.static_dir_with_index_fallback(url_prefix, root, index_fallback)
     }
 
     /// Registers a `GET` handler.
@@ -764,6 +1038,17 @@ impl RouteTable {
         for route in &mut table.routes {
             route.path = join_paths(&prefix, &route.path);
         }
+        // Group middleware applies to the mounted routes only, so it becomes
+        // route middleware (before the route's own middleware) instead of
+        // leaking onto the parent router.
+        let group_middlewares = std::mem::take(&mut table.middlewares);
+        if !group_middlewares.is_empty() {
+            for route in &mut table.routes {
+                let mut middlewares = group_middlewares.clone();
+                middlewares.append(&mut route.middlewares);
+                route.middlewares = middlewares;
+            }
+        }
         for reservation in &mut table.reservations {
             reservation.path = join_paths(&prefix, &reservation.path);
         }
@@ -905,8 +1190,17 @@ impl RouteTable {
         for route in self.routes {
             let path = route.path;
             let auth = route.auth;
-            let body_limit = route.body_limit;
             let wildcard = wildcard_name(&path);
+            let runtime = RouteRuntime {
+                app: Arc::clone(&app),
+                middlewares: Arc::new(route.middlewares),
+                body_limit: route.body_limit,
+                wildcard,
+                rate_limit: route
+                    .rate_limit
+                    .map(|limit| Arc::new(RouteRateLimiter::new(limit))),
+                skip_success_activity_log: route.skip_success_activity_log,
+            };
             let handlers: Vec<(MethodSet, MethodRouter<()>)> = route
                 .handlers
                 .into_iter()
@@ -919,11 +1213,11 @@ impl RouteTable {
                     (handler.methods, method_router.with_state(Arc::clone(&app)))
                 })
                 .collect();
-            router = router.route_service(&path, dispatch_service(handlers, body_limit, wildcard));
+            router = router.route_service(&path, dispatch_service(runtime, handlers));
         }
 
         let fallback = self.fallbacks.into_iter().next();
-        Ok((router, fallback))
+        Ok((router, fallback, self.middlewares))
     }
 
     fn register(
@@ -959,6 +1253,7 @@ impl fmt::Debug for RouteTable {
             .field("routes", &self.routes)
             .field("fallbacks", &self.fallbacks.len())
             .field("reservations", &self.reservations)
+            .field("middlewares", &self.middlewares.len())
             .finish()
     }
 }
@@ -1076,6 +1371,24 @@ impl<'a> RouteGroup<'a> {
         self.table.register(methods, self.path(path), router)
     }
 
+    /// Mounts a static directory under this group's prefix.
+    pub fn static_dir(&mut self, path: impl Into<String>, dir: impl Into<PathBuf>) -> &mut Route {
+        let prefix = self.path(path);
+        self.table.static_dir(prefix, dir)
+    }
+
+    /// [`Self::static_dir`] with the SPA `indexFallback` behavior.
+    pub fn static_dir_with_index_fallback(
+        &mut self,
+        path: impl Into<String>,
+        dir: impl Into<PathBuf>,
+        index_fallback: bool,
+    ) -> &mut Route {
+        let prefix = self.path(path);
+        self.table
+            .static_dir_with_index_fallback(prefix, dir, index_fallback)
+    }
+
     /// Reserves a built-in subtree below this group.
     pub fn reserve(&mut self, path: impl Into<String>) -> &mut Self {
         self.table.reserve(join_paths(&self.prefix, &path.into()));
@@ -1087,8 +1400,26 @@ impl<'a> RouteGroup<'a> {
     }
 }
 
+/// Normalizes a static-route prefix: leading slash, no trailing slash, and the
+/// empty string for the router root.
+fn normalize_static_prefix(prefix: &str) -> String {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        String::new()
+    } else if prefix.starts_with('/') {
+        prefix.to_owned()
+    } else {
+        format!("/{prefix}")
+    }
+}
+
 /// Joins a group prefix and a route path, preserving a deliberate trailing `/`.
-fn join_paths(prefix: &str, path: &str) -> String {
+/// Joins a group prefix with a route path, PocketBase style.
+///
+/// Exposed because the `#[controller]` macro computes the same full path at
+/// expansion time, and the two must agree exactly.
+#[must_use]
+pub fn join_paths(prefix: &str, path: &str) -> String {
     if prefix.is_empty() || prefix == "/" {
         return if path.is_empty() {
             "/".to_owned()
@@ -1120,6 +1451,13 @@ fn parse_path(path: &str) -> Result<Vec<Segment>, String> {
     if path == "/" {
         return Ok(Vec::new());
     }
+    // A single trailing slash is the canonical directory form used by static
+    // routes (`/public/`); it is equivalent to the bare path for trie
+    // validation purposes.
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let mut segments = Vec::new();
     let mut iter = path[1..].split('/').peekable();
@@ -1145,6 +1483,19 @@ fn parse_path(path: &str) -> Result<Vec<Segment>, String> {
 }
 
 fn parse_segment(raw: &str) -> Result<Segment, String> {
+    // Reject the parameter syntaxes this router does *not* implement, instead of
+    // letting them through as literals. `axum` 0.8 panics inside
+    // `Router::route_service` on a `:name` segment (verified on 0.8.9,
+    // `routing/mod.rs:202`), and this module promises "a malformed route table
+    // must produce a typed error, never an `axum` panic during router
+    // construction" (see the module docs). A `*rest` segment would likewise be a
+    // literal here while meaning "catch-all" to a reader.
+    if raw.starts_with(':') || raw.starts_with('*') {
+        return Err(format!(
+            "unsupported parameter syntax `{raw}`: \
+             write parameters as `{{name}}` and catch-alls as `{{*rest}}`"
+        ));
+    }
     let starts = raw.starts_with('{');
     let ends = raw.ends_with('}');
     if !starts && !ends {
@@ -1305,6 +1656,64 @@ fn authorize(required: RouteAuth, auth: Option<&AuthContext>) -> Result<(), ApiE
     }
 }
 
+/// Per-route runtime state captured by the dispatcher.
+#[derive(Clone)]
+struct RouteRuntime {
+    app: Arc<App>,
+    middlewares: Arc<Vec<Middleware>>,
+    body_limit: Option<usize>,
+    wildcard: Option<String>,
+    rate_limit: Option<Arc<RouteRateLimiter>>,
+    skip_success_activity_log: bool,
+}
+
+/// Fixed-window counter set for one route (PocketBase's `rateLimiter`).
+struct RouteRateLimiter {
+    max_requests: u32,
+    window_secs: i64,
+    clients: std::sync::Mutex<std::collections::HashMap<String, RateWindow>>,
+}
+
+#[derive(Default)]
+struct RateWindow {
+    available: u32,
+    start: i64,
+}
+
+impl RouteRateLimiter {
+    fn new(limit: RateLimit) -> Self {
+        Self {
+            max_requests: limit.max_requests,
+            window_secs: i64::try_from(limit.window.as_secs())
+                .unwrap_or(i64::MAX)
+                .max(1),
+            clients: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Consumes one token for `key`, returning `false` once the window is
+    /// exhausted. Mirrors Go's `rateClient.consume`: a fresh window resets the
+    /// allowance on the first request after `interval` seconds.
+    fn allow(&self, key: &str) -> bool {
+        let now = ferrobase_auth::now_unix();
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let window = clients.entry(key.to_owned()).or_default();
+        if now - window.start >= self.window_secs {
+            window.available = self.max_requests;
+            window.start = now;
+        }
+        if window.available > 0 {
+            window.available -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// A ready-to-serve per-path dispatcher.
 ///
 /// Using `Router::route_service` (instead of registering a `MethodRouter`
@@ -1312,25 +1721,23 @@ fn authorize(required: RouteAuth, auth: Option<&AuthContext>) -> Result<(), ApiE
 /// unsupported method falls through to PocketBase's 404 envelope, just like the
 /// built-in `any(...)` dispatchers.
 fn dispatch_service(
+    runtime: RouteRuntime,
     handlers: Vec<(MethodSet, MethodRouter<()>)>,
-    body_limit: Option<usize>,
-    wildcard: Option<String>,
 ) -> impl Service<Request, Response = AxumResponse, Error = Infallible, Future: Send>
 + Clone
 + Send
 + Sync
 + 'static {
     let handlers = Arc::new(handlers);
-    let wildcard = Arc::new(RouteWildcard(wildcard));
+    let runtime = Arc::new(runtime);
 
     tower::service_fn(move |mut request: Request| {
         let handlers = Arc::clone(&handlers);
-        let wildcard = Arc::clone(&wildcard);
+        let runtime = Arc::clone(&runtime);
         async move {
-            request
-                .extensions_mut()
-                .insert(RouteWildcard(wildcard.0.clone()));
-            if let Some(limit) = body_limit {
+            let wildcard = RouteWildcard(runtime.wildcard.clone());
+            request.extensions_mut().insert(wildcard);
+            if let Some(limit) = runtime.body_limit {
                 request.extensions_mut().insert(RouteBodyLimit(limit));
                 // Reject a declared oversized body before the handler runs,
                 // mirroring PocketBase's body-limit middleware order.
@@ -1344,11 +1751,47 @@ fn dispatch_service(
                 }
             }
 
-            let method = request.method().clone();
-            match find_service(&handlers, &method) {
-                Some(service) => service.clone().oneshot(request).await,
-                None => Ok(ApiError::unsupported_method(&method).into_response()),
+            // Route-level `SkipSuccessActivityLog`: the request-scoped marker
+            // is installed by the activity logger before the route chain runs.
+            if runtime.skip_success_activity_log
+                && let Some(marker) = request.extensions().get::<SkipSuccessActivityLog>()
+            {
+                marker.mark();
             }
+
+            // Per-route rate limit (PocketBase fixed-window, RealIP key).
+            if let Some(limiter) = &runtime.rate_limit {
+                match crate::request_log::client_ip(&runtime.app, &request) {
+                    Some(client_ip) => {
+                        if !limiter.allow(&client_ip) {
+                            return Ok(ApiError::too_many_requests().into_response());
+                        }
+                    }
+                    None => tracing::warn!("Empty rate limit client key"),
+                }
+            }
+
+            let method = request.method().clone();
+            let Some(service) = find_service(&handlers, &method) else {
+                return Ok(ApiError::unsupported_method(&method).into_response());
+            };
+            let service = service.clone();
+            let inner: Continuation = Box::new(move |request| {
+                Box::pin(async move {
+                    service
+                        .oneshot(request)
+                        .await
+                        .unwrap_or_else(|error| match error {})
+                })
+            });
+            Ok(crate::server::middleware::run(
+                Arc::clone(&runtime.middlewares),
+                0,
+                Arc::clone(&runtime.app),
+                request,
+                inner,
+            )
+            .await)
         }
     })
 }
@@ -1389,6 +1832,35 @@ mod tests {
 
     async fn ping() -> &'static str {
         "pong"
+    }
+
+    /// A `:id` segment must be a typed error, never an `axum` panic.
+    ///
+    /// `axum` 0.8 panics inside `route_service` on `:name` (verified on 0.8.9,
+    /// `routing/mod.rs:202`), while this module promises that a malformed route
+    /// table fails at build time. The parser is where that promise is kept.
+    #[test]
+    fn colon_parameter_syntax_is_a_build_error() {
+        let error = parse_path("/charges/:id").expect_err("`:id` is not our syntax");
+        // Exact match, not `contains`: a lost line-continuation once left a run
+        // of 14 literal spaces in this user-facing message and `contains` could
+        // not see it.
+        assert_eq!(
+            error,
+            "unsupported parameter syntax `:id`: write parameters as `{name}` \
+             and catch-alls as `{*rest}`",
+        );
+
+        let error = parse_path("/files/*rest").expect_err("`*rest` is not supported");
+        assert_eq!(
+            error,
+            "unsupported parameter syntax `*rest`: write parameters as `{name}` \
+             and catch-alls as `{*rest}`",
+        );
+
+        // The supported spellings still parse.
+        assert!(parse_path("/charges/{id}").is_ok());
+        assert!(parse_path("/files/{*rest}").is_ok());
     }
 
     #[test]
@@ -1510,13 +1982,7 @@ mod tests {
 
     #[test]
     fn invalid_paths_are_typed_errors() {
-        for path in [
-            "relative",
-            "/foo/",
-            "/foo//bar",
-            "/foo/{a",
-            "/foo/{*rest}/tail",
-        ] {
+        for path in ["relative", "/foo//bar", "/foo/{a", "/foo/{*rest}/tail"] {
             let mut table = RouteTable::new();
             table.get(path, ping);
             assert!(matches!(

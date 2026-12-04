@@ -1,0 +1,7 @@
+error: `#[hook]` requires `module = "..."`: it selects the handlers at install time, so it must be explicit
+  --> tests/ui/missing_module.rs:13:1
+   |
+13 | #[ferrobase_hook_derive::hook(RecordCreateSuccess, default)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `ferrobase_hook_derive::hook` (in Nightly builds, run with -Z macro-backtrace for more info)

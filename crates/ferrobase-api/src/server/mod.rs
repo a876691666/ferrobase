@@ -38,10 +38,13 @@
 pub mod context;
 pub mod lifecycle;
 pub mod manifest;
+pub mod middleware;
 pub mod plugin;
 mod route;
+mod static_files;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,8 +54,12 @@ use ferrobase_core::App;
 pub use context::{Response, RouteContext};
 pub use lifecycle::{ServeError, ServeEvent, ServeTls};
 pub use manifest::{RouteManifest, RouteManifestEntry};
+pub use middleware::{Middleware, MiddlewareFuture, MiddlewareResponse, RouteEvent};
 pub use plugin::RoutePlugin;
-pub use route::{BuildError, MethodSet, Route, RouteAuth, RouteGroup, RouteSpec, RouteTable};
+pub use route::{
+    BuildError, MethodSet, RateLimit, Route, RouteAuth, RouteGroup, RouteSpec, RouteTable,
+    join_paths,
+};
 
 use crate::error::ApiError;
 use crate::request_log::RequestLogState;
@@ -81,6 +88,8 @@ pub struct ServerBuilder {
     installer: bool,
     banner: String,
     flush_interval: Duration,
+    public_fallback: Option<bool>,
+    ui_extensions: Vec<String>,
 }
 
 impl ServerBuilder {
@@ -90,6 +99,10 @@ impl ServerBuilder {
     /// [`Self::serve`] runs.
     #[must_use]
     pub fn new(app: Arc<App>) -> Self {
+        // Install the weak self handle as early as possible: `OnServe` hooks run
+        // after bind and before `build_router`, and PocketBase makes `e.App`
+        // available to them. Idempotent, so `build_router` may install again.
+        app.install_self_handle(&app);
         Self {
             app,
             routes: RouteTable::new(),
@@ -100,6 +113,8 @@ impl ServerBuilder {
             installer: false,
             banner: String::new(),
             flush_interval: crate::request_log::LOG_FLUSH_INTERVAL,
+            public_fallback: None,
+            ui_extensions: Vec::new(),
         }
     }
 
@@ -253,6 +268,71 @@ impl ServerBuilder {
         self
     }
 
+    /// Enables or disables the built-in `pb_public` catch-all fallback.
+    ///
+    /// PocketBase's default app binds `GET /{path...}` to `apis.Static` after
+    /// every API route, which is what `router()` does by default. An embedder
+    /// that serves its own assets can turn that off: unmatched requests then
+    /// get the generic `404 The requested resource wasn't found.` envelope and
+    /// no file is ever read from the configured public directory.
+    ///
+    /// `true` (the default when never called) keeps the fallback enabled.
+    pub fn public_fallback(&mut self, enabled: bool) -> &mut Self {
+        self.public_fallback = Some(enabled);
+        self
+    }
+
+    /// Mounts a static directory as a route (PocketBase `apis.Static`).
+    ///
+    /// Shorthand for [`RouteTable::static_dir`] on the builder's route table.
+    pub fn static_dir(
+        &mut self,
+        url_prefix: impl Into<String>,
+        dir: impl Into<PathBuf>,
+    ) -> &mut Self {
+        self.routes.static_dir(url_prefix, dir);
+        self
+    }
+
+    /// [`Self::static_dir`] with the SPA `indexFallback` behavior enabled.
+    pub fn static_dir_with_index_fallback(
+        &mut self,
+        url_prefix: impl Into<String>,
+        dir: impl Into<PathBuf>,
+        index_fallback: bool,
+    ) -> &mut Self {
+        self.routes
+            .static_dir_with_index_fallback(url_prefix, dir, index_fallback);
+        self
+    }
+
+    /// Replaces the superuser UI extension names (PocketBase
+    /// `ServeEvent.UIExtensions`).
+    ///
+    /// Ferrobase has no JS UI runtime, so this is a name-only, forward
+    /// compatible surface: hooks can read/write it through
+    /// [`ServeEvent::ui_extensions`] and the builder keeps the final list.
+    pub fn ui_extensions<I, S>(&mut self, extensions: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.ui_extensions = extensions.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Appends one superuser UI extension name.
+    pub fn add_ui_extension(&mut self, name: impl Into<String>) -> &mut Self {
+        self.ui_extensions.push(name.into());
+        self
+    }
+
+    /// UI extension names registered on the builder so far.
+    #[must_use]
+    pub fn ui_extension_names(&self) -> &[String] {
+        &self.ui_extensions
+    }
+
     /// Combined built-in + custom manifest.
     #[must_use]
     pub fn manifest(&self) -> RouteManifest {
@@ -285,9 +365,20 @@ impl ServerBuilder {
         mut self,
         flush_interval: Duration,
     ) -> Result<(Router, RequestLogState), BuildError> {
-        reserve_builtin_routes(&mut self.routes);
+        self.prepare_routes();
         let routes = std::mem::take(&mut self.routes);
         crate::router::router_with_request_log_custom(self.app, flush_interval, Some(routes))
+    }
+
+    /// Reserves the built-in paths and installs the optional fallback override.
+    ///
+    /// Called by the build and both serve paths, before route validation, so a
+    /// late `OnServe` route is validated against the same reservations.
+    fn prepare_routes(&mut self) {
+        reserve_builtin_routes(&mut self.routes);
+        if self.public_fallback == Some(false) && self.routes.fallback_count() == 0 {
+            self.routes.fallback(public_fallback_disabled);
+        }
     }
 }
 
@@ -312,6 +403,14 @@ fn reserve_builtin_routes(routes: &mut RouteTable) {
     // `ferrobase_ui` mounts the dashboard under `/_`; embedder routes must not
     // shadow it (axum would panic while merging the UI router).
     routes.reserve("/_");
+}
+
+/// Fallback installed when [`ServerBuilder::public_fallback`] disables the
+/// `pb_public` catch-all.
+///
+/// Every method gets PocketBase's generic resource 404; no file is read.
+async fn public_fallback_disabled() -> crate::server::Response {
+    crate::server::Response::error(ApiError::not_found())
 }
 
 #[cfg(test)]

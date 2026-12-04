@@ -1,0 +1,5 @@
+error: unknown `#[hook]` argument `unknown`; expected module, tags, priority, default or build
+  --> tests/ui/unknown_argument.rs:13:70
+   |
+13 | #[ferrobase_hook_derive::hook(module = "audit", RecordCreateSuccess, unknown = "x")]
+   |                                                                      ^^^^^^^

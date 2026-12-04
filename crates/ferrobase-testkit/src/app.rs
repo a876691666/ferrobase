@@ -196,6 +196,9 @@ impl TestApp {
         if self.shutdown {
             return true;
         }
+        // A live `Weak<App>` inside the app blocks `Arc::get_mut`; the testkit
+        // is the only composition root that unwraps for teardown.
+        self.app.clear_self_handle();
         let Some(app) = Arc::get_mut(&mut self.app) else {
             return false;
         };
@@ -222,6 +225,7 @@ impl std::fmt::Debug for TestApp {
 }
 
 type HookSetup = Box<dyn FnOnce(&mut ferrobase_core::AppHooks)>;
+type AppSetup = Box<dyn FnOnce(&mut App)>;
 
 /// Builder for [`TestApp`].
 ///
@@ -232,6 +236,7 @@ pub struct TestAppBuilder {
     temp: TempDir,
     config: Config,
     hook_setup: Option<HookSetup>,
+    app_setup: Option<AppSetup>,
 }
 
 impl TestAppBuilder {
@@ -250,6 +255,7 @@ impl TestAppBuilder {
             temp,
             config,
             hook_setup: None,
+            app_setup: None,
         })
     }
 
@@ -284,6 +290,18 @@ impl TestAppBuilder {
         self
     }
 
+    /// Runs a setup step against the whole app before bootstrap.
+    ///
+    /// This is the entry point for declarative installation: `AppInstallExt`
+    /// needs `&mut App`, and a declaration that owns state needs the app's hook
+    /// registry, so a `&mut AppHooks` callback cannot express it. Runs after
+    /// [`Self::with_hook_setup`], so a scenario can mix both styles.
+    #[must_use]
+    pub fn with_app_setup(mut self, setup: impl FnOnce(&mut App) + 'static) -> Self {
+        self.app_setup = Some(Box::new(setup));
+        self
+    }
+
     /// Bootstraps the app and returns the guard.
     ///
     /// The lifecycle recorder (`on_bootstrap`/`on_terminate`) is always bound,
@@ -302,9 +320,17 @@ impl TestAppBuilder {
         if let Some(setup) = self.hook_setup {
             setup(app.hooks_mut());
         }
+        if let Some(setup) = self.app_setup {
+            setup(&mut app);
+        }
         app.bootstrap().await?;
+        // Mirror production: the router installs the self handle so hook events
+        // can carry a live `AppHandle`; tests that build the app directly (and
+        // never go through `TestApp::router`) get the same behaviour here.
+        let app = Arc::new(app);
+        app.install_self_handle(&app);
         Ok(TestApp {
-            app: Arc::new(app),
+            app,
             temp: self.temp,
             events,
             shutdown: false,

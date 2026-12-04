@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ferrobase_core::{App, Config, Error, ModelAction, ModelErrorEvent, ModelEvent};
+use ferrobase_core::{App, ChainEvent, Config, Error, ModelAction, ModelErrorEvent, ModelEvent};
 use serde_json::json;
 
 fn new_app(label: &str) -> App {
@@ -45,7 +45,8 @@ fn bind(
         let log = Arc::clone(&log);
         Box::pin(async move {
             log.lock().unwrap().push(seen);
-            Ok(())
+            // The model slots are chains: continue to the stage default.
+            event.next().await
         })
     });
 }

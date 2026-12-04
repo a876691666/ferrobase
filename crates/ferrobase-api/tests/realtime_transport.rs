@@ -12,6 +12,10 @@
 //! The size list mirrors the oracle audit: 3968, 4032, 4096, 8 KiB, 28 KiB,
 //! 32 KiB, 64 KiB, 128 KiB, 256 KiB and 12 MiB.
 
+mod common;
+
+use common::unique_dir;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,19 +31,6 @@ use tokio::net::{TcpListener, TcpStream};
 const GO_GENERIC_400: &str =
     r#"{"data":{},"message":"Something went wrong while processing your request.","status":400}"#;
 const GO_BOUNDARY: usize = 4096;
-
-fn unique_dir(label: &str) -> std::path::PathBuf {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ferrobase-realtime-transport-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ))
-}
 
 async fn test_router() -> Router {
     let dir = unique_dir("app");

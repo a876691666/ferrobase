@@ -20,10 +20,12 @@ The route most work travels. You have an idea and want it built.
    - **`/prototype`** to answer the question with throwaway code,
    - **`/handoff`** back what you learned, and reference it from the original idea thread.
 3. **Branch — is this a multi-session build?**
-   - **Yes** → **`/to-spec`** (turn the thread into a spec), then **`/to-tickets`** to split it into tracer-bullet tickets, each declaring its **blocking edges**. On a local tracker that's one file per ticket under `.scratch/<feature>/issues/`, worked blockers-first by hand; on a real tracker the edges become native blocking links, so any ticket whose blockers are done can be grabbed — kick off **`/implement`** per ticket, **clearing context between each one**.
+   - **Yes** → **`/to-spec`** (turn the thread into a spec), then **`/to-tickets`** to split it into tracer-bullet tickets, each declaring its **blocking edges**. On a local tracker that's one file per ticket under `.scratch/<feature>/issues/`, worked blockers-first by hand; on a real tracker the edges become native blocking links, so any ticket whose blockers are done can be grabbed — **clearing context between each one**.
+
+   Before the first `/implement`, run the **triage** in AGENTS.md §2.1: `node tools/agents/wave.mjs fanout <feature>` (or `npm run agents:fanout -- <feature>`) prints the item count and the largest disjoint group; record `- Fan-out: items=<n>, disjoint=<yes|no>, decision=<wave|serial>` on the board. Two or more ready, disjoint tickets become a wave (write `.scratch/<feature>/wave-plan.json`, run `node tools/agents/wave.mjs plan <feature>`, dispatch 2–5 lanes with `brief`) — that is mandatory, not a preference. Tickets that share one file are one ticket or serial — never two lanes. Lanes only work; the parent runs the gate after all of them report.
    - **No** → **`/implement`** right here, in the same context window.
 
-   Either way, **`/implement`** builds each issue by driving **`/tdd`** internally — one red-green slice at a time — then closes out by running **`/code-review`**, a two-axis review (Standards + Spec) of the diff, before committing. Reach for **`/tdd`** on its own when you just want to build a concrete behaviour test-first without a full spec, and **`/code-review`** on its own whenever you want to review a branch or PR against a fixed point.
+   Either way, **`/implement`** builds each issue by driving **`/tdd`** internally — one red-green slice at a time — then reports its evidence. Review, commit and the integration gate happen once in the parent after the whole wave lands (AGENTS.md §5). Reach for **`/tdd`** on its own when you just want to build a concrete behaviour test-first without a full spec, and **`/code-review`** on its own whenever you want to review a branch or PR against a fixed point.
 
 ### Context hygiene
 

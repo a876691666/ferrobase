@@ -1,14 +1,17 @@
 //! `/api/collections/{collection}/records` CRUD with PocketBase rules.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::body::to_bytes;
 use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use ferrobase_core::{App, RecordAction};
+use ferrobase_core::{
+    App, ModelAction, ModelValue, RecordAction, RecordRequestEvent, TransactionOutcome,
+    UploadDescriptor,
+};
 use ferrobase_db::LOCK_RETRY_MAX_ATTEMPTS;
 use ferrobase_dbx::{
     And, Builder, Expression, HashExp, Join, ListQuery, Query, RawExpr, SelectQuery, SqlExpr,
@@ -17,11 +20,14 @@ use ferrobase_dbx::{
 use ferrobase_filter::{
     FilterError, RelationConstraint, RelationJoin, quote_identifier as quote_order_identifier,
 };
-use ferrobase_record::{Record, RecordError};
+use ferrobase_record::{Actor, Record, RecordError, RequestContext};
 use ferrobase_schema::filter::{FilterAuth, FilterCompiler};
 #[cfg(test)]
 use ferrobase_schema::quote_identifier;
-use ferrobase_schema::{Collection, Field, FieldType, GeoPoint, find_single_column_unique_index};
+use ferrobase_schema::{
+    Collection, Field, FieldType, GeoPoint, OwnedRecordFilterResolver,
+    find_single_column_unique_index,
+};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Map, Value, json};
@@ -33,11 +39,17 @@ use crate::record_hooks;
 
 /// Go's `recordDelete` fallback message for a rejected/failed delete.
 const DELETE_FAILED_MESSAGE: &str = "Failed to delete record. Make sure that the record is not part of a required relation reference.";
+/// The after-error message a deferred save reports when the surrounding
+/// transaction rolled back instead of committing.
+const TRANSACTION_ROLLED_BACK: &str = "The surrounding transaction was rolled back.";
 /// `router.JSONPayloadKey`: the serialized json field of multipart bodies.
 const JSON_PAYLOAD_KEY: &str = "@jsonPayload";
-const DEFAULT_PER_PAGE: usize = 30;
-/// Go's `search.MaxPerPage`.
-const MAX_PER_PAGE: usize = 1000;
+/// Go's `search.DefaultPerPage` (`tools/search/provider.go:19`).
+const DEFAULT_PER_PAGE: usize = ferrobase_core::events::DEFAULT_PER_PAGE as usize;
+/// Go's `search.MaxPerPage` (`tools/search/provider.go:28`).
+const MAX_PER_PAGE: usize = ferrobase_core::events::MAX_PER_PAGE as usize;
+/// The 1-based page `search.Provider` starts from (`NewProvider`).
+const DEFAULT_PAGE: usize = ferrobase_core::events::DEFAULT_PAGE as usize;
 /// PocketBase's built-in superuser collection name.
 const SUPERUSERS_COLLECTION: &str = "_superusers";
 
@@ -128,7 +140,10 @@ pub(crate) fn record_fetch_db_error(error: ferrobase_db::Error) -> ApiError {
 ///
 /// Mirrors PocketBase's `core.RequestInfo` for the fields the filter resolver
 /// consumes: method, context, headers (snake_case normalized), the first value
-/// of every query param and the submitted body.
+/// of every query param and the submitted body. It also carries the
+/// framework-neutral [`ferrobase_core::RequestContext`] snapshot
+/// ([`RequestInfo::hook_request`]) so every event built from this request info
+/// exposes the same `e.Request` payload.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RequestInfo {
     pub(crate) method: Option<String>,
@@ -136,6 +151,9 @@ pub(crate) struct RequestInfo {
     pub(crate) headers: std::collections::BTreeMap<String, String>,
     pub(crate) query: std::collections::BTreeMap<String, String>,
     pub(crate) body: Option<Map<String, Value>>,
+    /// The HTTP request snapshot the request-level hook events carry
+    /// (PocketBase's `e.Request`).
+    pub(crate) hook_request: Option<Arc<ferrobase_core::RequestContext>>,
 }
 
 impl RequestInfo {
@@ -168,11 +186,17 @@ impl RequestInfo {
             headers,
             query,
             body: None,
+            hook_request: Some(Arc::new(crate::request_context::from_request(
+                request, None,
+            ))),
         }
     }
 
     /// Captures the mock `GET` request Go builds for subscription access
     /// checks (`realtimeCanAccessRecord`).
+    ///
+    /// There is no HTTP request behind it, so the hook payload has no request
+    /// context either.
     pub(crate) fn from_subscription(options: &ferrobase_realtime::SubscriptionOptions) -> Self {
         Self {
             method: Some("GET".to_owned()),
@@ -180,6 +204,7 @@ impl RequestInfo {
             headers: options.headers.clone(),
             query: options.query.clone(),
             body: None,
+            hook_request: None,
         }
     }
 
@@ -187,6 +212,17 @@ impl RequestInfo {
     #[must_use]
     pub(crate) fn with_body(mut self, body: Map<String, Value>) -> Self {
         self.body = Some(body);
+        self
+    }
+
+    /// Attaches the raw submitted bytes to the hook request snapshot so request
+    /// hooks can read them through `event.request().json::<T>()`
+    /// (PocketBase's `e.RequestInfo.Body`).
+    #[must_use]
+    pub(crate) fn with_hook_body(mut self, body: Vec<u8>) -> Self {
+        if let Some(request) = self.hook_request.as_ref() {
+            self.hook_request = Some(Arc::new(request.as_ref().clone().with_body(body)));
+        }
         self
     }
 
@@ -276,6 +312,77 @@ pub(crate) async fn item(
     }
 }
 
+/// Buffers a JSON/form body so the request hooks that run before the pipeline
+/// can read it (PocketBase's `e.RequestInfo()` binds the body lazily, and the
+/// hook runs while the body is still unread). Multipart bodies are left
+/// streamed here; the record endpoints parse them up front instead (see
+/// [`RecordReadBody`]) so `e.FindUploadedFiles(field)` works inside the hook.
+async fn buffer_hook_body(request: Request, collection: &Collection) -> (Request, Option<Vec<u8>>) {
+    if crate::request_body::is_multipart(&request) {
+        return (request, None);
+    }
+    let (parts, body) = request.into_parts();
+    let limit = crate::body_limit::collection_body_limit(collection);
+    match to_bytes(body, limit).await {
+        Ok(bytes) => {
+            let request = Request::from_parts(parts, axum::body::Body::from(bytes.clone()));
+            (request, Some(bytes.to_vec()))
+        }
+        Err(_) => (Request::from_parts(parts, axum::body::Body::empty()), None),
+    }
+}
+
+/// The record request body as the request-hook chain sees it.
+///
+/// PocketBase calls `e.RequestInfo()` — which binds and parses the body,
+/// multipart form included — **before** it triggers the record request hook
+/// (`apis/record_crud.go:253` for create, `:441` for update), so a handler can
+/// call `e.FindUploadedFiles(field)` on the request that triggered the hook.
+/// Ferrobase keeps JSON/form bodies streamed to the chain's terminal handler
+/// (`buffer_hook_body` already snapshots their bytes); a multipart body is
+/// parsed once up front so its staged uploads are part of the hook's request
+/// snapshot and the terminal handler reuses that same parse instead of reading
+/// the body a second time.
+enum RecordReadBody {
+    /// The chain's terminal handler still parses the body from this request.
+    Streamed(Request),
+    /// The multipart form was parsed before the hook so
+    /// `RequestContext::find_uploaded_files(field)` matches there.
+    Parsed(Map<String, Value>, Vec<UploadPart>),
+}
+
+/// Adds the staged multipart parts to the request snapshot the hook reads.
+///
+/// `RequestContext::find_uploaded_files(field)` keys the descriptors by the
+/// multipart field they were submitted under, exactly like PocketBase's
+/// `e.FindUploadedFiles(field)` reading `Request.MultipartForm.File[field]`.
+/// The body snapshot carries the same decoded payload the existing
+/// `buffer_hook_body` path stores, so a handler can still read
+/// `event.request().body_bytes()` after `e.Next()`.
+///
+/// The body snapshot is kept even when the form carried **no file part**:
+/// PocketBase's `e.RequestInfo()` binds the multipart form before the hook, so
+/// `e.RequestInfo().Body` (the text fields) is populated for a files-less
+/// multipart create/update too. Only the upload descriptor list stays empty in
+/// that case.
+fn attach_upload_snapshot(
+    mut request_info: RequestInfo,
+    raw: &Map<String, Value>,
+    uploads: &[UploadPart],
+) -> RequestInfo {
+    if let Some(request) = request_info.hook_request.as_ref() {
+        let mut request = request
+            .as_ref()
+            .clone()
+            .with_body(serde_json::to_vec(raw).unwrap_or_default());
+        if !uploads.is_empty() {
+            request = request.with_uploads(uploads.iter().map(hook_upload_descriptor).collect());
+        }
+        request_info.hook_request = Some(Arc::new(request));
+    }
+    request_info
+}
+
 async fn list(
     State(app): State<Arc<App>>,
     collection: Arc<Collection>,
@@ -285,8 +392,9 @@ async fn list(
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
     // PocketBase's `OnRecordsListRequest` stage: the collection and auth are
     // resolved, but no query parameter was parsed and no row was loaded. A
-    // handler error aborts the request with the generic 500 envelope.
-    if let Err(error) = record_hooks::trigger_request(
+    // handler error aborts the request with the generic 400 envelope; a handler
+    // that wrote a response skips the default logic.
+    let mut outcome = match record_hooks::trigger_request(
         &app,
         record_hooks::RequestAction::List,
         &collection,
@@ -296,7 +404,11 @@ async fn list(
     )
     .await
     {
-        return error.into_response();
+        Ok(outcome) => outcome,
+        Err(error) => return error.into_response(),
+    };
+    if let Some(response) = record_hooks::short_circuit(&mut outcome) {
+        return response;
     }
     if let Err(error) = require_rule(&collection, collection.list_rule.as_deref(), auth.as_ref()) {
         return error.into_response();
@@ -312,11 +424,16 @@ async fn list(
     };
     // Go's `search.Provider.Parse` uses `strconv.Atoi`: a non-numeric `page`
     // or `perPage` aborts the whole list request with the generic 400 envelope
-    // instead of silently falling back to the defaults.
-    let (page, per_page) = match parse_paging(&params) {
+    // instead of silently falling back to the defaults. The parsed values are
+    // kept raw for the hook event (`e.Page()`/`e.PerPage()` expose the provider
+    // value before `Exec` normalizes it) and normalized for the window the
+    // endpoint builds, exactly like `search.Provider.Exec`.
+    let (raw_page, raw_per_page) = match parse_paging(&params) {
         Ok(paging) => paging,
         Err(error) => return error.into_response(),
     };
+    let page = provider_page(raw_page.unwrap_or(DEFAULT_PAGE as i64));
+    let per_page = provider_per_page(raw_per_page.unwrap_or(DEFAULT_PER_PAGE as i64));
 
     // Go's `checkForSuperuserOnlyRuleFields`: client `?filter=`/`?sort=` may
     // not reference the superuser-only request macros.
@@ -390,7 +507,11 @@ async fn list(
 
     // Sorting is resolved before the WHERE clause because Go's field resolver
     // appends the joined collections' `listRule`s to the same query that
-    // carries the sort joins (`RecordFieldResolver.UpdateQuery`).
+    // carries the sort joins (`RecordFieldResolver.UpdateQuery`). The
+    // sort-less clauses are kept so a handler-set sort can rebuild the joins
+    // and constraints it replaces.
+    let list_query_hook_active = !app.hooks().on_records_list_query.is_empty();
+    let pre_sort_clauses = list_query_hook_active.then(|| clauses.clone());
     let sort_param = param(&params, "sort").map(String::as_str);
     let sort = match client_sort(
         &collection,
@@ -420,127 +541,289 @@ async fn list(
     let expand_spec = param(&params, "expand").cloned();
     let fields_spec = param(&params, "fields").cloned();
     let offset = (page - 1).saturating_mul(per_page);
-    let query = list_statement(&collection, &sort, filter_expr, per_page, offset);
-
-    let (select_sql, page_values) = match query.to_sql() {
-        Ok(expression) => {
-            let values = dbx_bind_values(&expression);
-            (expression.sql, values)
+    // PocketBase's `OnRecordsListQuery` stage: the page query was built and is
+    // about to run (the count statement is rendered from the same query inside
+    // the default, so the hook fires exactly once). The hook path hands over the
+    // real `SelectQuery` handle and the owned field resolver and makes the
+    // page/count read the chain's terminal element: a handler's `next()`
+    // executes it with the query the handler left, a handler that returns
+    // without `next()` skips it and the request answers the un-written `200 OK`.
+    // A handler error aborts the list request with the generic 400.
+    let read = if list_query_hook_active {
+        let mut query = SelectQuery::select_all_from(collection.name.clone())
+            .with_distinct(!sort.joins.is_empty())
+            .joins(sort.dbx_joins())
+            .order_by_terms(sort.order_by.iter().cloned())
+            .limit(per_page)
+            .offset(offset);
+        if let Some(filter) = filter_expr {
+            query = query.where_(filter);
         }
-        Err(error) => {
-            tracing::warn!(%error, "list select build failed");
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
-        }
-    };
-    // Go's provider counts `COUNT(DISTINCT table.id)`; this keeps `totalItems`
-    // stable when a multi-value relation sort duplicates rows. The sort joins
-    // are included because a sort-path `listRule` constraint in the filter
-    // references their aliases (Go's count query is a clone of the data query
-    // before pagination, so it carries the same joins).
-    let (count_sql, count_values) = match query.to_count_sql() {
-        Ok(expression) => {
-            let values = dbx_bind_values(&expression);
-            (expression.sql, values)
-        }
-        Err(error) => {
-            tracing::warn!(%error, "list count build failed");
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
-        }
-    };
-
-    let collection_for_query = Arc::clone(&collection);
-    let result = app
-        .db()
-        .with_conn_retry(move |conn| {
-            let total: i64 = if skip_total {
-                -1
-            } else {
-                conn.query_row(&count_sql, params_from_iter(count_values.iter()), |row| {
-                    row.get(0)
-                })?
-            };
-            let items = query_records(conn, &select_sql, &page_values, &collection_for_query)?;
-            Ok((total, items))
-        })
-        .await;
-
-    match result {
-        Ok((total, items)) => {
-            let (total_items, total_pages) = if total < 0 {
-                (-1_i64, -1_i64)
-            } else {
-                let total = total as u64;
-                (total as i64, total.div_ceil(per_page as u64) as i64)
-            };
-            let mut items: Vec<Map<String, Value>> = items
-                .into_iter()
-                .map(|record| record.to_api_map())
-                .collect();
-            for item in &mut items {
-                item.insert("collectionId".to_owned(), json!(collection.id));
-                item.insert("collectionName".to_owned(), json!(collection.name));
-            }
-            if let Some(spec) = expand_spec.as_deref() {
-                expand_record_batch(
-                    &app,
+        // Rendering before the hook lets the default read compare what the
+        // handler left with what the endpoint built. The full SQL decides the
+        // legacy `set_sort` precedence; the `LIMIT`/`OFFSET` pair decides
+        // whether the handler wrote the page window itself (see the default
+        // read below).
+        let before_hook = query.to_sql().ok();
+        let before_limit = query.limit_value();
+        let before_offset = query.offset_value();
+        // One-shot result slot: `None` means the handler stopped the chain
+        // before `next()`, so neither statement ran.
+        let slot: Arc<Mutex<Option<Result<ListQueryRead, ApiError>>>> = Arc::new(Mutex::new(None));
+        let default_slot = Arc::clone(&slot);
+        let default_app = Arc::clone(&app);
+        let default_collection = Arc::clone(&collection);
+        let default_pre_sort_clauses = pre_sort_clauses;
+        let triggered = record_hooks::trigger_list_query(
+            &app,
+            record_hooks::RecordsListQueryHookInput {
+                collection: collection.as_ref(),
+                query,
+                resolver: list_query_resolver(
                     &collection,
-                    &mut items,
-                    spec,
+                    &collections,
                     auth.as_ref(),
-                    Some(&request_info),
-                )
-                .await;
-            }
-            // Apply the hidden-field/emailVisibility rules before `fields`
-            // picking so a hidden field can never be requested back into the
-            // response.
-            let mut items = crate::record_visibility::visible_records(
-                &app,
-                &collection,
-                &items,
-                auth.as_ref(),
-                Some(&request_info),
-            )
-            .await;
-            if let Some(spec) = fields_spec.as_deref() {
-                for item in &mut items {
-                    match pick_fields(&Value::Object(item.clone()), spec) {
-                        Ok(Value::Object(picked)) => *item = picked,
-                        Ok(_) | Err(_) => {
-                            return ApiError::bad_request(
-                                "Something went wrong while processing your request.",
-                            )
-                            .into_response();
+                    &request_info,
+                ),
+                page: raw_page,
+                per_page: raw_per_page,
+                skip_total,
+                actor: record_hooks::actor_from_auth(auth.as_ref()),
+                context: record_hooks::request_context(auth.as_ref(), Some(&request_info)),
+                hook_request: request_info.hook_request.clone(),
+            },
+            move |event| {
+                let slot = Arc::clone(&default_slot);
+                let app = Arc::clone(&default_app);
+                let collection = Arc::clone(&default_collection);
+                let pre_sort_clauses = default_pre_sort_clauses;
+                Box::pin(async move {
+                    // The default read takes the event's provider view at
+                    // `next()` time, so a post-`next()` handler mutation cannot
+                    // change the page or its total (PocketBase's ordering).
+                    let changes = record_hooks::ListQueryHookResult::take_from(event);
+                    let mut query = changes.query;
+                    // PocketBase's `search.Provider.Exec` normalizes the paging
+                    // view once, right before turning it into LIMIT/OFFSET
+                    // (`tools/search/provider.go:297-350`): `page <= 0` -> 1,
+                    // `perPage <= 0` -> 30, `perPage > 1000` -> 1000.
+                    let (page, per_page) = (
+                        provider_page(changes.page),
+                        provider_per_page(changes.per_page),
+                    );
+                    // A handler may write the page window itself through
+                    // `query_mut()` (a Ferrobase extension: PocketBase's event
+                    // exposes only the provider). A changed LIMIT/OFFSET wins
+                    // over `page`/`per_page`; any other handle mutation (a
+                    // WHERE term, an ORDER BY) keeps the provider view.
+                    let handle_paging_changed = query.limit_value() != before_limit
+                        || query.offset_value() != before_offset;
+                    // The full statement decides the legacy `set_sort`
+                    // precedence: a handler that already wrote the ordering on
+                    // the handle (or anything else) keeps it.
+                    let handle_changed = query.to_sql().ok() != before_hook;
+                    let legacy_sort = changes.sort.as_deref().filter(|_| !handle_changed);
+                    let (page, per_page) = if let Some(sort_value) = legacy_sort {
+                        // Rebuild the statement so the resolver joins and
+                        // joined-collection `listRule` constraints the
+                        // handler-set sort needs replace the request's, exactly
+                        // like the previous approximation of `e.Query.OrderBy`.
+                        let sort = match parse_hook_sort(&app, &collection, sort_value) {
+                            Ok(sort) => sort,
+                            Err(error) => {
+                                *slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(Err(error));
+                                return Ok(());
+                            }
+                        };
+                        let mut clauses = pre_sort_clauses.unwrap_or_default();
+                        for constraint in &sort.constraints {
+                            clauses.push(RawExpr::new(
+                                format!("({})", constraint.sql),
+                                constraint.params.clone(),
+                            ));
                         }
-                    }
+                        if let Some(condition) = changes.condition {
+                            clauses.push(condition);
+                        }
+                        let filter_expr = match combine_filter_clauses(clauses) {
+                            Ok(filter_expr) => filter_expr,
+                            Err(error) => {
+                                tracing::warn!(%error, "list hook filter build failed");
+                                *slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(Err(ApiError::internal(
+                                        "Something went wrong while processing your request.",
+                                    )));
+                                return Ok(());
+                            }
+                        };
+                        let mut rebuilt = SelectQuery::select_all_from(collection.name.clone())
+                            .with_distinct(!sort.joins.is_empty())
+                            .joins(sort.dbx_joins())
+                            .order_by_terms(sort.order_by.iter().cloned())
+                            .limit(per_page)
+                            .offset((page - 1).saturating_mul(per_page));
+                        if let Some(filter) = filter_expr {
+                            rebuilt = rebuilt.where_(filter);
+                        }
+                        query = rebuilt;
+                        (page, per_page)
+                    } else {
+                        // A legacy condition still narrows the query.
+                        if let Some(condition) = changes.condition {
+                            query = query.and_where(condition);
+                        }
+                        if handle_paging_changed {
+                            // The handler wrote LIMIT/OFFSET: execute that
+                            // window as-is and report the page/perPage it
+                            // encodes (Ferrobase's documented extension).
+                            let (page, per_page) = handle_paging(&query, per_page);
+                            query = query
+                                .limit(per_page)
+                                .offset((page - 1).saturating_mul(per_page));
+                            (page, per_page)
+                        } else {
+                            // The provider view drives the window, exactly like
+                            // `modelsQuery.Limit(perPage).Offset(perPage*(page-1))`
+                            // in `search.Provider.Exec`.
+                            let offset = (page - 1).saturating_mul(per_page);
+                            query = query.limit(per_page).offset(offset);
+                            (page, per_page)
+                        }
+                    };
+                    let outcome = match render_list_statements(&query) {
+                        Ok(statements) => {
+                            read_list_page(
+                                &app,
+                                &collection,
+                                statements,
+                                changes.skip_total,
+                                page,
+                                per_page,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    *slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+                    Ok(())
+                })
+            },
+        )
+        .await;
+        if let Err(error) = triggered {
+            return error.into_response();
+        }
+        match slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            // A handler returned without `e.Next()`: no statement ran.
+            None => return record_hooks::default_skipped_response(),
+            Some(outcome) => outcome,
+        }
+    } else {
+        let query = list_statement(&collection, &sort, filter_expr, per_page, offset);
+        match render_list_statements(&query) {
+            Ok(statements) => {
+                read_list_page(&app, &collection, statements, skip_total, page, per_page).await
+            }
+            Err(error) => return error.into_response(),
+        }
+    };
+    let read = match read {
+        Ok(read) => read,
+        Err(error) => return error.into_response(),
+    };
+    let (page, per_page) = (read.page, read.per_page);
+    let total = read.total;
+    let (total_items, total_pages) = if total < 0 {
+        (-1_i64, -1_i64)
+    } else {
+        let total = total as u64;
+        (total as i64, total.div_ceil(per_page as u64) as i64)
+    };
+    let mut items: Vec<Map<String, Value>> = read
+        .items
+        .into_iter()
+        .map(|record| record.to_api_map())
+        .collect();
+    for item in &mut items {
+        item.insert("collectionId".to_owned(), json!(collection.id));
+        item.insert("collectionName".to_owned(), json!(collection.name));
+    }
+    if let Some(spec) = expand_spec.as_deref() {
+        expand_record_batch(
+            &app,
+            &collection,
+            &mut items,
+            spec,
+            auth.as_ref(),
+            Some(&request_info),
+        )
+        .await;
+    }
+    // Apply the hidden-field/emailVisibility rules before `fields`
+    // picking so a hidden field can never be requested back into the
+    // response.
+    let mut items = crate::record_visibility::visible_records(
+        &app,
+        &collection,
+        &items,
+        auth.as_ref(),
+        Some(&request_info),
+    )
+    .await;
+    if let Some(spec) = fields_spec.as_deref() {
+        for item in &mut items {
+            match pick_fields(&Value::Object(item.clone()), spec) {
+                Ok(Value::Object(picked)) => *item = picked,
+                Ok(_) | Err(_) => {
+                    return ApiError::bad_request(
+                        "Something went wrong while processing your request.",
+                    )
+                    .into_response();
                 }
             }
-            Json(json!({
-                "page": page,
-                "perPage": per_page,
-                "totalItems": total_items,
-                "totalPages": total_pages,
-                "items": items,
-            }))
-            .into_response()
-        }
-        Err(error) => {
-            tracing::warn!(%error, "list records failed");
-            // Go's list handler wraps the provider error with
-            // `e.BadRequestError("", err)`: a query-timeout cancellation and
-            // the phantom-cache collection's missing table are both 400 with
-            // the generic message (the raw error goes to the log).
-            if error.is_query_timeout() || error.is_missing_table() {
-                return ApiError::bad_request(GENERIC_BAD_REQUEST)
-                    .with_raw_data(json!(error.to_string()))
-                    .into_response();
-            }
-            ApiError::internal("Something went wrong while processing your request.")
-                .into_response()
         }
     }
+    // PocketBase's `OnRecordEnrich` stage for a list response: one
+    // event per serialized record, after expand/visibility/fields. The
+    // handler may add or rewrite fields; the mutation is visible in the
+    // response only.
+    if !app.hooks().on_record_enrich.is_empty() {
+        let enrich_actor = record_hooks::actor_from_auth(auth.as_ref());
+        let enrich_context = record_hooks::request_context(auth.as_ref(), Some(&request_info));
+        for item in &mut items {
+            if let Err(error) = record_hooks::trigger_enrich(
+                &app,
+                &collection,
+                item,
+                enrich_actor.clone(),
+                enrich_context.clone(),
+                record_hooks::ENRICH_RECORDS_ERROR,
+            )
+            .await
+            {
+                return error.into_response();
+            }
+        }
+    }
+    Json(json!({
+        "page": page,
+        "perPage": per_page,
+        "totalItems": total_items,
+        "totalPages": total_pages,
+        "items": items,
+    }))
+    .into_response()
 }
 
 async fn view(
@@ -553,8 +836,9 @@ async fn view(
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
     // PocketBase's `OnRecordViewRequest` stage: the collection and auth are
     // resolved, but the row has not been loaded. The event carries the target
-    // id; a handler error aborts with the generic 500 envelope.
-    if let Err(error) = record_hooks::trigger_request(
+    // id; a handler error aborts with the generic 400 envelope, a stored
+    // response skips the row load and serialization.
+    let mut outcome = match record_hooks::trigger_request(
         &app,
         record_hooks::RequestAction::View,
         &collection,
@@ -564,7 +848,11 @@ async fn view(
     )
     .await
     {
-        return error.into_response();
+        Ok(outcome) => outcome,
+        Err(error) => return error.into_response(),
+    };
+    if let Some(response) = record_hooks::short_circuit(&mut outcome) {
+        return response;
     }
     if collection.view_rule.is_none() && !is_superuser(auth.as_ref()) {
         return only_superusers().into_response();
@@ -587,32 +875,72 @@ async fn view(
             Err(error) => return ApiError::bad_request(error).into_response(),
         }
     };
-    // `SelectQuery` owns the point-read shape (`SELECT * FROM "table" WHERE
-    // "id" = ?1` plus the optional view-rule fragment); values stay bound.
-    let statement = match record_select_statement(
-        &collection,
-        &id,
-        Some((rule_sql.as_str(), rule_params.as_slice())),
-    ) {
-        Ok(statement) => statement,
-        Err(error) => {
-            tracing::warn!(%error, "view record query build failed");
-            return ApiError::internal("Something went wrong while processing your request.")
-                .into_response();
+    // PocketBase's `OnRecordViewQuery` stage: the view rule was resolved and
+    // the point-read query is about to run. The endpoint hands the handler the
+    // real `SelectQuery` (id predicate + rule + LIMIT 1) and its field
+    // resolver, and makes the read the chain's terminal element
+    // (`point_read_with_query_hook`): `next()` executes it with the query the
+    // handler left, while a handler that returns without `next()` skips the
+    // read and the request answers the un-written `200 OK`. The rule is part of
+    // that query, so a handler can narrow the read but cannot escape the rule
+    // scope. A handler error follows `recordFetchError`, i.e. it is reported as
+    // the normal 404 and not as a 500.
+    let point_read = if app.hooks().on_record_view_query.is_empty() {
+        None
+    } else {
+        match point_read_with_query_hook(
+            &app,
+            &collection,
+            &id,
+            Some((rule_sql.as_str(), rule_params.as_slice())),
+            record_hooks::QueryAction::View,
+            auth.as_ref(),
+            Some(&request_info),
+        )
+        .await
+        {
+            // A handler returned without `e.Next()`: the read never ran.
+            Ok(None) => return record_hooks::default_skipped_response(),
+            Ok(Some(record)) => Some(record),
+            Err(error) => return error.into_response(),
         }
     };
-    let collection_for_query = Arc::clone(&collection);
-    let result = app
-        .db()
-        .with_conn_retry(move |conn| {
-            query_one(
-                conn,
-                &statement.sql,
-                &dbx_bind_values(&statement),
-                &collection_for_query,
-            )
-        })
-        .await;
+    let result: Result<Option<Record>, ApiError> = match point_read {
+        // The chained default already executed the point read.
+        Some(record) => Ok(record),
+        None => {
+            // No handler bound: the original point-read builder renders the
+            // exact statement a no-hook request renders.
+            let statement = match record_select_statement_with_condition(
+                &collection,
+                &id,
+                Some((rule_sql.as_str(), rule_params.as_slice())),
+                None,
+                None,
+            ) {
+                Ok(statement) => statement,
+                Err(error) => {
+                    tracing::warn!(%error, "view record query build failed");
+                    return ApiError::internal(
+                        "Something went wrong while processing your request.",
+                    )
+                    .into_response();
+                }
+            };
+            let collection_for_query = Arc::clone(&collection);
+            app.db()
+                .with_conn_retry(move |conn| {
+                    query_one(
+                        conn,
+                        &statement.sql,
+                        &dbx_bind_values(&statement),
+                        &collection_for_query,
+                    )
+                })
+                .await
+                .map_err(record_fetch_db_error)
+        }
+    };
 
     match result {
         Ok(Some(record)) => {
@@ -649,12 +977,26 @@ async fn view(
                     }
                 }
             }
+            // PocketBase's `OnRecordEnrich` stage for a view response.
+            if !app.hooks().on_record_enrich.is_empty()
+                && let Err(error) = record_hooks::trigger_enrich(
+                    &app,
+                    &collection,
+                    &mut record,
+                    record_hooks::actor_from_auth(auth.as_ref()),
+                    record_hooks::request_context(auth.as_ref(), Some(&request_info)),
+                    record_hooks::ENRICH_RECORD_ERROR,
+                )
+                .await
+            {
+                return error.into_response();
+            }
             Json(Value::Object(record)).into_response()
         }
         Ok(None) => ApiError::not_found_row().into_response(),
         Err(error) => {
-            tracing::warn!(%error, "view record failed");
-            record_fetch_db_error(error).into_response()
+            tracing::warn!(?error, "view record failed");
+            error.into_response()
         }
     }
 }
@@ -670,31 +1012,550 @@ async fn create(
     }
     let auth = auth_context(&request);
     let expand_spec = query_param(&request, "expand");
-    let superuser = is_superuser(auth.as_ref());
-    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
-    // PocketBase's `OnRecordCreateRequest` stage: collection and auth are
-    // resolved, but the body has not been parsed and no row exists. A handler
-    // error aborts before parsing or writing with the generic 500 envelope.
-    if let Err(error) = record_hooks::trigger_request(
+    let (request, hook_body) = buffer_hook_body(request, &collection).await;
+    let request_info = match hook_body {
+        Some(body) => {
+            RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT).with_hook_body(body)
+        }
+        None => RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT),
+    };
+    // PocketBase binds `e.RequestInfo()` (multipart form included) before it
+    // triggers `OnRecordCreateRequest` (`apis/record_crud.go:253`), so the
+    // request snapshot the hook reads already carries the staged uploads.
+    let (request_info, body) = if crate::request_body::is_multipart(&request) {
+        match read_record_body(request, &collection).await {
+            Ok((raw, uploads)) => (
+                attach_upload_snapshot(request_info, &raw, &uploads),
+                RecordReadBody::Parsed(raw, uploads),
+            ),
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        (request_info, RecordReadBody::Streamed(request))
+    };
+    // PocketBase's `OnRecordCreateRequest` stage wraps the whole create pipeline
+    // (`apis/record_crud.go:374`): a handler that calls `e.Next()` runs it, one
+    // that returns without it answers the un-written empty `200` and nothing is
+    // parsed, validated or written.
+    let event = record_hooks::request_event(
         &app,
-        record_hooks::RequestAction::Create,
         &collection,
-        || Some(Record::new(Arc::clone(&collection))),
+        Some(Record::new(Arc::clone(&collection))),
         auth.as_ref(),
         Some(&request_info),
+    );
+    let default_app = Arc::clone(&app);
+    record_hooks::trigger_request_chain(
+        &app,
+        record_hooks::RequestAction::Create,
+        event,
+        move |event| {
+            Box::pin(async move {
+                let response = create_default(
+                    event,
+                    default_app,
+                    collection,
+                    body,
+                    auth,
+                    expand_spec,
+                    request_info,
+                )
+                .await;
+                event.set_response(response);
+                Ok(())
+            })
+        },
     )
     .await
-    {
-        return error.into_response();
+}
+
+/// The state PocketBase's `OnModelCreate` default body owns for an HTTP record
+/// create (see [`create_default`]).
+///
+/// The model chain's terminal default must be `'static`, so the prepared values
+/// live here and the storage map travels on an `Arc<Mutex<Option<_>>>` slot
+/// while a nested chain (validate/execute) runs.
+struct CreateState {
+    app: Arc<App>,
+    collection: Arc<Collection>,
+    raw: Map<String, Value>,
+    uploads: Vec<UploadPart>,
+    data: Map<String, Value>,
+    submitted_id: Option<String>,
+    superuser: bool,
+    auth: Option<AuthContext>,
+    request_info: RequestInfo,
+    auth_form: AuthPasswordForm,
+    passwords: PasswordHashes,
+    submitted_passwords: std::collections::BTreeSet<String>,
+    record_id: String,
+    actor: Option<Actor>,
+    context: RequestContext,
+    hook_record: Option<Record>,
+    error_record: Option<Record>,
+    error_hooks_fired: Arc<AtomicBool>,
+    /// Files staged by the successful upload pass (cleaned up on later errors).
+    saved_files: Vec<(String, String)>,
+    /// Field errors the upload pass collected; merged into the schema pass.
+    upload_errors: Vec<ferrobase_schema::ValidationError>,
+    /// The row the INSERT returned, once the execute stage wrote it.
+    written: Option<Map<String, Value>>,
+    /// The record the execute-stage chain carried last, used for the response
+    /// when a handler stopped the chain.
+    event_record: Option<Record>,
+}
+
+impl CreateState {
+    /// Applies a model event's record to the storage map the SQL is built from.
+    fn apply_model_record(&mut self, record: &Record) {
+        record_hooks::apply_hook_record(&self.collection, &mut self.data, record);
     }
+
+    /// Hydrates the record the current storage map represents.
+    fn chain_record(&self) -> Option<Record> {
+        record_hooks::submitted_record(&self.collection, &self.data)
+    }
+
+    /// PocketBase's one-off `OnModelCreate` default body.
+    ///
+    /// Runs inside the handler's `event.next()` (`core/db.go:262-336`): the
+    /// uploads, the create rule, the `OnModelValidate` chain, the
+    /// `OnModelCreateExecute` chain and the INSERT. Every failure returns to
+    /// `next().await?` and the caller maps it back to the pipeline's
+    /// [`ApiError`].
+    async fn run_save(mut self) -> Result<ModelSaveOutcome, ApiError> {
+        let app = self.app.as_ref();
+        let outcome = Box::pin(apply_uploads(
+            app,
+            UploadContext {
+                collection: &self.collection,
+                record_id: &self.record_id,
+                raw: &self.raw,
+                data: &mut self.data,
+                uploads: std::mem::take(&mut self.uploads),
+                existing_files: &[],
+                failure_message: "Failed to create record.",
+                new_record: true,
+            },
+        ))
+        .await?;
+        let saved_files = outcome.saved;
+        // Go's `recordCreate` checks the request and record data against the
+        // create rule right after the form is loaded (before `created`/`updated`
+        // are set) and before the record is inserted.
+        if let Err(error) = Box::pin(ensure_create_rule(
+            app,
+            &self.collection,
+            &self.data,
+            self.submitted_id.as_deref(),
+            self.auth.as_ref(),
+            Some(&self.request_info),
+        ))
+        .await
+        {
+            cleanup_failed_create(app, &self.collection, &self.record_id, &saved_files).await;
+            return Err(error);
+        }
+        // `RecordUpsert.Submit` validates the special password fields before the
+        // record fields (create requires both `password` and `passwordConfirm`).
+        let password_form_errors = auth_password_form_errors(
+            &self.collection,
+            &self.auth_form,
+            true,
+            self.superuser,
+            None,
+            &self.data,
+            None,
+        );
+        if !password_form_errors.is_empty() {
+            cleanup_failed_create(app, &self.collection, &self.record_id, &saved_files).await;
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Failed to create record.",
+                Value::Object(password_form_errors),
+            ));
+        }
+        force_superuser_verified(&self.collection, &mut self.data);
+        sync_create_hook_record(&mut self.hook_record, &self.data, "verified");
+        populate_autodate_values(&self.collection, &mut self.data, true);
+        for field in &self.collection.fields {
+            if field.field_type == FieldType::Autodate {
+                sync_create_hook_record(&mut self.hook_record, &self.data, &field.name);
+            }
+        }
+        self.saved_files = saved_files;
+        self.upload_errors = outcome.errors;
+        self = Box::pin(run_create_validate(self)).await?;
+        self = Box::pin(run_create_execute(self)).await?;
+        match self.written {
+            Some(row) => Ok(ModelSaveOutcome::Written(row)),
+            None => Ok(ModelSaveOutcome::Skipped(
+                self.event_record
+                    .expect("the execute chain carries the model record"),
+            )),
+        }
+    }
+}
+
+/// Runs PocketBase's `OnModelValidate` chain for an HTTP create.
+async fn run_create_validate(state: CreateState) -> Result<CreateState, ApiError> {
+    let Some(record) = state.chain_record() else {
+        return Ok(state);
+    };
+    let app = Arc::clone(&state.app);
+    let failure = record_hooks::model_chain_failure();
+    let cell = Arc::new(Mutex::new(Some(state)));
+    let terminal_cell = Arc::clone(&cell);
+    let terminal_failure = Arc::clone(&failure);
+    let run = Box::pin(record_hooks::trigger_model_validate_chain(
+        app.as_ref(),
+        RecordAction::Create,
+        record,
+        Arc::clone(&failure),
+        move |event| {
+            let cell = Arc::clone(&terminal_cell);
+            let failure = Arc::clone(&terminal_failure);
+            let snapshot = event.model.as_record().cloned();
+            Box::pin(async move {
+                let mut state = take_chain_state(&cell);
+                if let Some(record) = snapshot.as_ref() {
+                    state.apply_model_record(record);
+                }
+                let result = Box::pin(run_create_validation(&mut state)).await;
+                // PocketBase shares the `*core.Record` between the record and
+                // model events, so the repair the record validate chain made is
+                // on `event.model` once the stage body returns. A handler that
+                // called `next()` reads the repaired values; one that did not
+                // (the default body never ran) keeps the submitted snapshot.
+                if result.is_ok() {
+                    record_hooks::sync_model_event_record(event, state.chain_record());
+                }
+                put_chain_state(&cell, state);
+                store_stage_result(&failure, result)
+            })
+        },
+    ))
+    .await?;
+    let mut state = take_chain_state(&cell);
+    if let Some(error) = take_chain_failure(&failure) {
+        cleanup_failed_create(
+            state.app.as_ref(),
+            &state.collection,
+            &state.record_id,
+            &state.saved_files,
+        )
+        .await;
+        return Err(error);
+    }
+    // When the chain ran, its terminal already applied the handler's model and
+    // the `OnRecordValidate` mutation to the storage map; re-applying the
+    // terminal's snapshot would clobber that pass. When a handler stopped the
+    // chain, the final model is all the later stages must see.
+    if !run.ran_default {
+        state.apply_model_record(&run.record);
+    }
+    state.event_record = Some(run.record);
+    Ok(state)
+}
+
+/// The `OnRecordValidate` + schema validation pass of an HTTP create.
+async fn run_create_validation(state: &mut CreateState) -> Result<(), ApiError> {
+    let saved_files = state.saved_files.clone();
+    let app = Arc::clone(&state.app);
+    let collection = Arc::clone(&state.collection);
+    // PocketBase's `OnModelValidate` stage: fires immediately before the
+    // schema/storage validation pass. A hook error aborts before validation and
+    // before the row is written (staged uploads are cleaned up first).
+    if let Some(record) = record_hooks::submitted_record(&collection, &state.data)
+        && record_hooks::has_validate_hook(app.as_ref())
+    {
+        // PocketBase's `OnRecordValidate` stage: immediately after
+        // `OnModelValidate` and before the schema validation pass. The hook
+        // sees the bcrypt hash; `restore_password_plaintext` below only
+        // affects the schema checks. A handler mutation (for example
+        // repairing a field) is applied to the values that are validated
+        // and written.
+        let record = record_hooks::trigger_validate(
+            app.as_ref(),
+            RecordAction::Create,
+            &collection,
+            record,
+            state.actor.clone(),
+            state.context.clone(),
+        )
+        .await?;
+        record_hooks::apply_hook_record(&collection, &mut state.data, &record);
+    }
+    // The validate hook payload carries the bcrypt hash computed before the
+    // hooks; the schema pass below still sees the plain value so Go's
+    // min/max/bcrypt field errors stay readable.
+    restore_password_plaintext(&mut state.data, &state.passwords);
+    let mut errors = collection
+        .validate_record_values(&state.data)
+        .err()
+        .unwrap_or_default();
+    errors.extend(validate_storage_constraints(app.as_ref(), &collection, &state.data, None).await);
+    if !state.upload_errors.is_empty() {
+        errors = combine_upload_errors(std::mem::take(&mut state.upload_errors), Some(errors));
+    }
+    if !errors.is_empty() {
+        cleanup_failed_create(app.as_ref(), &collection, &state.record_id, &saved_files).await;
+        return Err(validation_errors(errors, "Failed to create record."));
+    }
+    // Apply the hash the hooks already saw; a hash error must abort before the
+    // write so a plain-text password can never be persisted.
+    if let Err(error) = hash_password_fields_before_write(
+        &collection,
+        &mut state.data,
+        &state.submitted_passwords,
+        &state.passwords.hashes,
+        "Failed to create record.",
+    ) {
+        cleanup_failed_create(app.as_ref(), &collection, &state.record_id, &saved_files).await;
+        return Err(error);
+    }
+    state.saved_files = saved_files;
+    Ok(())
+}
+
+/// Runs PocketBase's `OnModelCreateExecute` chain and the INSERT inside the
+/// write transaction (`core/db.go:283-336`).
+async fn run_create_execute(state: CreateState) -> Result<CreateState, ApiError> {
+    let app: App = state.app.as_ref().clone();
+    let collection = Arc::clone(&state.collection);
+    let cleanup_collection = Arc::clone(&collection);
+    let fired = Arc::clone(&state.error_hooks_fired);
+    let error_record = state.error_record.clone();
+    let actor = state.actor.clone();
+    let context = state.context.clone();
+    let cell = Arc::new(Mutex::new(Some(state)));
+    let transaction_cell = Arc::clone(&cell);
+    let written = Box::pin(app.transaction_scoped(
+        move |tx_app| {
+            let cell = Arc::clone(&transaction_cell);
+            let fired = Arc::clone(&fired);
+            let error_record = error_record.clone();
+            let actor = actor.clone();
+            let context = context.clone();
+            let collection = collection.clone();
+            async move {
+                let result: Result<(), ApiError> = async {
+                    let state = take_chain_state(&cell);
+                    let Some(record) = state.chain_record() else {
+                        let mut state = state;
+                        let inserted = insert_create_row(&mut state, tx_app.as_ref()).await;
+                        put_chain_state(&cell, state);
+                        return inserted;
+                    };
+                    put_chain_state(&cell, state);
+                    let failure = record_hooks::model_chain_failure();
+                    let execute_app = tx_app.as_ref().clone();
+                    let run = Box::pin(record_hooks::trigger_model_execute_chain(
+                        tx_app.as_ref(),
+                        RecordAction::Create,
+                        record,
+                        Arc::clone(&failure),
+                        {
+                            let cell = Arc::clone(&cell);
+                            let failure = Arc::clone(&failure);
+                            move |event| {
+                                let cell = Arc::clone(&cell);
+                                let failure = Arc::clone(&failure);
+                                let execute_app = execute_app.clone();
+                                let snapshot = event.model.as_record().cloned();
+                                Box::pin(async move {
+                                    let mut state = take_chain_state(&cell);
+                                    if let Some(record) = snapshot.as_ref() {
+                                        state.apply_model_record(record);
+                                    }
+                                    let result = Box::pin(run_create_execute_stage(
+                                        &mut state,
+                                        &execute_app,
+                                    ))
+                                    .await;
+                                    put_chain_state(&cell, state);
+                                    store_stage_result(&failure, result)
+                                })
+                            }
+                        },
+                    ))
+                    .await?;
+                    if let Some(error) = take_chain_failure(&failure) {
+                        return Err(error);
+                    }
+                    let mut state = take_chain_state(&cell);
+                    // The execute terminal already applied the handler's
+                    // model and the `OnRecordExecute` mutation to the storage
+                    // map the SQL consumed; the success/response record is
+                    // the value that write produced.
+                    state.event_record = state.chain_record().or(Some(run.record));
+                    put_chain_state(&cell, state);
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = &result {
+                    Box::pin(fire_write_error_hooks(
+                        tx_app.as_ref(),
+                        RecordAction::Create,
+                        &collection,
+                        error_record,
+                        actor,
+                        context,
+                        error,
+                    ))
+                    .await;
+                    fired.store(true, Ordering::SeqCst);
+                }
+                result
+            }
+        },
+        |error| scoped_write_error("Failed to create record.", error),
+    ))
+    .await;
+    let state = take_chain_state(&cell);
+    match written {
+        Ok(()) => Ok(state),
+        Err(error) => {
+            // The INSERT and the execute/record slots' error paths already
+            // removed their files; this also covers a handler that aborted the
+            // chain before the default ran.
+            cleanup_failed_create(
+                &app,
+                &cleanup_collection,
+                &state.record_id,
+                &state.saved_files,
+            )
+            .await;
+            Err(error)
+        }
+    }
+}
+
+/// The execute-stage default: the record execute slot and the INSERT.
+async fn run_create_execute_stage(state: &mut CreateState, tx_app: &App) -> Result<(), ApiError> {
+    if let Some(record) = state.chain_record() {
+        // PocketBase's `OnRecordCreateExecute`: the last hook before the
+        // INSERT. Mutations made by the handler are persisted, which is
+        // PocketBase's "force a field after validation" use case.
+        let record = Box::pin(record_hooks::trigger_execute(
+            tx_app,
+            RecordAction::Create,
+            &state.collection,
+            record,
+            state.actor.clone(),
+            state.context.clone(),
+        ))
+        .await?;
+        state.apply_model_record(&record);
+    }
+    Box::pin(insert_create_row(state, tx_app)).await
+}
+
+/// The INSERT of an HTTP create (Go's `OnModelCreateExecute` terminal).
+async fn insert_create_row(state: &mut CreateState, tx_app: &App) -> Result<(), ApiError> {
+    let app = Arc::clone(&state.app);
+    let collection = Arc::clone(&state.collection);
+    let saved_files = state.saved_files.clone();
+    let statement = match insert_statement(&collection, &state.data) {
+        Ok(statement) => statement,
+        Err(error) => {
+            tracing::warn!(%error, "create record query build failed");
+            cleanup_failed_create(app.as_ref(), &collection, &state.record_id, &saved_files).await;
+            return Err(ApiError::internal(crate::hook_errors::GENERIC_HOOK_MESSAGE));
+        }
+    };
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
+    // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
+    // as soon as a real superuser is created (`core/record_model_superusers.go`).
+    let delete_installer = collection.name == "_superusers"
+        && state
+            .data
+            .get("email")
+            .and_then(Value::as_str)
+            .is_some_and(|email| !ferrobase_core::is_installer_email(email));
+    let installer_cleanup = if delete_installer {
+        match installer_cleanup_statement() {
+            Ok(statement) => Some(statement),
+            Err(error) => {
+                tracing::warn!(%error, "installer cleanup statement build failed");
+                cleanup_failed_create(app.as_ref(), &collection, &state.record_id, &saved_files)
+                    .await;
+                return Err(ApiError::internal(crate::hook_errors::GENERIC_HOOK_MESSAGE));
+            }
+        }
+    } else {
+        None
+    };
+    let collection_for_query = Arc::clone(&collection);
+    let id_for_query = state.record_id.clone();
+    let result = tx_app
+        .db()
+        .with_write_transaction(move |conn| {
+            conn.execute(&sql, params_from_iter(values.iter()))?;
+            if let Some((cleanup_sql, cleanup_values)) = installer_cleanup.as_ref() {
+                conn.execute(cleanup_sql, params_from_iter(cleanup_values.iter()))?;
+            }
+            query_one_by_id(conn, &collection_for_query, &id_for_query)
+        })
+        .await;
+    match result {
+        Ok(Some(record)) => {
+            state.written = Some(record);
+            Ok(())
+        }
+        Ok(None) => Err(ApiError::internal(crate::hook_errors::GENERIC_HOOK_MESSAGE)),
+        Err(error) => {
+            tracing::warn!(%error, "create record failed");
+            if error.is_lock_error() {
+                note_lock_contention();
+            }
+            cleanup_failed_create(app.as_ref(), &collection, &state.record_id, &saved_files).await;
+            let unique_errors = normalize_unique_constraint_error(&error, &collection);
+            let failure = if unique_errors.is_empty() {
+                ApiError::bad_request("Failed to create record.")
+            } else {
+                validation_errors(unique_errors, "Failed to create record.")
+            };
+            Err(crate::hook_errors::with_driver_error(failure, &error))
+        }
+    }
+}
+
+/// The default work of a `POST /api/collections/{collection}/records` request.
+///
+/// PocketBase's `recordCreate` body (`apis/record_crud.go:300`), run as the
+/// terminal element of the [`record_hooks::trigger_request_chain`] chain: parse
+/// the body, apply the rule/preparation/validation steps, write the row, fire
+/// the after-success/after-error slots, enrich and answer. `event` carries the
+/// request-hook payload, so a handler that mutated `event.record` before
+/// `e.Next()` changes the submitted values (PocketBase's `form.SetRecord(e.Record)`).
+async fn create_default(
+    event: &mut RecordRequestEvent,
+    app: Arc<App>,
+    collection: Arc<Collection>,
+    body: RecordReadBody,
+    auth: Option<AuthContext>,
+    expand_spec: Option<String>,
+    request_info: RequestInfo,
+) -> Response {
+    let superuser = is_superuser(auth.as_ref());
     // Go's `recordCreate` calls `e.RequestInfo()` (which binds and therefore
     // parses the request body) before the nil-rule gate and before the form is
     // loaded. A malformed body is consequently a generic 400 even for guests
     // that would otherwise receive the 403 `Only superusers ...` response.
-    let (raw, mut uploads) = match read_record_body(request, &collection).await {
-        Ok(value) => value,
-        Err(error) => return error.into_response(),
+    // A multipart form was already parsed before the hook (see
+    // [`RecordReadBody`]); the other content types are parsed here.
+    let (raw, mut uploads) = match body {
+        RecordReadBody::Streamed(request) => match read_record_body(request, &collection).await {
+            Ok(value) => value,
+            Err(error) => return error.into_response(),
+        },
+        RecordReadBody::Parsed(raw, uploads) => (raw, uploads),
     };
+    // PocketBase binds the body to `RequestInfo.Body` before the rule; mirror
+    // the same snapshot on the request context so request hooks can read it.
+    event.set_request_body(serde_json::to_vec(&raw).unwrap_or_default());
     if collection.create_rule.is_none() && !superuser {
         return only_superusers().into_response();
     }
@@ -702,7 +1563,15 @@ async fn create(
     // before evaluating the create rule.
     let request_info = request_info.with_body(raw.clone());
 
-    let raw = prepare_input(&collection, raw, superuser);
+    let mut raw = prepare_input(&collection, raw, superuser);
+
+    // PocketBase re-binds the form to the event record before
+    // submitting (`form.SetRecord(e.Record)`, `apis/record_crud.go:378`),
+    // so the fields a request handler set on `event.record` before `next()`
+    // are part of the values that are validated and written.
+    if let Some(record) = event.record.as_ref() {
+        record_hooks::apply_hook_record(&collection, &mut raw, record);
+    }
     if !superuser {
         uploads.retain(|part| !is_hidden_upload(&collection, &part.field));
     }
@@ -772,264 +1641,226 @@ async fn create(
     // and prepared (including the generated id) but the create rule and the
     // field validation have not run yet. The hook sees the merged record built
     // above and a hook error aborts before anything is uploaded or written.
+    //
+    // The returned record carries the handler's mutations: PocketBase gives the
+    // handler the same `*core.Record` the save persists
+    // (`core/record_model.go:75-90`), so the fields are written back into the
+    // values that are ruled on, validated and inserted below, and the mutated
+    // record is what the model slots and the after-error event see.
     let hook_actor = record_hooks::actor_from_auth(auth.as_ref());
     let hook_context = record_hooks::request_context(auth.as_ref(), Some(&request_info));
     let mut hook_record = Some(merged_record);
-    if let Some(record) = hook_record.as_ref()
-        && let Err(error) = record_hooks::trigger_before(
+    if let Some(record) = hook_record.take() {
+        match Box::pin(record_hooks::trigger_before(
             &app,
             RecordAction::Create,
             &collection.name,
-            record.clone(),
+            record,
             hook_actor.clone(),
             hook_context.clone(),
-        )
+        ))
         .await
-    {
-        return error.into_response();
+        {
+            Ok(record) => {
+                record_hooks::apply_hook_record(&collection, &mut data, &record);
+                hook_record = Some(record);
+            }
+            Err(error) => return error.into_response(),
+        }
     }
 
-    let created: Result<Map<String, Value>, ApiError> = async {
-        // PocketBase's `OnModelCreate` stage: the model save begins here,
-        // before the create rule, uploads and validation. The record-level
-        // `on_record_create` slot already fired above, so the documented order
-        // is record-before → model-before → rule/validation → model-execute.
-        if let Some(record) = hook_record.as_ref() {
-            record_hooks::trigger_model_before(&app, RecordAction::Create, record.clone()).await?;
-        }
-        let outcome = match apply_uploads(
-            &app,
-            &collection,
-            &record_id,
-            &raw,
-            &mut data,
-            uploads,
-            &[],
-            "Failed to create record.",
-            true,
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => return Err(error),
-        };
-        let saved_files = outcome.saved;
-        // Go's `recordCreate` checks the request and record data against the create
-        // rule right after the form is loaded (before `created`/`updated` are set)
-        // and before the record is inserted.
-        if let Err(error) = ensure_create_rule(
-            &app,
-            &collection,
-            &data,
-            submitted_id.as_deref(),
-            auth.as_ref(),
-            Some(&request_info),
-        )
-        .await
-        {
-            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-            return Err(error);
-        }
-        // `RecordUpsert.Submit` validates the special password fields before the
-        // record fields (create requires both `password` and `passwordConfirm`).
-        let password_form_errors =
-            auth_password_form_errors(&collection, &auth_form, true, superuser, None, &data, None);
-        if !password_form_errors.is_empty() {
-            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "Failed to create record.",
-                Value::Object(password_form_errors),
-            ));
-        }
-        force_superuser_verified(&collection, &mut data);
-        populate_autodate_values(&collection, &mut data, true);
-
-        // PocketBase's `OnModelValidate` stage: fires immediately before the
-        // schema/storage validation pass. A hook error aborts before validation
-        // and before the row is written (staged uploads are cleaned up first).
-        if let Some(record) = record_hooks::submitted_record(&collection, &data)
-            && let Err(error) =
-                record_hooks::trigger_model_validate(&app, RecordAction::Create, record).await
-        {
-            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-            return Err(error);
-        }
-        // The validate hook payload carries the bcrypt hash computed before the
-        // hooks; the schema pass below still sees the plain value so Go's
-        // min/max/bcrypt field errors stay readable.
-        restore_password_plaintext(&mut data, &passwords);
-        let mut errors = collection
-            .validate_record_values(&data)
-            .err()
-            .unwrap_or_default();
-        // Go's `Record.Validate` runs every field validator and collects all of
-        // their errors, so relation existence (a field validator) is reported
-        // alongside e.g. a text length error.
-        errors.extend(validate_storage_constraints(&app, &collection, &data, None).await);
-        if !outcome.errors.is_empty() {
-            errors = combine_upload_errors(outcome.errors, Some(errors));
-        }
-        if !errors.is_empty() {
-            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-            return Err(validation_errors(errors, "Failed to create record."));
-        }
-        // Apply the hash the hooks already saw; a hash error must abort before
-        // the write so a plain-text password can never be persisted. Every
-        // `password`-type field is hashed, not just the auth `password` column;
-        // the submitted password fields come from the shared auth merge above.
-        if let Err(error) = hash_password_fields_before_write(
-            &collection,
-            &mut data,
-            &submitted_passwords,
-            &passwords.hashes,
-            "Failed to create record.",
-        ) {
-            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-            return Err(error);
-        }
-        // PocketBase's `OnModelCreateExecute` stage: validation succeeded and
-        // the row is about to be inserted. A hook error aborts before the SQL.
-        if let Some(record) = record_hooks::submitted_record(&collection, &data)
-            && let Err(error) =
-                record_hooks::trigger_model_execute(&app, RecordAction::Create, record).await
-        {
-            cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-            return Err(error);
-        }
-
-        let statement = match insert_statement(&collection, &data) {
-            Ok(statement) => statement,
-            Err(error) => {
-                tracing::warn!(%error, "create record query build failed");
-                cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-                return Err(ApiError::internal(record_hooks::GENERIC_INTERNAL_ERROR));
-            }
-        };
-        let values = dbx_bind_values(&statement);
-        let sql = statement.sql;
-        // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
-        // as soon as a real superuser is created
-        // (`core/record_model_superusers.go`).
-        let delete_installer = collection.name == "_superusers"
-            && data
-                .get("email")
-                .and_then(Value::as_str)
-                .is_some_and(|email| !ferrobase_core::is_installer_email(email));
-        let installer_cleanup = if delete_installer {
-            match installer_cleanup_statement() {
-                Ok(statement) => Some(statement),
-                Err(error) => {
-                    tracing::warn!(%error, "installer cleanup statement build failed");
-                    cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-                    return Err(ApiError::internal(record_hooks::GENERIC_INTERNAL_ERROR));
-                }
+    // Set when the write transaction fires the after-error slots inside its
+    // scope; the outer error branch then leaves them alone (fire once).
+    let error_hooks_fired = Arc::new(AtomicBool::new(false));
+    let error_record = hook_record.clone();
+    let state = CreateState {
+        app: Arc::clone(&app),
+        collection: Arc::clone(&collection),
+        raw,
+        uploads,
+        data,
+        submitted_id,
+        superuser,
+        auth: auth.clone(),
+        request_info: request_info.clone(),
+        auth_form,
+        passwords,
+        submitted_passwords,
+        record_id,
+        actor: hook_actor.clone(),
+        context: hook_context.clone(),
+        hook_record: hook_record.clone(),
+        error_record: error_record.clone(),
+        error_hooks_fired: Arc::clone(&error_hooks_fired),
+        saved_files: Vec::new(),
+        upload_errors: Vec::new(),
+        written: None,
+        event_record: hook_record.clone(),
+    };
+    // PocketBase's `OnModelCreate` is the root chain: its terminal default is
+    // the rest of the save — uploads, rule, validation, the execute slot and the
+    // INSERT (`core/db.go:262-336`). A handler that returns without
+    // `event.next()` writes nothing; Go's `Save` still reports success, so the
+    // endpoint answers the record the model chain carries and the success slots
+    // fire (`apis/record_crud.go:370-390`).
+    let failure = record_hooks::model_chain_failure();
+    let cell: Arc<Mutex<Option<CreateState>>> = Arc::new(Mutex::new(Some(state)));
+    let outcome_slot: Arc<Mutex<Option<Result<ModelSaveOutcome, ApiError>>>> =
+        Arc::new(Mutex::new(None));
+    let created: Result<ModelSaveOutcome, ApiError> =
+        if let Some(model_record) = hook_record.clone() {
+            let terminal_cell = Arc::clone(&cell);
+            let terminal_failure = Arc::clone(&failure);
+            let terminal_outcome = Arc::clone(&outcome_slot);
+            let run = Box::pin(record_hooks::trigger_model_write_chain(
+                &app,
+                RecordAction::Create,
+                model_record,
+                Arc::clone(&failure),
+                move |event| {
+                    let cell = Arc::clone(&terminal_cell);
+                    let failure = Arc::clone(&terminal_failure);
+                    let outcome = Arc::clone(&terminal_outcome);
+                    let snapshot = event.model.as_record().cloned();
+                    Box::pin(async move {
+                        let mut state = take_chain_state(&cell);
+                        if let Some(record) = snapshot.as_ref() {
+                            state.apply_model_record(record);
+                        }
+                        let result = Box::pin(state.run_save()).await;
+                        // PocketBase shares one `*core.Record` across the chain:
+                        // publish the default's final model on the root event so a
+                        // post-`next()` handler observes it.
+                        if let Ok(ModelSaveOutcome::Skipped(record)) = &result {
+                            event.model = ModelValue::Record(record.clone());
+                        }
+                        let chained = match &result {
+                            Ok(_) => Ok(()),
+                            Err(error) => {
+                                store_chain_failure(&failure, error);
+                                Err(record_hooks::api_error_to_core(error))
+                            }
+                        };
+                        *outcome
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+                        chained
+                    })
+                },
+            ))
+            .await;
+            match run {
+                Err(error) => Err(error),
+                Ok(run) => match take_chain_result(&outcome_slot) {
+                    Some(Ok(outcome)) => Ok(outcome),
+                    Some(Err(error)) => Err(error),
+                    // A handler returned before `next()`: the terminal default never
+                    // ran, nothing was written and `Save` reports success with the
+                    // model record the event carries.
+                    None => Ok(ModelSaveOutcome::Skipped(run.record)),
+                },
             }
         } else {
-            None
+            let state = take_chain_state(&cell);
+            Box::pin(state.run_save()).await
         };
-        let collection_for_query = Arc::clone(&collection);
-        let id_for_query = record_id.clone();
-        let result = app
-            .db()
-            .with_write_transaction(move |conn| {
-                conn.execute(&sql, params_from_iter(values.iter()))?;
-                if let Some((cleanup_sql, cleanup_values)) = installer_cleanup.as_ref() {
-                    conn.execute(cleanup_sql, params_from_iter(cleanup_values.iter()))?;
-                }
-                query_one_by_id(conn, &collection_for_query, &id_for_query)
-            })
-            .await;
 
-        match result {
-            Ok(Some(mut record)) => {
-                record.insert("collectionId".to_owned(), json!(collection.id));
-                record.insert("collectionName".to_owned(), json!(collection.name));
-                if let Some(spec) = expand_spec.as_deref() {
-                    expand_record(
-                        &app,
-                        &collection,
-                        &mut record,
-                        spec,
-                        auth.as_ref(),
-                        Some(&request_info),
-                    )
-                    .await;
-                }
-                broadcast_record(
-                    &app,
-                    &collection,
-                    &record,
-                    ferrobase_realtime::RecordAction::Create,
-                )
-                .await;
-                Ok(record)
-            }
-            Ok(None) => Err(ApiError::internal(record_hooks::GENERIC_INTERNAL_ERROR)),
-            Err(error) => {
-                tracing::warn!(%error, "create record failed");
-                if error.is_lock_error() {
-                    note_lock_contention();
-                }
-                cleanup_failed_create(&app, &collection, &record_id, &saved_files).await;
-                let unique_errors = normalize_unique_constraint_error(&error, &collection);
-                if unique_errors.is_empty() {
-                    Err(ApiError::bad_request("Failed to create record."))
-                } else {
-                    Err(validation_errors(unique_errors, "Failed to create record."))
-                }
-            }
+    let (mut record, success_record) = match created {
+        Ok(ModelSaveOutcome::Written(row)) => {
+            let mut record = row;
+            record.insert("collectionId".to_owned(), json!(collection.id));
+            record.insert("collectionName".to_owned(), json!(collection.name));
+            // Hydrated after `expand_record` below, so the success event carries
+            // the expanded relation like the pre-chain pipeline did.
+            (record, None)
         }
-    }
-    .await;
-
-    let record = match created {
-        Ok(record) => record,
+        Ok(ModelSaveOutcome::Skipped(record)) => {
+            // Go's `Save` returned the handler's `nil`: the row was not written
+            // but the endpoint answers the record the model chain left.
+            let mut response = record.to_api_map();
+            response.insert("collectionId".to_owned(), json!(collection.id));
+            response.insert("collectionName".to_owned(), json!(collection.name));
+            (response, Some(record))
+        }
         Err(error) => {
-            if let Some(hook_record) = hook_record.take() {
-                // Model after-error fires before the record error slot.
-                record_hooks::trigger_model_error(
+            // A pre-transaction failure (before/validate/rule stage) still
+            // fires the slots here on the pooled app; a write failure already
+            // fired them inside the transaction with the scoped app.
+            if !error_hooks_fired.load(Ordering::SeqCst) {
+                Box::pin(fire_write_error_hooks(
                     &app,
                     RecordAction::Create,
-                    hook_record.clone(),
-                    error.message.clone(),
-                )
-                .await;
-                record_hooks::trigger_error(
-                    &app,
-                    RecordAction::Create,
-                    &collection.name,
-                    hook_record,
+                    &collection,
+                    error_record,
                     hook_actor,
                     hook_context,
-                    error.message.clone(),
-                )
+                    &error,
+                ))
                 .await;
             }
             return error.into_response();
         }
     };
-    if let Some(hook_record) = record_hooks::stored_record(&collection, &record) {
-        // Model after-success fires before the record success slot.
-        record_hooks::trigger_model_success(&app, RecordAction::Create, hook_record.clone()).await;
-        record_hooks::trigger_success(
+    if let Some(spec) = expand_spec.as_deref() {
+        Box::pin(expand_record(
             &app,
-            RecordAction::Create,
-            &collection.name,
-            hook_record,
-            hook_actor,
-            hook_context,
-        )
+            &collection,
+            &mut record,
+            spec,
+            auth.as_ref(),
+            Some(&request_info),
+        ))
         .await;
     }
-    let record = crate::record_visibility::visible_record(
+    Box::pin(broadcast_record(
+        &app,
+        &collection,
+        &record,
+        ferrobase_realtime::RecordAction::Create,
+    ))
+    .await;
+    let success_record =
+        success_record.or_else(|| record_hooks::stored_record(&collection, &record));
+    if let Some(hook_record) = success_record {
+        // PocketBase binds the record after-success proxy at priority `-99` on
+        // the `OnModelAfterCreateSuccess` chain (`core/record_model.go:112`) and
+        // `tools/hook/hook.go:98-100` runs handlers in ascending priority, so a
+        // default-priority model handler observes the record slot first. A save
+        // nested in a surrounding transaction defers both slots to its commit
+        // and reports them through the error slots on rollback.
+        Box::pin(fire_write_success(
+            &app,
+            RecordAction::Create,
+            &collection,
+            hook_record,
+            None,
+            hook_actor,
+            hook_context,
+        ))
+        .await;
+    }
+    let mut record = Box::pin(crate::record_visibility::visible_record(
         &app,
         &collection,
         &record,
         auth.as_ref(),
         Some(&request_info),
-    )
+    ))
     .await;
+    // PocketBase's `OnRecordEnrich` stage for the create response.
+    if !app.hooks().on_record_enrich.is_empty()
+        && let Err(error) = Box::pin(record_hooks::trigger_enrich(
+            &app,
+            &collection,
+            &mut record,
+            record_hooks::actor_from_auth(auth.as_ref()),
+            record_hooks::request_context(auth.as_ref(), Some(&request_info)),
+            record_hooks::ENRICH_RECORD_ERROR,
+        ))
+        .await
+    {
+        return error.into_response();
+    }
     Json(Value::Object(record)).into_response()
 }
 
@@ -1045,29 +1876,111 @@ async fn update(
     }
     let auth = auth_context(&request);
     let expand_spec = query_param(&request, "expand");
-    let superuser = is_superuser(auth.as_ref());
-    let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
-    // PocketBase's `OnRecordUpdateRequest` stage: collection, auth and the
-    // target id are known, but the body has not been parsed and the row has not
-    // been loaded. A handler error aborts with the generic 500 envelope.
-    if let Err(error) = record_hooks::trigger_request(
+    let (request, hook_body) = buffer_hook_body(request, &collection).await;
+    let request_info = match hook_body {
+        Some(body) => {
+            RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT).with_hook_body(body)
+        }
+        None => RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT),
+    };
+    // PocketBase binds `e.RequestInfo()` (multipart form included) before it
+    // triggers `OnRecordUpdateRequest` (`apis/record_crud.go:441`), so the
+    // request snapshot the hook reads already carries the staged uploads.
+    let (request_info, body) = if crate::request_body::is_multipart(&request) {
+        match read_record_body(request, &collection).await {
+            Ok((raw, uploads)) => (
+                attach_upload_snapshot(request_info, &raw, &uploads),
+                RecordReadBody::Parsed(raw, uploads),
+            ),
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        (request_info, RecordReadBody::Streamed(request))
+    };
+    // PocketBase's `OnRecordUpdateRequest` stage wraps the update pipeline
+    // (`apis/record_crud.go:515`): a handler that returns without `e.Next()`
+    // answers the un-written empty `200` and the row is not touched.
+    let event = record_hooks::request_event(
         &app,
-        record_hooks::RequestAction::Update,
         &collection,
-        || Some(Record::with_id(Arc::clone(&collection), id.clone())),
+        Some(Record::with_id(Arc::clone(&collection), id.clone())),
         auth.as_ref(),
         Some(&request_info),
+    );
+    let default_app = Arc::clone(&app);
+    record_hooks::trigger_request_chain(
+        &app,
+        record_hooks::RequestAction::Update,
+        event,
+        move |event| {
+            Box::pin(async move {
+                let response = update_default(
+                    event,
+                    UpdateDefaultContext {
+                        app: default_app,
+                        collection,
+                        id,
+                        body,
+                        auth,
+                        expand_spec,
+                        request_info,
+                    },
+                )
+                .await;
+                event.set_response(response);
+                Ok(())
+            })
+        },
     )
     .await
-    {
-        return error.into_response();
-    }
+}
+
+/// The request-scoped inputs [`update_default`] needs from the surrounding
+/// `PATCH`/`PUT` record handler.
+///
+/// Bundled so the default stays within clippy's argument budget without an
+/// allow; the field order mirrors the call site's evaluation order.
+struct UpdateDefaultContext {
+    app: Arc<App>,
+    collection: Arc<Collection>,
+    id: String,
+    body: RecordReadBody,
+    auth: Option<AuthContext>,
+    expand_spec: Option<String>,
+    request_info: RequestInfo,
+}
+
+/// The default work of a `PATCH`/`PUT /api/collections/{collection}/records/{id}`
+/// request.
+///
+/// PocketBase's `recordUpdate` body (`apis/record_crud.go:430`), run as the
+/// terminal element of the [`record_hooks::trigger_request_chain`] chain. The
+/// shared [`update_record_with_rules`] pipeline keeps the model/record hooks; a
+/// request handler that mutated `event.record` before `e.Next()` has those
+/// fields overlaid onto the submitted patch (PocketBase's
+/// `form.SetRecord(e.Record)`).
+async fn update_default(event: &mut RecordRequestEvent, context: UpdateDefaultContext) -> Response {
+    let UpdateDefaultContext {
+        app,
+        collection,
+        id,
+        body,
+        auth,
+        expand_spec,
+        request_info,
+    } = context;
+    let superuser = is_superuser(auth.as_ref());
     // Go's `recordUpdate` resolves `e.RequestInfo()` (body parse) before the
-    // nil update-rule gate, so malformed bodies win over the 403.
-    let (raw, uploads) = match read_record_body(request, &collection).await {
-        Ok(value) => value,
-        Err(error) => return error.into_response(),
+    // nil update-rule gate, so malformed bodies win over the 403. A multipart
+    // form was already parsed before the hook (see [`RecordReadBody`]).
+    let (raw, uploads) = match body {
+        RecordReadBody::Streamed(request) => match read_record_body(request, &collection).await {
+            Ok(value) => value,
+            Err(error) => return error.into_response(),
+        },
+        RecordReadBody::Parsed(raw, uploads) => (raw, uploads),
     };
+    event.set_request_body(serde_json::to_vec(&raw).unwrap_or_default());
     if collection.update_rule.is_none() && !superuser {
         return only_superusers().into_response();
     }
@@ -1075,33 +1988,101 @@ async fn update(
     // before evaluating the update rule.
     let request_info = request_info.with_body(raw.clone());
 
-    let outcome = update_record_with_rules(
+    // PocketBase re-binds the form to the event record before submitting
+    // (`form.SetRecord(e.Record)`, `apis/record_crud.go:520`), so fields a
+    // request handler set on `event.record` before `next()` are part of the
+    // patch that is validated and written.
+    let mut raw = raw;
+    if let Some(record) = event.record.as_ref() {
+        record_hooks::apply_hook_record(&collection, &mut raw, record);
+    }
+
+    let outcome = Box::pin(update_record_with_rules_outcome(
         &app,
-        &collection,
-        &id,
-        raw,
-        uploads,
-        auth.as_ref(),
-        Some(&request_info),
-        expand_spec.as_deref(),
-        true,
-    )
+        UpdateContext {
+            collection: collection.as_ref(),
+            id: id.as_str(),
+            data: raw,
+            uploads,
+            auth: auth.as_ref(),
+            request: Some(&request_info),
+            expand_spec: expand_spec.as_deref(),
+            form_patch: true,
+        },
+    ))
     .await;
 
     match outcome {
-        Ok(record) => {
-            let record = crate::record_visibility::visible_record(
+        Ok(RecordWriteOutcome::Done(record)) => {
+            let mut record = Box::pin(crate::record_visibility::visible_record(
                 &app,
                 &collection,
                 &record,
                 auth.as_ref(),
                 Some(&request_info),
-            )
+            ))
             .await;
+            // PocketBase's `OnRecordEnrich` stage for the update response.
+            if !app.hooks().on_record_enrich.is_empty()
+                && let Err(error) = record_hooks::trigger_enrich(
+                    &app,
+                    &collection,
+                    &mut record,
+                    record_hooks::actor_from_auth(auth.as_ref()),
+                    record_hooks::request_context(auth.as_ref(), Some(&request_info)),
+                    record_hooks::ENRICH_RECORD_ERROR,
+                )
+                .await
+            {
+                return error.into_response();
+            }
             Json(Value::Object(record)).into_response()
         }
+        // A query-hook handler returned without `e.Next()`: no row was loaded
+        // or written, so the request answers the un-written `200 OK`.
+        Ok(RecordWriteOutcome::Skipped) => record_hooks::default_skipped_response(),
         Err(error) => error.into_response(),
     }
+}
+
+/// The outcome of a shared record pipeline whose query-hook chain decides.
+///
+/// PocketBase's `OnRecord{Update,Delete}Query` hooks run inside the shared
+/// pipeline, before the row lookup (`apis/record_crud.go:480`/`:600`). Ferrobase
+/// makes that lookup the chain's terminal element: a handler that calls
+/// `event.next()` runs it, one that returns without it stops the chain before
+/// anything is read. `Skipped` therefore means "the default read never ran", so
+/// nothing was read, validated or written.
+///
+/// The HTTP defaults translate it into Go's un-written `200 OK` with an empty
+/// body ([`record_hooks::default_skipped_response`]); the service-facing entry
+/// points ([`update_record_with_rules`] / [`delete_record_with_rules`]) keep
+/// their `Result` shape and report the normal `404` instead, because a library
+/// caller has no empty response to receive.
+#[derive(Debug)]
+pub(crate) enum RecordWriteOutcome<T> {
+    /// The pipeline ran; carries its normal result.
+    Done(T),
+    /// A query-hook handler stopped the chain before `next()`.
+    Skipped,
+}
+
+/// Bundled inputs for the shared update pipeline
+/// ([`update_record_with_rules`] / [`update_record_with_rules_outcome`]).
+///
+/// The HTTP default and [`crate::record_service::RecordService::save`] both
+/// call the pipeline, so the struct keeps the signature within clippy's
+/// argument budget without an allow. The field order mirrors the former
+/// argument order, so the call site keeps its evaluation order.
+pub(crate) struct UpdateContext<'a> {
+    pub(crate) collection: &'a Collection,
+    pub(crate) id: &'a str,
+    pub(crate) data: Map<String, Value>,
+    pub(crate) uploads: Vec<UploadPart>,
+    pub(crate) auth: Option<&'a AuthContext>,
+    pub(crate) request: Option<&'a RequestInfo>,
+    pub(crate) expand_spec: Option<&'a str>,
+    pub(crate) form_patch: bool,
 }
 
 /// Applies PocketBase's update pipeline to one existing record.
@@ -1126,22 +2107,48 @@ async fn update(
 /// unchanged.
 ///
 /// The `on_record_update*` hooks fire here (see [`crate::record_hooks`]): the
-/// before slot after the `nil`-rule gate and before the update rule, the
+/// before slot after the query hook loaded the row (a missing/denied row keeps
+/// the normal `404`) and after the submitted patch was loaded onto a copy of
+/// that row (`form.Load` in PocketBase), so `event.record` is the merged record,
+/// its `original()` is the old row and the fields the handler sets join the
+/// values the validation and UPDATE are built from; the
 /// success slot after the row is broadcast, and the error slot on every later
 /// failure. Both HTTP and [`crate::record_service::RecordService`] callers get
 /// the same trigger points and never fire twice.
-#[allow(clippy::too_many_arguments)]
+///
+/// A handler that stops the `on_record_update_query` chain before `next()`
+/// skips the row lookup; this service-facing wrapper reports the normal `404`
+/// (see [`RecordWriteOutcome`]), while the HTTP default uses
+/// [`update_record_with_rules_outcome`] and answers the un-written `200 OK`.
 pub(crate) async fn update_record_with_rules(
     app: &App,
-    collection: &Collection,
-    id: &str,
-    data: Map<String, Value>,
-    mut uploads: Vec<UploadPart>,
-    auth: Option<&AuthContext>,
-    request: Option<&RequestInfo>,
-    expand_spec: Option<&str>,
-    form_patch: bool,
+    context: UpdateContext<'_>,
 ) -> Result<Map<String, Value>, ApiError> {
+    match update_record_with_rules_outcome(app, context).await? {
+        RecordWriteOutcome::Done(record) => Ok(record),
+        RecordWriteOutcome::Skipped => Err(ApiError::not_found_row()),
+    }
+}
+
+/// [`update_record_with_rules`] with the chain-stop outcome kept visible.
+///
+/// The HTTP default uses this entry so a handler that returns without
+/// `on_record_update_query`'s `next()` can answer Go's un-written `200 OK`
+/// instead of a `404`.
+pub(crate) async fn update_record_with_rules_outcome(
+    app: &App,
+    context: UpdateContext<'_>,
+) -> Result<RecordWriteOutcome<Map<String, Value>>, ApiError> {
+    let UpdateContext {
+        collection,
+        id,
+        data,
+        mut uploads,
+        auth,
+        request,
+        expand_spec,
+        form_patch,
+    } = context;
     let superuser = is_superuser(auth);
     // `nil` means "superusers only" (Go's priority-0 record update gate). The
     // HTTP handler already rejected this case before parsing the body; the
@@ -1159,66 +2166,117 @@ pub(crate) async fn update_record_with_rules(
     let hash_targets = submitted_password_fields(collection, &data);
     let passwords = hash_password_fields_for_hooks(collection, &mut data, &hash_targets);
 
-    // PocketBase's `OnRecordUpdate` stage: fires after the local gates and
-    // before the update rule, form preparation and validation. The event record
-    // carries the submitted patch (plus the target id); a hook error aborts
-    // before anything is loaded or written.
+    // PocketBase's `OnRecordUpdate` stage fires inside the model save, after
+    // `FindRecordById` `form.Load(data)` merged the submitted patch into the
+    // loaded row (`apis/record_crud.go:453-490`,
+    // `forms/record_upsert.go:89`) and before validation. The trigger therefore
+    // lives below, right after the shared update pipeline loaded the old row and
+    // prepared the patch: the handler sees the merged record (unsubmitted fields
+    // keep their stored values) and `Record::original()` is the old row, exactly
+    // like Go's `e.Record.Original()`. A missing/denied row keeps PocketBase's
+    // normal `404` and fires no before slot.
+    //
+    // The returned record carries the handler's mutations: PocketBase hands the
+    // handler the same `*core.Record` the save persists
+    // (`core/record_model.go:75-90`), so the fields are written back into the
+    // values the write is built from and the mutated record is what the model
+    // slots and the after-error event see.
     let hook_actor = record_hooks::actor_from_auth(auth);
     let hook_context = record_hooks::request_context(auth, request);
-    let mut hook_values = data.clone();
-    hook_values
-        .entry("id".to_owned())
-        .or_insert_with(|| json!(id));
-    let mut hook_record = record_hooks::submitted_record(collection, &hook_values);
-    if let Some(record) = hook_record.as_ref()
-        && let Err(error) = record_hooks::trigger_before(
-            app,
-            RecordAction::Update,
-            &collection.name,
-            record.clone(),
-            hook_actor.clone(),
-            hook_context.clone(),
-        )
-        .await
-    {
-        return Err(error);
-    }
+    let mut hook_record: Option<Record> = None;
+    // Hoisted out of the async block so the after-success match below can hand
+    // the pre-write row to `trigger_success` (PocketBase's `Original()`).
+    let mut success_original: Option<Map<String, Value>> = None;
 
-    let updated: Result<Map<String, Value>, ApiError> = async {
-        // PocketBase's `OnModelUpdate` stage: starts right after the outer
-        // record-before slot and before the rule check/form preparation.
-        if let Some(record) = hook_record.as_ref() {
-            record_hooks::trigger_model_before(app, RecordAction::Update, record.clone()).await?;
-        }
-        let statement = record_by_id_select(collection, id).map_err(|error| {
-            tracing::warn!(%error, "load record query build failed");
-            ApiError::internal("Something went wrong while processing your request.")
-        })?;
-        let collection_for_query = Arc::new(collection.clone());
-        let existing = app
-            .db()
-            .with_conn_retry(move |conn| {
-                query_one(
-                    conn,
-                    &statement.sql,
-                    &dbx_bind_values(&statement),
-                    &collection_for_query,
-                )
-            })
-            .await;
-
-        let existing_record = match existing {
-            Ok(Some(record)) => record,
-            Ok(None) => return Err(ApiError::not_found_row()),
-            Err(error) => {
-                tracing::warn!(%error, "load record failed");
-                return Err(record_fetch_db_error(error));
+    // Set when the write transaction fires the after-error slots inside its
+    // scope; the outer error branch then leaves them alone (fire once).
+    let error_hooks_fired = Arc::new(AtomicBool::new(false));
+    let updated: Result<RecordWriteOutcome<Map<String, Value>>, ApiError> = async {
+        // PocketBase's `OnRecordUpdateQuery` stage: the row lookup is about to run.
+        // The trigger lives in this shared pipeline, so the HTTP handler and
+        // `RecordService::save` share it (the service path has no request and
+        // uses the default context). The handler gets the real `SelectQuery`
+        // (id predicate + update rule + LIMIT 1) and its field resolver; the
+        // update rule is AND-ed into that query exactly like PocketBase's
+        // `FindRecordById` `ruleFunc` (`apis/record_crud.go:457-479`), so a
+        // handler cannot escape it by mutating the handle. The later
+        // `record_satisfies_rule` check stays as the second gate. A handler
+        // condition that matches no row follows `recordFetchError` and is
+        // reported as the normal 404.
+        //
+        // The point read is the chain's terminal element
+        // (`point_read_with_query_hook`): `next()` executes it with the query
+        // the handler left; a handler that returns without `next()` stops the
+        // chain before anything is read, so the whole update is skipped.
+        let existing_record = if app.hooks().on_record_update_query.is_empty() {
+            let statement = record_select_statement_with_condition(
+                collection, id, None, None, None,
+            )
+            .map_err(|error| {
+                tracing::warn!(%error, "load record query build failed");
+                ApiError::internal("Something went wrong while processing your request.")
+            })?;
+            let collection_for_query = Arc::new(collection.clone());
+            let existing = app
+                .db()
+                .with_conn_retry(move |conn| {
+                    query_one(
+                        conn,
+                        &statement.sql,
+                        &dbx_bind_values(&statement),
+                        &collection_for_query,
+                    )
+                })
+                .await;
+            match existing {
+                Ok(Some(record)) => record,
+                Ok(None) => return Err(ApiError::not_found_row()),
+                Err(error) => {
+                    tracing::warn!(%error, "load record failed");
+                    return Err(record_fetch_db_error(error));
+                }
+            }
+        } else {
+            let collections = app.collections();
+            let (rule_sql, rule_params) = if superuser {
+                (String::new(), Vec::new())
+            } else {
+                match rule_clause(
+                    collection,
+                    collections.as_slice(),
+                    collection.update_rule.as_deref(),
+                    auth,
+                    request,
+                ) {
+                    Ok(clause) => clause,
+                    Err(error) => return Err(ApiError::bad_request(error)),
+                }
+            };
+            let rule = Some((rule_sql.as_str(), rule_params.as_slice()));
+            match point_read_with_query_hook(
+                app,
+                &Arc::new(collection.clone()),
+                id,
+                rule,
+                record_hooks::QueryAction::Update,
+                auth,
+                request,
+            )
+            .await?
+            {
+                None => return Ok(RecordWriteOutcome::Skipped),
+                Some(Some(record)) => record,
+                Some(None) => return Err(ApiError::not_found_row()),
             }
         };
         // The hydrated row is kept as the merge base for the auth preparation
         // below; its API map stays the view the rules/modifiers and the file
         // bookkeeping work on, and the SQL/response boundary stays a map.
         let existing = existing_record.to_api_map();
+        // The success event's `Original()` view: the row exactly as loaded,
+        // before the patch (and any before-hook mutation) is applied.
+        success_original =
+            (!app.hooks().on_record_update_success.is_empty()).then(|| existing.clone());
 
         if !superuser
             && let Some(rule) = collection
@@ -1251,249 +2309,568 @@ pub(crate) async fn update_record_with_rules(
         let submitted_id = patch.get("id").cloned();
         let existing_files = record_file_names(collection, &existing);
 
-        // `query_one` hides the auth `password`/`tokenKey` columns; load them
-        // before the merge so Go's loaded-model values survive the
-        // partial-update validation pass (the submitted values still win).
-        let raw_auth = if collection.collection_type == ferrobase_schema::CollectionType::Auth {
-            load_raw_auth_columns(app, collection, id)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        // The auth password/tokenKey preparation goes through the same
-        // Record-aware merge as the internal update: the hydrated row is the
-        // base, the prepared patch (already carrying the pre-hook bcrypt hash)
-        // is loaded on top of it, the stored hidden columns are restored and
-        // the storage map below is derived from the merged record. The plain
-        // values are only restored for the schema min/max/bcrypt checks below.
-        let AuthMergeOutcome {
-            data: mut merged,
-            raw_auth,
-            submitted_passwords,
-            previous_email,
-            ..
-        } = merge_auth_record(collection, existing_record, patch, raw_auth, false);
-        let existing_email = previous_email;
-        populate_autodate_values(collection, &mut merged, false);
-
-        // `RecordUpsert.Submit` validates the special password fields before the
-        // record fields. `oldPassword` is only required for a self-service change:
-        // superusers and records satisfying `manageRule` may set it directly.
-        let has_manage_access =
-            superuser || auth_has_manage_access(app, collection, id, auth, request).await;
-        let password_form_errors = auth_password_form_errors(
-            collection,
-            &auth_form,
-            false,
-            has_manage_access,
-            raw_auth.as_ref().map(|raw| raw.password.as_str()),
-            &merged,
-            Some(&original_record),
-        );
-        if !password_form_errors.is_empty() {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "Failed to update record.",
-                Value::Object(password_form_errors),
-            ));
-        }
-
-        let outcome = apply_uploads(
-            app,
-            collection,
-            id,
-            &raw,
-            &mut merged,
-            uploads,
-            &existing_files,
-            "Failed to update record.",
-            false,
-        )
-        .await?;
-        let saved_files = outcome.saved;
-
-        // PocketBase's `OnModelValidate` stage for an update: immediately
-        // before the schema/storage validation pass. A hook error aborts before
-        // validation/the write (staged uploads are cleaned up first).
-        if let Some(record) = record_hooks::submitted_record(collection, &merged)
-            && let Err(error) =
-                record_hooks::trigger_model_validate(app, RecordAction::Update, record).await
-        {
-            cleanup_uploads(app, collection, id, &saved_files).await;
-            return Err(error);
-        }
-        // The validate hook payload carries the bcrypt hash computed before the
-        // hooks; the schema pass below still sees the plain value so Go's
-        // min/max/bcrypt field errors stay readable.
-        restore_password_plaintext(&mut merged, &passwords);
-        let mut schema_errors = collection.validate_record_values(&merged).err();
-        // Go's `TextField.ValidateValue` rejects any PK change on an existing
-        // record (`validation_pk_change`), including an empty/numeric/`null` id
-        // (`PrepareValue` casts the raw value to string first; the submitted `id`
-        // reaches the model through `Record.Load`).
-        if let Some(submitted_id) = submitted_id.as_ref()
-            && cast_to_string(submitted_id) != id
-        {
-            let error = ferrobase_schema::ValidationError::new(
-                "validation_pk_change",
-                "The record primary key cannot be changed.",
-            )
-            .at("id");
-            schema_errors.get_or_insert_with(Vec::new).insert(0, error);
-        }
-        let mut errors = schema_errors.unwrap_or_default();
-        errors.extend(validate_storage_constraints(app, collection, &merged, Some(id)).await);
-        if !outcome.errors.is_empty() {
-            errors = combine_upload_errors(outcome.errors, Some(errors));
-        }
-        if !errors.is_empty() {
-            cleanup_uploads(app, collection, id, &saved_files).await;
-            return Err(validation_errors(errors, "Failed to update record."));
-        }
-        // Go's `onRecordSaveExecute`: rotate the token key whenever the password or
-        // the email changes so previously issued JWTs (REST and realtime) die.
-        if collection.collection_type == ferrobase_schema::CollectionType::Auth {
-            let password_changed = !auth_form.password().is_empty();
-            let email_changed =
-                merged.get("email").and_then(Value::as_str) != existing_email.as_deref();
-            if password_changed || email_changed {
-                merged.insert("tokenKey".to_owned(), json!(random_auth_token()));
+        // PocketBase's `form.Load(data)`: `OnRecordUpdate` observes the stored
+        // row with the submitted patch applied. Cloning the loaded row keeps its
+        // original snapshot, so `event.record.original()` is the old row exactly
+        // like Go's `e.Record.Original()` and fields the patch does not mention
+        // keep their stored values instead of the empty placeholders a
+        // patch-only record exposed before.
+        hook_record = record_hooks::merged_update_record(collection, &existing_record, &patch);
+        if let Some(record) = hook_record.clone() {
+            match Box::pin(record_hooks::trigger_before(
+                app,
+                RecordAction::Update,
+                &collection.name,
+                record,
+                hook_actor.clone(),
+                hook_context.clone(),
+            ))
+            .await
+            {
+                Ok(record) => {
+                    // A before handler gets the very record the save persists
+                    // (`core/record_model.go:75-90`), so fold its `Set(...)`
+                    // back into the patch that is loaded onto the stored row
+                    // below and reaches validation and the UPDATE. Only the
+                    // handler's delta is applied: the event record already
+                    // carries every stored field, and copying those back would
+                    // make them look submitted (a password-type column would be
+                    // re-hashed even though the client omitted it).
+                    let base = hook_record
+                        .as_ref()
+                        .expect("update before record is the event base");
+                    record_hooks::apply_hook_record_changes(collection, &mut patch, base, &record);
+                    hook_record = Some(record);
+                }
+                Err(error) => {
+                    // `trigger_before` already fired the record/model error
+                    // slots with the handler-mutated event record; the outer
+                    // error branch must not fire them a second time. The flag
+                    // mirrors the write-transaction case below.
+                    error_hooks_fired.store(true, Ordering::SeqCst);
+                    return Err(error);
+                }
             }
         }
-        if let Err(error) = hash_password_fields_before_write(
-            collection,
-            &mut merged,
-            &submitted_passwords,
-            &passwords.hashes,
-            "Failed to update record.",
-        ) {
-            cleanup_uploads(app, collection, id, &saved_files).await;
-            return Err(error);
-        }
-
-        let token_key_rotated = raw_auth.as_ref().is_some_and(|raw| {
-            merged
-                .get("tokenKey")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                != raw.token_key
-        });
-
-        // PocketBase's `OnModelUpdateExecute` stage: validation succeeded and
-        // the row is about to be updated. A hook error aborts before the SQL.
-        if let Some(record) = record_hooks::submitted_record(collection, &merged)
-            && let Err(error) =
-                record_hooks::trigger_model_execute(app, RecordAction::Update, record).await
-        {
-            cleanup_uploads(app, collection, id, &saved_files).await;
-            return Err(error);
-        }
-
-        let statement = match update_statement(collection, &merged, id) {
-            Ok(statement) => statement,
-            Err(error) => {
-                tracing::warn!(%error, "update record query build failed");
-                cleanup_uploads(app, collection, id, &saved_files).await;
-                return Err(ApiError::internal(
-                    "Something went wrong while processing your request.",
-                ));
-            }
-        };
-        let values = dbx_bind_values(&statement);
-        let sql = statement.sql;
-        let collection_for_query = Arc::new(collection.clone());
-        let id_for_query = id.to_owned();
-        let otp_collection_id = collection.id.clone();
-        let result = app
-            .db()
-            .with_write_transaction(move |conn| {
-                conn.execute(&sql, params_from_iter(values.iter()))?;
-                if token_key_rotated {
-                    // Go deletes every pending OTP of the record in the same
-                    // onRecordUpdateExecute hook that observes the key change.
-                    delete_otps_for_record_conn(conn, &otp_collection_id, &id_for_query)?;
+        // PocketBase's `OnModelUpdate` is the root chain: its terminal default is
+        // the rest of the save (`core/db.go:262-336`) — the auth merge, the create
+        // rule, the `OnModelValidate` chain, the `OnModelUpdateExecute` chain and
+        // the UPDATE. A handler that returns without `event.next()` writes nothing
+        // and Go's `Save` still reports success, so the pipeline answers the record
+        // the model chain carries.
+        let model_failure = record_hooks::model_chain_failure();
+        let model_snapshot: Arc<Mutex<Option<Record>>> = Arc::new(Mutex::new(None));
+        let update_outcome: ChainResultSlot<RecordWriteOutcome<Map<String, Value>>> =
+            Arc::new(Mutex::new(None));
+        let body_app: App = app.clone();
+        let body_collection = collection.clone();
+        let body_id = id.to_owned();
+        let body_auth = auth.cloned();
+        let body_request = request.cloned();
+        let body_expand_spec = expand_spec.map(str::to_owned);
+        let body_actor = hook_actor.clone();
+        let body_context = hook_context.clone();
+        let body_existing_record = existing_record;
+        let body_original_record = original_record;
+        let body_patch = patch;
+        let body_raw = raw;
+        let body_uploads = uploads;
+        let body_existing_files = existing_files;
+        let body_submitted_id = submitted_id;
+        let body_auth_form = auth_form;
+        let body_passwords = passwords;
+        let body_superuser = superuser;
+        let body_hook_record = hook_record.clone();
+        let body_hook_base = hook_record.clone();
+        let body_fired = Arc::clone(&error_hooks_fired);
+        let body_snapshot = Arc::clone(&model_snapshot);
+        let update_body: BoxedApiFuture<RecordWriteOutcome<Map<String, Value>>> =
+            Box::pin(async move {
+                let app = &body_app;
+                let collection = &body_collection;
+                let id = body_id.as_str();
+                let auth = body_auth.as_ref();
+                let request = body_request.as_ref();
+                let expand_spec = body_expand_spec.as_deref();
+                let hook_actor = body_actor;
+                let hook_context = body_context;
+                let hook_record = body_hook_record;
+                let error_hooks_fired = body_fired;
+                let superuser = body_superuser;
+                let existing_record = body_existing_record;
+                let original_record = body_original_record;
+                let mut patch = body_patch;
+                let raw = body_raw;
+                let uploads = body_uploads;
+                let existing_files = body_existing_files;
+                let submitted_id = body_submitted_id;
+                let auth_form = body_auth_form;
+                let passwords = body_passwords;
+                // PocketBase hands `OnModelUpdate` the record `OnRecordUpdate` left, and
+                // every later slot the same record; a handler's `Set(...)` before
+                // `next()` reaches the patch this body loads onto the stored row. Only
+                // the delta is applied: the event record already carries every stored
+                // field, and copying those back would make them look submitted.
+                if let Some(record) = body_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    && let Some(base) = body_hook_base.as_ref()
+                {
+                    record_hooks::apply_hook_record_changes(collection, &mut patch, base, &record);
                 }
-                query_one_by_id(conn, &collection_for_query, &id_for_query)
-            })
-            .await;
+                // `query_one` hides the auth `password`/`tokenKey` columns; load them
+                // before the merge so Go's loaded-model values survive the
+                // partial-update validation pass (the submitted values still win).
+                let raw_auth =
+                    if collection.collection_type == ferrobase_schema::CollectionType::Auth {
+                        load_raw_auth_columns(app, collection, id)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                // The auth password/tokenKey preparation goes through the same
+                // Record-aware merge as the internal update: the hydrated row is the
+                // base, the prepared patch (already carrying the pre-hook bcrypt hash)
+                // is loaded on top of it, the stored hidden columns are restored and
+                // the storage map below is derived from the merged record. The plain
+                // values are only restored for the schema min/max/bcrypt checks below.
+                let AuthMergeOutcome {
+                    data: mut merged,
+                    raw_auth,
+                    submitted_passwords,
+                    previous_email,
+                    ..
+                } = merge_auth_record(collection, existing_record, patch, raw_auth, false);
+                let existing_email = previous_email;
+                populate_autodate_values(collection, &mut merged, false);
 
-        match result {
-            Ok(Some(mut record)) => {
-                record.insert("collectionId".to_owned(), json!(collection.id));
-                record.insert("collectionName".to_owned(), json!(collection.name));
-                cleanup_replaced_files(app, collection, id, &existing_files, &record).await;
-                // Go's `OnModelAfterUpdateSuccess` auth hook runs before the
-                // broadcast hook: a rotated token key detaches the record's live
-                // clients, so they no longer receive auth-gated events.
-                if token_key_rotated {
-                    unset_clients_auth_for_record(app, collection, id);
-                }
-                if let Some(spec) = expand_spec {
-                    expand_record(app, collection, &mut record, spec, auth, request).await;
-                }
-                broadcast_record(
-                    app,
+                // `RecordUpsert.Submit` validates the special password fields before the
+                // record fields. `oldPassword` is only required for a self-service change:
+                // superusers and records satisfying `manageRule` may set it directly.
+                let has_manage_access = superuser
+                    || Box::pin(auth_has_manage_access(app, collection, id, auth, request)).await;
+                let password_form_errors = auth_password_form_errors(
                     collection,
-                    &record,
-                    ferrobase_realtime::RecordAction::Update,
+                    &auth_form,
+                    false,
+                    has_manage_access,
+                    raw_auth.as_ref().map(|raw| raw.password.as_str()),
+                    &merged,
+                    Some(&original_record),
+                );
+                if !password_form_errors.is_empty() {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "Failed to update record.",
+                        Value::Object(password_form_errors),
+                    ));
+                }
+
+                let outcome = Box::pin(apply_uploads(
+                    app,
+                    UploadContext {
+                        collection,
+                        record_id: id,
+                        raw: &raw,
+                        data: &mut merged,
+                        uploads,
+                        existing_files: existing_files.as_slice(),
+                        failure_message: "Failed to update record.",
+                        new_record: false,
+                    },
+                ))
+                .await?;
+                let saved_files = outcome.saved;
+
+                // PocketBase's `OnModelUpdate` terminal default owns the rest of
+                // the save (`core/db.go:262-336`): the `OnModelValidate` chain —
+                // whose own terminal default is the record/schema validation
+                // pass — then the `OnModelUpdateExecute` chain, whose terminal
+                // default is the UPDATE. Both stage bodies run inside
+                // `event.next()`, so a handler observes the completed stage and
+                // receives its error from `next().await?`.
+                let stage = Arc::new(UpdateStageContext {
+                    collection: Arc::new(collection.clone()),
+                    id: id.to_owned(),
+                    actor: hook_actor.clone(),
+                    context: hook_context.clone(),
+                    auth_form,
+                    passwords,
+                    submitted_passwords,
+                    submitted_id,
+                    existing_email,
+                    upload_errors: outcome.errors,
+                    raw_auth,
+                });
+                let state_cell: Arc<Mutex<Option<UpdateWriteState>>> =
+                    Arc::new(Mutex::new(Some(UpdateWriteState {
+                        merged,
+                        saved_files,
+                        token_key_rotated: false,
+                        written: None,
+                    })));
+                // PocketBase's `OnModelValidate` chain.
+                let validate_record = state_cell
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(|state| state.chain_record(collection));
+                if let Some(record) = validate_record {
+                    let validate_failure = record_hooks::model_chain_failure();
+                    let cell = Arc::clone(&state_cell);
+                    let terminal_failure = Arc::clone(&validate_failure);
+                    let terminal_stage = Arc::clone(&stage);
+                    let terminal_app = app.clone();
+                    let run = Box::pin(record_hooks::trigger_model_validate_chain(
+                        app,
+                        RecordAction::Update,
+                        record,
+                        Arc::clone(&validate_failure),
+                        move |event| {
+                            let cell = Arc::clone(&cell);
+                            let failure = Arc::clone(&terminal_failure);
+                            let stage = Arc::clone(&terminal_stage);
+                            let app = terminal_app.clone();
+                            let snapshot = event.model.as_record().cloned();
+                            Box::pin(async move {
+                                let mut state = take_chain_state(&cell);
+                                if let Some(record) = snapshot.as_ref() {
+                                    state.apply_model_record(stage.collection.as_ref(), record);
+                                }
+                                let result =
+                                    Box::pin(run_update_validation(&app, &stage, &mut state)).await;
+                                // PocketBase shares the record with the model
+                                // event: after the validate stage the handler's
+                                // post-`next()` read sees the record-validate
+                                // repair (a read before `next()` still sees the
+                                // submitted snapshot).
+                                if result.is_ok() {
+                                    record_hooks::sync_model_event_record(
+                                        event,
+                                        state.chain_record(stage.collection.as_ref()),
+                                    );
+                                }
+                                put_chain_state(&cell, state);
+                                store_stage_result(&failure, result)
+                            })
+                        },
+                    ))
+                    .await;
+                    let run = match run {
+                        Ok(run) => run,
+                        Err(error) => {
+                            // A handler aborted before the default ran: the
+                            // staged files were never cleaned up by a stage.
+                            let state = take_chain_state(&state_cell);
+                            cleanup_uploads(app, collection, id, &state.saved_files).await;
+                            return Err(error);
+                        }
+                    };
+                    // When the terminal ran, it already wrote the
+                    // `OnRecordValidate` mutation into the storage map
+                    // (`run_update_validation`), and the model event still
+                    // carries the pre-validate snapshot: re-applying it here
+                    // would undo a handler's repair before the UPDATE. Only a
+                    // stopped chain needs the model record applied, exactly
+                    // like the create path. A post-`next()` model mutation is
+                    // deliberately not applied: in PocketBase `e.Next()` already
+                    // ran the UPDATE (`core/db.go:375-385`), so it cannot reach
+                    // the row.
+                    if !run.ran_default {
+                        let mut state = take_chain_state(&state_cell);
+                        state.apply_model_record(collection, &run.record);
+                        put_chain_state(&state_cell, state);
+                    }
+                }
+                // The `OnModelUpdateExecute` chain and the UPDATE run inside one
+                // transaction through a transaction-bound app view
+                // (PocketBase's `e.App = txApp`), so a handler's `app.db()` writes
+                // commit/roll back with this update. The post-commit work (file
+                // cleanup, client detach, expand, broadcast) stays outside.
+                let collection_for_tx = Arc::new(collection.clone());
+                let id_for_tx = id.to_owned();
+                let error_record = hook_record.clone();
+                let fired_for_tx = Arc::clone(&error_hooks_fired);
+                let state_for_tx = Arc::clone(&state_cell);
+                let stage_for_tx = Arc::clone(&stage);
+                let written = Box::pin(app.transaction_scoped(
+                    move |tx_app| {
+                        let collection = Arc::clone(&collection_for_tx);
+                        let id = id_for_tx.clone();
+                        let error_record = error_record.clone();
+                        let fired = Arc::clone(&fired_for_tx);
+                        let state_cell = Arc::clone(&state_for_tx);
+                        let stage = Arc::clone(&stage_for_tx);
+                        async move {
+                            let result: Result<(), ApiError> = async {
+                                let execute_record = state_cell
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .as_ref()
+                                    .and_then(|state| state.chain_record(&collection));
+                                let Some(record) = execute_record else {
+                                    let mut state = take_chain_state(&state_cell);
+                                    let result = Box::pin(run_update_execute(
+                                        tx_app.as_ref(),
+                                        &stage,
+                                        &mut state,
+                                    ))
+                                    .await;
+                                    put_chain_state(&state_cell, state);
+                                    return result;
+                                };
+                                let execute_failure = record_hooks::model_chain_failure();
+                                let cell = Arc::clone(&state_cell);
+                                let terminal_failure = Arc::clone(&execute_failure);
+                                let terminal_stage = Arc::clone(&stage);
+                                let terminal_app = tx_app.as_ref().clone();
+                                let run = Box::pin(record_hooks::trigger_model_execute_chain(
+                                    tx_app.as_ref(),
+                                    RecordAction::Update,
+                                    record,
+                                    Arc::clone(&execute_failure),
+                                    move |event| {
+                                        let cell = Arc::clone(&cell);
+                                        let failure = Arc::clone(&terminal_failure);
+                                        let stage = Arc::clone(&terminal_stage);
+                                        let app = terminal_app.clone();
+                                        let snapshot = event.model.as_record().cloned();
+                                        Box::pin(async move {
+                                            let mut state = take_chain_state(&cell);
+                                            if let Some(record) = snapshot.as_ref() {
+                                                state.apply_model_record(
+                                                    stage.collection.as_ref(),
+                                                    record,
+                                                );
+                                            }
+                                            let result = Box::pin(run_update_execute(
+                                                &app, &stage, &mut state,
+                                            ))
+                                            .await;
+                                            put_chain_state(&cell, state);
+                                            store_stage_result(&failure, result)
+                                        })
+                                    },
+                                ))
+                                .await;
+                                let run = match run {
+                                    Ok(run) => run,
+                                    Err(error) => {
+                                        let state = take_chain_state(&state_cell);
+                                        cleanup_uploads(
+                                            tx_app.as_ref(),
+                                            &collection,
+                                            &id,
+                                            &state.saved_files,
+                                        )
+                                        .await;
+                                        return Err(error);
+                                    }
+                                };
+                                // PocketBase shares the record with the later
+                                // slots; a post-`next()` mutation is applied
+                                // but cannot change a statement that already
+                                // ran.
+                                let mut state = take_chain_state(&state_cell);
+                                state.apply_model_record(&collection, &run.record);
+                                if !run.ran_default {
+                                    // A handler stopped the chain before the
+                                    // UPDATE: answer the model record, write
+                                    // nothing.
+                                    let mut response = run.record.to_api_map();
+                                    response
+                                        .insert("collectionId".to_owned(), json!(collection.id));
+                                    response.insert(
+                                        "collectionName".to_owned(),
+                                        json!(collection.name),
+                                    );
+                                    state.written = Some(response);
+                                }
+                                put_chain_state(&state_cell, state);
+                                Ok(())
+                            }
+                            .await;
+                            if let Err(error) = &result {
+                                Box::pin(fire_write_error_hooks(
+                                    tx_app.as_ref(),
+                                    RecordAction::Update,
+                                    &collection,
+                                    error_record,
+                                    stage.actor.clone(),
+                                    stage.context.clone(),
+                                    error,
+                                ))
+                                .await;
+                                fired.store(true, Ordering::SeqCst);
+                            }
+                            result
+                        }
+                    },
+                    |error| scoped_write_error("Failed to update record.", error),
+                ))
+                .await;
+
+                match written {
+                    Ok(()) => {
+                        let mut state = take_chain_state(&state_cell);
+                        let mut record = match state.written.take() {
+                            Some(record) => record,
+                            None => {
+                                return Err(ApiError::internal(
+                                    "Something went wrong while processing your request.",
+                                ));
+                            }
+                        };
+                        record.insert("collectionId".to_owned(), json!(collection.id));
+                        record.insert("collectionName".to_owned(), json!(collection.name));
+                        Box::pin(cleanup_replaced_files(
+                            app,
+                            collection,
+                            id,
+                            &existing_files,
+                            &record,
+                        ))
+                        .await;
+                        // Go's `OnModelAfterUpdateSuccess` auth hook runs before the
+                        // broadcast hook: a rotated token key detaches the record's live
+                        // clients, so they no longer receive auth-gated events.
+                        if state.token_key_rotated {
+                            unset_clients_auth_for_record(app, collection, id);
+                        }
+                        if let Some(spec) = expand_spec {
+                            expand_record(app, collection, &mut record, spec, auth, request).await;
+                        }
+                        Box::pin(broadcast_record(
+                            app,
+                            collection,
+                            &record,
+                            ferrobase_realtime::RecordAction::Update,
+                        ))
+                        .await;
+                        Ok(RecordWriteOutcome::Done(record))
+                    }
+                    Err(error) => Err(error),
+                }
+            });
+        let update_body_cell = Arc::new(Mutex::new(Some(update_body)));
+        let updated: Result<RecordWriteOutcome<Map<String, Value>>, ApiError> =
+            if let Some(record) = hook_record.clone() {
+                let terminal_body = Arc::clone(&update_body_cell);
+                let terminal_outcome = Arc::clone(&update_outcome);
+                let terminal_failure = Arc::clone(&model_failure);
+                let terminal_snapshot = Arc::clone(&model_snapshot);
+                let run = record_hooks::trigger_model_write_chain(
+                    app,
+                    RecordAction::Update,
+                    record,
+                    Arc::clone(&model_failure),
+                    move |event| {
+                        let body = Arc::clone(&terminal_body);
+                        let outcome = Arc::clone(&terminal_outcome);
+                        let failure = Arc::clone(&terminal_failure);
+                        let snapshot = Arc::clone(&terminal_snapshot);
+                        let model_record = event.model.as_record().cloned();
+                        Box::pin(async move {
+                            *snapshot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = model_record;
+                            let body = body
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                                .expect("the update body runs once");
+                            let result = body.await;
+                            let chained = match &result {
+                                Ok(_) => Ok(()),
+                                Err(error) => {
+                                    store_chain_failure(&failure, error);
+                                    Err(record_hooks::api_error_to_core(error))
+                                }
+                            };
+                            *outcome
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+                            chained
+                        })
+                    },
                 )
                 .await;
-                Ok(record)
-            }
-            Ok(None) => Err(ApiError::not_found()),
-            Err(error) => {
-                tracing::warn!(%error, "update record failed");
-                if error.is_lock_error() {
-                    note_lock_contention();
+                match run {
+                    Err(error) => Err(error),
+                    Ok(run) => match take_chain_result(&update_outcome) {
+                        Some(result) => result,
+                        None => {
+                            // Go's `Save` returned the handler's `nil`: no row was
+                            // written, the endpoint answers the model record.
+                            let mut response = run.record.to_api_map();
+                            response.insert("collectionId".to_owned(), json!(collection.id));
+                            response.insert("collectionName".to_owned(), json!(collection.name));
+                            if let Some(spec) = expand_spec {
+                                expand_record(app, collection, &mut response, spec, auth, request)
+                                    .await;
+                            }
+                            broadcast_record(
+                                app,
+                                collection,
+                                &response,
+                                ferrobase_realtime::RecordAction::Update,
+                            )
+                            .await;
+                            Ok(RecordWriteOutcome::Done(response))
+                        }
+                    },
                 }
-                cleanup_uploads(app, collection, id, &saved_files).await;
-                let unique_errors = normalize_unique_constraint_error(&error, collection);
-                if unique_errors.is_empty() {
-                    Err(ApiError::bad_request("Failed to update record."))
-                } else {
-                    Err(validation_errors(unique_errors, "Failed to update record."))
-                }
-            }
-        }
+            } else {
+                let body = update_body_cell
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .expect("the update body runs once");
+                body.await
+            };
+        updated
     }
     .await;
 
     match updated {
-        Ok(record) => {
+        Ok(RecordWriteOutcome::Done(record)) => {
             if let Some(hook_record) = record_hooks::stored_record(collection, &record) {
-                record_hooks::trigger_model_success(app, RecordAction::Update, hook_record.clone())
-                    .await;
-                record_hooks::trigger_success(
+                // Record success first, then the model after-success slot: the
+                // record proxy sits at priority `-99` on the model chain
+                // (`core/record_model.go:184`, `tools/hook/hook.go:98-100`). A
+                // nested save defers both slots to the outer commit.
+                fire_write_success(
                     app,
                     RecordAction::Update,
-                    &collection.name,
+                    collection,
                     hook_record,
+                    success_original,
                     hook_actor,
                     hook_context,
                 )
                 .await;
             }
-            Ok(record)
+            Ok(RecordWriteOutcome::Done(record))
         }
+        // The query-hook chain stopped before the default read: nothing was
+        // read, validated or written, so no success/error slot fires.
+        Ok(RecordWriteOutcome::Skipped) => Ok(RecordWriteOutcome::Skipped),
         Err(error) => {
-            if let Some(hook_record) = hook_record.take() {
-                record_hooks::trigger_model_error(
+            // A pre-transaction failure (model before/validate, rule, lookup)
+            // still fires the slots here on the pooled app; a write failure
+            // already fired them inside the transaction with the scoped app.
+            if !error_hooks_fired.load(Ordering::SeqCst) {
+                fire_write_error_hooks(
                     app,
                     RecordAction::Update,
-                    hook_record.clone(),
-                    error.message.clone(),
-                )
-                .await;
-                record_hooks::trigger_error(
-                    app,
-                    RecordAction::Update,
-                    &collection.name,
-                    hook_record,
+                    collection,
+                    hook_record.take(),
                     hook_actor,
                     hook_context,
-                    error.message.clone(),
+                    &error,
                 )
                 .await;
             }
@@ -1515,6 +2892,765 @@ fn sync_create_hook_record(record: &mut Option<Record>, data: &Map<String, Value
     record.set(field, value.clone());
 }
 
+/// What one record save's model-lifecycle chain produced.
+///
+/// PocketBase's `App.Save` returns the handler's own `nil` when a model
+/// lifecycle handler stops the chain without `next()` (`core/db.go:262-336`):
+/// the row is not written but the operation still reports success.
+pub(crate) enum ModelSaveOutcome {
+    /// The chain's terminal default ran; carries the row it wrote.
+    Written(Map<String, Value>),
+    /// A handler returned without `event.next()`: nothing was written and the
+    /// event record carries the handler's view of the model.
+    Skipped(Record),
+}
+
+/// A one-shot slot a model chain's terminal default stores its result in.
+type ChainResultSlot<T> = Arc<Mutex<Option<Result<T, ApiError>>>>;
+
+/// The boxed future a model chain default awaits (its output is the pipeline
+/// value the terminal stores).
+type BoxedApiFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, ApiError>> + Send>>;
+
+/// Takes a chain terminal's state out of its one-shot slot.
+///
+/// A PocketBase chain terminal must be `'static`, so the state the default body
+/// owns lives on an `Arc<Mutex<Option<_>>>` while the chain runs. `event.next()`
+/// is one-shot, so a terminal runs at most once.
+fn take_chain_state<T>(slot: &Arc<Mutex<Option<T>>>) -> T {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .expect("a chain terminal runs once")
+}
+
+/// Puts a chain terminal's state back after its stage ran.
+fn put_chain_state<T>(slot: &Arc<Mutex<Option<T>>>, state: T) {
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+}
+
+/// Takes the result a chain terminal stored for its caller.
+fn take_chain_result<T>(slot: &Arc<Mutex<Option<T>>>) -> Option<T> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+/// Takes the failure a chain terminal stored on the shared [`ModelChainFailure`].
+fn take_chain_failure(failure: &record_hooks::ModelChainFailure) -> Option<ApiError> {
+    take_chain_result(failure)
+}
+
+/// The mutable state PocketBase's `OnModelUpdate` default body owns.
+///
+/// The root chain's terminal default runs the validate and execute chains, and
+/// those chains' terminals must be `'static`, so the storage map and the staged
+/// uploads travel through a one-shot slot while the chain runs. PocketBase
+/// shares one `*core.Record` across every slot, so each stage applies the model
+/// it observed back to the map the SQL is built from.
+struct UpdateWriteState {
+    /// The values the UPDATE is built from (and the record the stages hydrate).
+    merged: Map<String, Value>,
+    /// Files staged by the upload pass; cleaned up on later failures.
+    saved_files: Vec<(String, String)>,
+    /// Whether the stored token key was replaced (password/email change or an
+    /// execute handler's explicit change); drives the post-commit client detach.
+    token_key_rotated: bool,
+    /// The stored row (or the model record when the execute chain was stopped
+    /// before the UPDATE), set by the execute stage.
+    written: Option<Map<String, Value>>,
+}
+
+impl UpdateWriteState {
+    /// Applies a model event's record to the storage map the SQL is built from.
+    fn apply_model_record(&mut self, collection: &Collection, record: &Record) {
+        record_hooks::apply_hook_record(collection, &mut self.merged, record);
+    }
+
+    /// Hydrates the record the current storage map represents.
+    fn chain_record(&self, collection: &Collection) -> Option<Record> {
+        record_hooks::submitted_record(collection, &self.merged)
+    }
+}
+
+/// The immutable inputs the update pipeline's nested stage defaults own.
+///
+/// Bundled so the chain terminals stay `'static` and the stage functions keep a
+/// readable argument list: the values are the ones the previous inline body
+/// captured before the validate/execute stages ran.
+struct UpdateStageContext {
+    collection: Arc<Collection>,
+    id: String,
+    actor: Option<Actor>,
+    context: RequestContext,
+    auth_form: AuthPasswordForm,
+    passwords: PasswordHashes,
+    submitted_passwords: std::collections::BTreeSet<String>,
+    submitted_id: Option<Value>,
+    existing_email: Option<String>,
+    /// Upload-pass field errors, merged into the schema pass.
+    upload_errors: Vec<ferrobase_schema::ValidationError>,
+    /// The stored hidden auth columns, used for the save-hook token rotation.
+    raw_auth: Option<RawAuthColumns>,
+}
+
+/// Runs the update `OnModelValidate` default body.
+///
+/// PocketBase's `OnModelValidate` terminal default is the record validate proxy
+/// (the per-field `ValidateValue` pass) and `RecordUpsert.Submit`'s schema
+/// validation, followed by the save-hook password hashing
+/// (`core/db.go:252-336`, `core/record_model.go:1414-1434`). Running it inside
+/// `event.next()` means a post-`next()` handler observes the completed
+/// validation and its error reaches `next().await?`; the token-key rotation
+/// belongs to the execute stage (`onRecordSaveExecute`, priority 99).
+async fn run_update_validation(
+    app: &App,
+    stage: &UpdateStageContext,
+    state: &mut UpdateWriteState,
+) -> Result<(), ApiError> {
+    let collection = stage.collection.as_ref();
+    let id = stage.id.as_str();
+    // PocketBase's `OnRecordValidate` stage: immediately after `OnModelValidate`
+    // and before the schema validation pass. The hook sees the bcrypt hash;
+    // `restore_password_plaintext` below only affects the schema checks. A
+    // handler mutation is applied to the values that are validated and written.
+    if let Some(record) = state.chain_record(collection) {
+        let record = match record_hooks::trigger_validate(
+            app,
+            RecordAction::Update,
+            collection,
+            record,
+            stage.actor.clone(),
+            stage.context.clone(),
+        )
+        .await
+        {
+            Ok(record) => record,
+            Err(error) => {
+                cleanup_uploads(app, collection, id, &state.saved_files).await;
+                return Err(error);
+            }
+        };
+        state.apply_model_record(collection, &record);
+    }
+    // The validate hook payload carries the bcrypt hash computed before the
+    // hooks; the schema pass below still sees the plain value so Go's
+    // min/max/bcrypt field errors stay readable.
+    restore_password_plaintext(&mut state.merged, &stage.passwords);
+    let mut schema_errors = collection.validate_record_values(&state.merged).err();
+    // Go's `TextField.ValidateValue` rejects any PK change on an existing record
+    // (`validation_pk_change`), including an empty/numeric/`null` id
+    // (`PrepareValue` casts the raw value to string first).
+    if let Some(submitted_id) = stage.submitted_id.as_ref()
+        && cast_to_string(submitted_id) != id
+    {
+        let error = ferrobase_schema::ValidationError::new(
+            "validation_pk_change",
+            "The record primary key cannot be changed.",
+        )
+        .at("id");
+        schema_errors.get_or_insert_with(Vec::new).insert(0, error);
+    }
+    let mut errors = schema_errors.unwrap_or_default();
+    errors.extend(validate_storage_constraints(app, collection, &state.merged, Some(id)).await);
+    if !stage.upload_errors.is_empty() {
+        errors = combine_upload_errors(stage.upload_errors.clone(), Some(errors));
+    }
+    if !errors.is_empty() {
+        cleanup_uploads(app, collection, id, &state.saved_files).await;
+        return Err(validation_errors(errors, "Failed to update record."));
+    }
+    if let Err(error) = hash_password_fields_before_write(
+        collection,
+        &mut state.merged,
+        &stage.submitted_passwords,
+        &stage.passwords.hashes,
+        "Failed to update record.",
+    ) {
+        cleanup_uploads(app, collection, id, &state.saved_files).await;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Runs the update `OnModelUpdateExecute` default body inside the write
+/// transaction.
+///
+/// This is PocketBase's `OnRecordUpdateExecute` terminal (`onRecordSaveExecute`
+/// at priority 99, `core/record_model.go:1443-1481`): the record execute slot,
+/// the save-hook token-key rotation and the UPDATE. Running it inside
+/// `event.next()` means a post-`next()` execute handler observes the stored row
+/// and its error reaches `next().await?`.
+async fn run_update_execute(
+    tx_app: &App,
+    stage: &UpdateStageContext,
+    state: &mut UpdateWriteState,
+) -> Result<(), ApiError> {
+    let collection = stage.collection.as_ref();
+    let id = stage.id.as_str();
+    if let Some(record) = state.chain_record(collection) {
+        // PocketBase's `OnRecordUpdateExecute`: the last hook before the UPDATE
+        // SQL; handler mutations are persisted.
+        let record = match record_hooks::trigger_execute(
+            tx_app,
+            RecordAction::Update,
+            collection,
+            record,
+            stage.actor.clone(),
+            stage.context.clone(),
+        )
+        .await
+        {
+            Ok(record) => record,
+            Err(error) => {
+                cleanup_uploads(tx_app, collection, id, &state.saved_files).await;
+                return Err(error);
+            }
+        };
+        state.apply_model_record(collection, &record);
+    }
+    // Go's `onRecordSaveExecute` (priority 99, after the user execute handlers):
+    // rotate the token key whenever the password or the email changed, so
+    // previously issued JWTs (REST and realtime) die. The condition mirrors
+    // PocketBase's `lastSavedRecord.TokenKey() == e.Record.TokenKey()` guard
+    // (`core/record_model.go:1443-1460`): the shared auth merge already rotated
+    // the key for the pre-hook values, in which case the current key differs
+    // from the stored one and must not be replaced again.
+    if collection.collection_type == ferrobase_schema::CollectionType::Auth
+        && let Some(raw) = stage.raw_auth.as_ref()
+    {
+        let password_changed = !stage.auth_form.password().is_empty();
+        let email_changed =
+            state.merged.get("email").and_then(Value::as_str) != stage.existing_email.as_deref();
+        let key_unchanged = state
+            .merged
+            .get("tokenKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            == raw.token_key;
+        if key_unchanged && (password_changed || email_changed) {
+            state
+                .merged
+                .insert("tokenKey".to_owned(), json!(random_auth_token()));
+        }
+    }
+    state.token_key_rotated = stage.raw_auth.as_ref().is_some_and(|raw| {
+        state
+            .merged
+            .get("tokenKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            != raw.token_key
+    });
+    let statement = match update_statement(collection, &state.merged, id) {
+        Ok(statement) => statement,
+        Err(error) => {
+            tracing::warn!(%error, "update record query build failed");
+            cleanup_uploads(tx_app, collection, id, &state.saved_files).await;
+            return Err(ApiError::internal(
+                "Something went wrong while processing your request.",
+            ));
+        }
+    };
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
+    let collection_for_query = Arc::new(collection.clone());
+    let id_for_query = id.to_owned();
+    let result = tx_app
+        .db()
+        .with_write_transaction(move |conn| {
+            conn.execute(&sql, params_from_iter(values.iter()))?;
+            query_one_by_id(conn, &collection_for_query, &id_for_query)
+        })
+        .await;
+
+    match result {
+        Ok(Some(record)) => {
+            // Go's token-key rotation hook runs after the record UPDATE and
+            // deletes the pending OTPs through `app.Delete`
+            // (`core/otp_model.go`), i.e. the model-delete slots fire inside
+            // this same transaction.
+            if state.token_key_rotated
+                && let Err(error) =
+                    delete_otps_for_record_model(tx_app, &collection.name, &collection.id, id).await
+            {
+                cleanup_uploads(tx_app, collection, id, &state.saved_files).await;
+                return Err(error);
+            }
+            state.written = Some(record);
+            Ok(())
+        }
+        Ok(None) => Err(ApiError::not_found()),
+        Err(error) => {
+            tracing::warn!(%error, "update record failed");
+            if error.is_lock_error() {
+                note_lock_contention();
+            }
+            cleanup_uploads(tx_app, collection, id, &state.saved_files).await;
+            let unique_errors = normalize_unique_constraint_error(&error, collection);
+            let failure = if unique_errors.is_empty() {
+                ApiError::bad_request("Failed to update record.")
+            } else {
+                validation_errors(unique_errors, "Failed to update record.")
+            };
+            Err(crate::hook_errors::with_driver_error(failure, &error))
+        }
+    }
+}
+
+/// The state PocketBase's `OnModelCreate` default body owns for an internal
+/// record create (see [`create_record_internal`]).
+///
+/// The model chain's terminal default must be `'static`, so the prepared values
+/// live here and the storage map travels on an `Arc<Mutex<Option<_>>>` slot
+/// while a nested chain (validate/execute) runs.
+struct InternalCreateState {
+    app: App,
+    collection: Collection,
+    data: Map<String, Value>,
+    submitted_id: Option<String>,
+    auth: Option<AuthContext>,
+    request_info: RequestInfo,
+    auth_form: AuthPasswordForm,
+    passwords: PasswordHashes,
+    submitted_passwords: std::collections::BTreeSet<String>,
+    actor: Option<Actor>,
+    context: RequestContext,
+    error_record: Option<Record>,
+    error_hooks_fired: Arc<AtomicBool>,
+    /// The row the INSERT returned, once the execute stage wrote it.
+    written: Option<Map<String, Value>>,
+    /// The record the model chain carried last (the execute-stage default's
+    /// final value), used for the response when a handler stopped the chain.
+    event_record: Option<Record>,
+}
+
+impl InternalCreateState {
+    /// Applies the model event's record to the storage map the SQL is built
+    /// from.
+    fn apply_model_record(&mut self, record: &Record) {
+        record_hooks::apply_hook_record(&self.collection, &mut self.data, record);
+    }
+
+    /// Hydrates the record the current storage map represents.
+    fn chain_record(&self) -> Option<Record> {
+        record_hooks::submitted_record(&self.collection, &self.data)
+    }
+
+    /// The pre-write checks PocketBase runs inside `recordCreate`'s submit
+    /// (`apis/record_crud.go:300-390`): the create rule, the auth password form
+    /// and the request-size guard. Running them inside the chain default makes a
+    /// failure fire the after-error slots exactly once, like every other save
+    /// failure.
+    async fn prepare(&self) -> Result<(), ApiError> {
+        Box::pin(ensure_create_rule(
+            &self.app,
+            &self.collection,
+            &self.data,
+            self.submitted_id.as_deref(),
+            self.auth.as_ref(),
+            Some(&self.request_info),
+        ))
+        .await?;
+        // Go's OAuth2 internal create runs the real `recordCreate` handler, so
+        // the create-time password/confirmation rules apply here as well.
+        let password_form_errors = auth_password_form_errors(
+            &self.collection,
+            &self.auth_form,
+            true,
+            false,
+            None,
+            &self.data,
+            None,
+        );
+        if !password_form_errors.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Failed to create record.",
+                Value::Object(password_form_errors),
+            ));
+        }
+        // Same create-rule dummy-export error as the HTTP create path.
+        if !is_superuser(self.auth.as_ref())
+            && let Some(password) = self
+                .passwords
+                .plaintext
+                .get("password")
+                .and_then(Value::as_str)
+            && password.len() > ferrobase_auth::password::MAX_PASSWORD_BYTES
+        {
+            return Err(ApiError::bad_request("Failed to create record."));
+        }
+        Ok(())
+    }
+
+    /// PocketBase's one-off `OnModelCreate` default body.
+    ///
+    /// Runs inside the handler's `event.next()` (`core/db.go:262-336`): the
+    /// `OnModelValidate` chain, the `OnModelCreateExecute` chain and the INSERT.
+    /// Every failure returns to `next().await?` and the caller maps it back to
+    /// the pipeline's [`ApiError`].
+    async fn run_save(mut self) -> Result<ModelSaveOutcome, ApiError> {
+        Box::pin(self.prepare()).await?;
+        // The values the HTTP create pipeline fills after its own rule/password
+        // checks: the forced superuser `verified` flag and the autodate fields.
+        // The hook record mirrors them, like Go's shared `*core.Record`.
+        force_superuser_verified(&self.collection, &mut self.data);
+        sync_create_hook_record(&mut self.event_record, &self.data, "verified");
+        populate_autodate_values(&self.collection, &mut self.data, true);
+        for field in &self.collection.fields {
+            if field.field_type == FieldType::Autodate {
+                sync_create_hook_record(&mut self.event_record, &self.data, &field.name);
+            }
+        }
+        self = Box::pin(run_internal_create_validate(self)).await?;
+        self = Box::pin(run_internal_create_execute(self)).await?;
+        match self.written {
+            Some(row) => Ok(ModelSaveOutcome::Written(row)),
+            None => Ok(ModelSaveOutcome::Skipped(
+                self.event_record
+                    .expect("the execute chain carries the model record"),
+            )),
+        }
+    }
+}
+
+/// Runs PocketBase's `OnModelValidate` chain for an internal create.
+///
+/// The terminal default is the record validation pass (`OnRecordValidate` then
+/// the schema/storage validation), so a handler that returns without
+/// `event.next()` skips it and the save **continues** to the execute stage: Go's
+/// `ValidateWithContext` returns the handler's `nil` and `create` proceeds
+/// (`core/db.go:309-323`).
+async fn run_internal_create_validate(
+    state: InternalCreateState,
+) -> Result<InternalCreateState, ApiError> {
+    let Some(record) = record_hooks::submitted_record(&state.collection, &state.data) else {
+        return Ok(state);
+    };
+    let app = state.app.clone();
+    let failure = record_hooks::model_chain_failure();
+    let cell = Arc::new(Mutex::new(Some(state)));
+    let terminal_cell = Arc::clone(&cell);
+    let terminal_failure = Arc::clone(&failure);
+    let run = Box::pin(record_hooks::trigger_model_validate_chain(
+        &app,
+        RecordAction::Create,
+        record,
+        Arc::clone(&failure),
+        move |event| {
+            let cell = Arc::clone(&terminal_cell);
+            let failure = Arc::clone(&terminal_failure);
+            let snapshot = event.model.as_record().cloned();
+            Box::pin(async move {
+                let mut state = take_chain_state(&cell);
+                if let Some(record) = snapshot.as_ref() {
+                    state.apply_model_record(record);
+                }
+                let result = Box::pin(run_internal_create_validation(&mut state)).await;
+                // PocketBase shares the record with the model event; the
+                // service path needs the same write-back as the HTTP create
+                // (see `run_create_validate`).
+                if result.is_ok() {
+                    record_hooks::sync_model_event_record(event, state.chain_record());
+                }
+                put_chain_state(&cell, state);
+                store_stage_result(&failure, result)
+            })
+        },
+    ))
+    .await?;
+    let mut state = take_chain_state(&cell);
+    if let Some(error) = take_chain_failure(&failure) {
+        return Err(error);
+    }
+    // When the chain ran, its terminal already applied the handler's model and
+    // the `OnRecordValidate` mutation to the storage map; re-applying the
+    // terminal's snapshot would clobber that pass. When a handler stopped the
+    // chain, the final model is all the later stages must see.
+    if !run.ran_default {
+        state.apply_model_record(&run.record);
+    }
+    state.event_record = Some(run.record);
+    Ok(state)
+}
+
+/// The `OnRecordValidate` + schema validation pass of an internal create.
+async fn run_internal_create_validation(state: &mut InternalCreateState) -> Result<(), ApiError> {
+    let InternalCreateState {
+        app,
+        collection,
+        data,
+        auth_form,
+        passwords,
+        submitted_passwords,
+        actor,
+        context,
+        ..
+    } = state;
+    // PocketBase's `OnModelValidate` stage (see the HTTP create path).
+    if let Some(record) = record_hooks::submitted_record(collection, data)
+        && record_hooks::has_validate_hook(app)
+    {
+        // PocketBase's `OnRecordValidate` stage (see the HTTP create path);
+        // a handler mutation is applied to the values written below.
+        let record = record_hooks::trigger_validate(
+            app,
+            RecordAction::Create,
+            collection,
+            record,
+            actor.clone(),
+            context.clone(),
+        )
+        .await?;
+        record_hooks::apply_hook_record(collection, data, &record);
+    }
+    // The validate hook already saw the bcrypt hash; restore the plain value
+    // for the schema password checks only.
+    restore_password_plaintext(data, passwords);
+    let mut errors = collection
+        .validate_record_values(data)
+        .err()
+        .unwrap_or_default();
+    errors.extend(validate_storage_constraints(app, collection, data, None).await);
+    if !errors.is_empty() {
+        return Err(validation_errors(errors, "Failed to create record."));
+    }
+    hash_password_fields_before_write(
+        collection,
+        data,
+        submitted_passwords,
+        &passwords.hashes,
+        "Failed to create record.",
+    )?;
+    let _ = auth_form;
+    Ok(())
+}
+
+/// Runs PocketBase's `OnModelCreateExecute` chain and the INSERT inside the
+/// write transaction (`core/db.go:283-336`).
+async fn run_internal_create_execute(
+    state: InternalCreateState,
+) -> Result<InternalCreateState, ApiError> {
+    let collection = state.collection.clone();
+    let writer = state.app.clone();
+    let fired = Arc::clone(&state.error_hooks_fired);
+    let error_record = state.error_record.clone();
+    let actor = state.actor.clone();
+    let context = state.context.clone();
+    let cell = Arc::new(Mutex::new(Some(state)));
+    let transaction_cell = Arc::clone(&cell);
+    let written = Box::pin(writer.transaction_scoped(
+        move |tx_app| {
+            let cell = Arc::clone(&transaction_cell);
+            let fired = Arc::clone(&fired);
+            let error_record = error_record.clone();
+            let actor = actor.clone();
+            let context = context.clone();
+            let collection = collection.clone();
+            async move {
+                let result: Result<(), ApiError> = async {
+                    let mut state = take_chain_state(&cell);
+                    let Some(record) =
+                        record_hooks::submitted_record(&state.collection, &state.data)
+                    else {
+                        let result =
+                            Box::pin(insert_internal_create_row(&mut state, tx_app.as_ref())).await;
+                        put_chain_state(&cell, state);
+                        return result;
+                    };
+                    put_chain_state(&cell, state);
+                    let failure = record_hooks::model_chain_failure();
+                    let execute_app = tx_app.as_ref().clone();
+                    let run = Box::pin(record_hooks::trigger_model_execute_chain(
+                        tx_app.as_ref(),
+                        RecordAction::Create,
+                        record,
+                        Arc::clone(&failure),
+                        {
+                            let cell = Arc::clone(&cell);
+                            let failure = Arc::clone(&failure);
+                            move |event| {
+                                let cell = Arc::clone(&cell);
+                                let failure = Arc::clone(&failure);
+                                let execute_app = execute_app.clone();
+                                let snapshot = event.model.as_record().cloned();
+                                Box::pin(async move {
+                                    let mut state = take_chain_state(&cell);
+                                    if let Some(record) = snapshot.as_ref() {
+                                        state.apply_model_record(record);
+                                    }
+                                    let result = Box::pin(run_internal_create_execute_stage(
+                                        &mut state,
+                                        &execute_app,
+                                    ))
+                                    .await;
+                                    put_chain_state(&cell, state);
+                                    store_stage_result(&failure, result)
+                                })
+                            }
+                        },
+                    ))
+                    .await?;
+                    if let Some(error) = take_chain_failure(&failure) {
+                        return Err(error);
+                    }
+                    let mut state = take_chain_state(&cell);
+                    // The execute terminal already applied the handler's
+                    // model and the `OnRecordExecute` mutation to the storage
+                    // map the SQL consumed; the success/response record is
+                    // the value that write produced.
+                    state.event_record = state.chain_record().or(Some(run.record));
+                    put_chain_state(&cell, state);
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = &result {
+                    fire_write_error_hooks(
+                        tx_app.as_ref(),
+                        RecordAction::Create,
+                        &collection,
+                        error_record,
+                        actor,
+                        context,
+                        error,
+                    )
+                    .await;
+                    fired.store(true, Ordering::SeqCst);
+                }
+                result
+            }
+        },
+        |error| scoped_write_error("Failed to create record.", error),
+    ))
+    .await;
+    let state = take_chain_state(&cell);
+    match written {
+        Ok(()) => Ok(state),
+        Err(error) => Err(error),
+    }
+}
+
+/// The execute-stage default: the record execute slot and the INSERT.
+async fn run_internal_create_execute_stage(
+    state: &mut InternalCreateState,
+    tx_app: &App,
+) -> Result<(), ApiError> {
+    if let Some(record) = record_hooks::submitted_record(&state.collection, &state.data) {
+        // PocketBase's `OnRecordCreateExecute` stage (see the HTTP create path):
+        // mutations are persisted by the INSERT below.
+        let record = Box::pin(record_hooks::trigger_execute(
+            tx_app,
+            RecordAction::Create,
+            &state.collection,
+            record,
+            state.actor.clone(),
+            state.context.clone(),
+        ))
+        .await?;
+        state.apply_model_record(&record);
+    }
+    Box::pin(insert_internal_create_row(state, tx_app)).await
+}
+
+/// The INSERT of an internal create (Go's `OnModelCreateExecute` terminal).
+async fn insert_internal_create_row(
+    state: &mut InternalCreateState,
+    tx_app: &App,
+) -> Result<(), ApiError> {
+    let InternalCreateState {
+        collection, data, ..
+    } = state;
+    let statement = insert_statement(collection, data).map_err(|error| {
+        tracing::warn!(%error, "internal record create query build failed");
+        ApiError::internal("Something went wrong while processing your request.")
+    })?;
+    let values = dbx_bind_values(&statement);
+    let sql = statement.sql;
+    // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
+    // as soon as a real superuser is created
+    // (`core/record_model_superusers.go`). Doing it in the same write keeps
+    // `_superusers` from ever exposing both accounts, even transiently.
+    let delete_installer = collection.name == "_superusers"
+        && data
+            .get("email")
+            .and_then(Value::as_str)
+            .is_some_and(|email| !ferrobase_core::is_installer_email(email));
+    let installer_cleanup = if delete_installer {
+        match installer_cleanup_statement() {
+            Ok(statement) => Some(statement),
+            Err(error) => {
+                tracing::warn!(%error, "internal installer cleanup build failed");
+                return Err(ApiError::internal(
+                    "Something went wrong while processing your request.",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let collection_for_query = Arc::new(collection.clone());
+    let id_for_query = data
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let result = tx_app
+        .db()
+        .with_write_transaction(move |conn| {
+            conn.execute(&sql, params_from_iter(values.iter()))?;
+            if let Some((cleanup_sql, cleanup_values)) = installer_cleanup.as_ref() {
+                conn.execute(cleanup_sql, params_from_iter(cleanup_values.iter()))?;
+            }
+            query_one_by_id(conn, &collection_for_query, &id_for_query)
+        })
+        .await;
+    match result {
+        Ok(Some(record)) => {
+            state.written = Some(record);
+            Ok(())
+        }
+        Ok(None) => Err(ApiError::internal(
+            "Something went wrong while processing your request.",
+        )),
+        Err(error) => {
+            tracing::warn!(%error, "internal record create failed");
+            let unique_errors = normalize_unique_constraint_error(&error, collection);
+            let failure = if unique_errors.is_empty() {
+                ApiError::bad_request("Failed to create record.")
+            } else {
+                validation_errors(unique_errors, "Failed to create record.")
+            };
+            Err(crate::hook_errors::with_driver_error(failure, &error))
+        }
+    }
+}
+
+/// Stores a terminal default's failure on the chain's slot and returns it to
+/// the handler's `event.next()` as the typed core error.
+fn store_stage_result(
+    failure: &record_hooks::ModelChainFailure,
+    result: Result<(), ApiError>,
+) -> Result<(), ferrobase_core::Error> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            store_chain_failure(failure, &error);
+            Err(record_hooks::api_error_to_core(&error))
+        }
+    }
+}
+
+/// Stores the pipeline's exact [`ApiError`] on a chain failure slot.
+fn store_chain_failure(failure: &record_hooks::ModelChainFailure, error: &ApiError) {
+    *failure
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.clone());
+}
+
 /// Creates a record without file uploads, as PocketBase's internal
 /// `POST /api/collections/{collection}/records` request (used by the OAuth2
 /// flow and other server-side writes).
@@ -1527,10 +3663,14 @@ fn sync_create_hook_record(record: &mut Option<Record>, data: &Map<String, Value
 /// broadcast.
 ///
 /// The `on_record_create*` hooks fire here (see [`crate::record_hooks`]): the
-/// before slot after the submitted data is prepared and has an id, the success
-/// slot after the row is broadcast, and the error slot on every later failure.
-/// The HTTP create handler wires the same trigger points into its own inline
-/// pipeline, so both paths fire exactly once.
+/// before slot after the submitted data is prepared and has an id (the fields
+/// it sets on `event.record` are written back into the values that are
+/// validated and inserted), the success slot after the row is broadcast, and
+/// the error slot on every later failure. The model slots run as PocketBase's
+/// nested chains ([`record_hooks::trigger_model_chain`]): the root
+/// `OnModelCreate` chain's default is the rest of the save. The HTTP create
+/// handler wires the same trigger points into its own pipeline, so both paths
+/// fire exactly once.
 pub(crate) async fn create_record_internal(
     app: &App,
     collection: &Collection,
@@ -1574,7 +3714,6 @@ pub(crate) async fn create_record_internal(
         true,
     );
     let mut data = merged_data;
-    let record_id = record.id().to_owned();
 
     let request_info = request
         .cloned()
@@ -1585,217 +3724,192 @@ pub(crate) async fn create_record_internal(
         .with_body(body);
     // PocketBase's `OnRecordCreate` stage for the internal create: the data is
     // prepared and has an id, but the create rule and validation have not run
-    // yet. A hook error aborts before anything is written.
+    // yet. A hook error aborts before anything is written. The returned record
+    // carries the handler's mutations (PocketBase persists the same
+    // `*core.Record` the hook changed, `core/record_model.go:75-90`), so they
+    // are written back into the values below and travel with the record the
+    // later model slots see.
     let hook_actor = record_hooks::actor_from_auth(auth);
     let hook_context = record_hooks::request_context(auth, Some(&request_info));
     let mut hook_record = Some(record);
+    if let Some(record) = hook_record.take() {
+        match Box::pin(record_hooks::trigger_before(
+            app,
+            RecordAction::Create,
+            &collection.name,
+            record,
+            hook_actor.clone(),
+            hook_context.clone(),
+        ))
+        .await
+        {
+            Ok(record) => {
+                record_hooks::apply_hook_record(collection, &mut data, &record);
+                hook_record = Some(record);
+            }
+            Err(error) => return Err(error),
+        }
+    }
     // The error slot reports the record as submitted at the before stage
     // (before the pipeline fills autodates; the password is already the bcrypt
     // hash the hooks see), while the working record below stays in sync for the
     // later model hook stages.
     let error_record = hook_record.clone();
-    if let Some(record) = hook_record.as_ref()
-        && let Err(error) = record_hooks::trigger_before(
+
+    // Set when the write transaction fires the after-error slots inside its
+    // scope; the outer error branch then leaves them alone (fire once).
+    let error_hooks_fired = Arc::new(AtomicBool::new(false));
+    let state = InternalCreateState {
+        app: app.clone(),
+        collection: collection.clone(),
+        data,
+        submitted_id,
+        auth: auth.cloned(),
+        request_info,
+        auth_form,
+        passwords,
+        submitted_passwords,
+        actor: hook_actor.clone(),
+        context: hook_context.clone(),
+        error_record: error_record.clone(),
+        error_hooks_fired: Arc::clone(&error_hooks_fired),
+        written: None,
+        event_record: hook_record.clone(),
+    };
+    // PocketBase's `OnModelCreate` is the root chain: its terminal default is
+    // the rest of the save — validation, the execute slot and the INSERT
+    // (`core/db.go:262-336`). A handler that returns without `event.next()`
+    // writes nothing and Go's `Save` still reports success, so the operation
+    // answers the model record.
+    let created: Result<ModelSaveOutcome, ApiError> = if let Some(record) = hook_record {
+        let failure = record_hooks::model_chain_failure();
+        let cell: Arc<Mutex<Option<InternalCreateState>>> = Arc::new(Mutex::new(Some(state)));
+        let outcome: Arc<Mutex<Option<Result<ModelSaveOutcome, ApiError>>>> =
+            Arc::new(Mutex::new(None));
+        let terminal_cell = Arc::clone(&cell);
+        let terminal_failure = Arc::clone(&failure);
+        let terminal_outcome = Arc::clone(&outcome);
+        let run = Box::pin(record_hooks::trigger_model_write_chain(
             app,
             RecordAction::Create,
-            &collection.name,
-            record.clone(),
-            hook_actor.clone(),
-            hook_context.clone(),
-        )
-        .await
-    {
-        return Err(error);
-    }
-
-    let created: Result<Map<String, Value>, ApiError> = async {
-        // PocketBase's `OnModelCreate` stage for the internal create: after the
-        // outer record-before slot, before the create rule/validation.
-        if let Some(record) = hook_record.as_ref() {
-            record_hooks::trigger_model_before(app, RecordAction::Create, record.clone()).await?;
+            record,
+            Arc::clone(&failure),
+            move |event| {
+                let cell = Arc::clone(&terminal_cell);
+                let failure = Arc::clone(&terminal_failure);
+                let outcome = Arc::clone(&terminal_outcome);
+                let snapshot = event.model.as_record().cloned();
+                Box::pin(async move {
+                    let mut state = take_chain_state(&cell);
+                    if let Some(record) = snapshot.as_ref() {
+                        state.apply_model_record(record);
+                    }
+                    let result = Box::pin(state.run_save()).await;
+                    // PocketBase shares one `*core.Record` across the chain:
+                    // publish the default's final model on the root event so a
+                    // post-`next()` handler observes it.
+                    if let Ok(ModelSaveOutcome::Skipped(record)) = &result {
+                        event.model = ModelValue::Record(record.clone());
+                    }
+                    let chained = match &result {
+                        Ok(_) => Ok(()),
+                        Err(error) => {
+                            store_chain_failure(&failure, error);
+                            Err(record_hooks::api_error_to_core(error))
+                        }
+                    };
+                    *outcome
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+                    chained
+                })
+            },
+        ))
+        .await;
+        match run {
+            Err(error) => Err(error),
+            Ok(run) => match take_chain_result(&outcome) {
+                Some(Ok(outcome)) => Ok(outcome),
+                Some(Err(error)) => Err(error),
+                // A handler returned before `next()`: the terminal default
+                // never ran, nothing was written and `Save` reports success
+                // with the model record the event carries.
+                None => Ok(ModelSaveOutcome::Skipped(run.record)),
+            },
         }
-        ensure_create_rule(
-            app,
-            collection,
-            &data,
-            submitted_id.as_deref(),
-            auth,
-            Some(&request_info),
-        )
-        .await?;
-        // Go's OAuth2 internal create runs the real `recordCreate` handler, so the
-        // create-time password/confirmation rules apply here as well.
-        let password_form_errors =
-            auth_password_form_errors(collection, &auth_form, true, false, None, &data, None);
-        if !password_form_errors.is_empty() {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "Failed to create record.",
-                Value::Object(password_form_errors),
-            ));
-        }
-        force_superuser_verified(collection, &mut data);
-        sync_create_hook_record(&mut hook_record, &data, "verified");
-        // Same create-rule dummy-export error as the HTTP create path (the OAuth2
-        // internal create runs the real `recordCreate` handler).
-        if !is_superuser(auth)
-            && let Some(password) = passwords.plaintext.get("password").and_then(Value::as_str)
-            && password.len() > ferrobase_auth::password::MAX_PASSWORD_BYTES
-        {
-            return Err(ApiError::bad_request("Failed to create record."));
-        }
-
-        populate_autodate_values(collection, &mut data, true);
-        for field in &collection.fields {
-            if field.field_type == FieldType::Autodate {
-                sync_create_hook_record(&mut hook_record, &data, &field.name);
-            }
-        }
-
-        // PocketBase's `OnModelValidate` stage (see the HTTP create path).
-        if let Some(record) = hook_record.clone()
-            && let Err(error) =
-                record_hooks::trigger_model_validate(app, RecordAction::Create, record).await
-        {
-            return Err(error);
-        }
-        // The validate hook already saw the bcrypt hash; restore the plain value
-        // for the schema password checks only.
-        restore_password_plaintext(&mut data, &passwords);
-        let mut errors = collection
-            .validate_record_values(&data)
-            .err()
-            .unwrap_or_default();
-        errors.extend(validate_storage_constraints(app, collection, &data, None).await);
-        if !errors.is_empty() {
-            return Err(validation_errors(errors, "Failed to create record."));
-        }
-        hash_password_fields_before_write(
-            collection,
-            &mut data,
-            &submitted_passwords,
-            &passwords.hashes,
-            "Failed to create record.",
-        )?;
-        for field in &submitted_passwords {
-            sync_create_hook_record(&mut hook_record, &data, field);
-        }
-
-        // PocketBase's `OnModelCreateExecute` stage (see the HTTP create path).
-        if let Some(record) = hook_record.clone()
-            && let Err(error) =
-                record_hooks::trigger_model_execute(app, RecordAction::Create, record).await
-        {
-            return Err(error);
-        }
-
-        let statement = insert_statement(collection, &data).map_err(|error| {
-            tracing::warn!(%error, "internal record create query build failed");
-            ApiError::internal("Something went wrong while processing your request.")
-        })?;
-        let values = dbx_bind_values(&statement);
-        let sql = statement.sql;
-        // Go's `pbSuperusersRecordSaveExec` hook deletes the installer placeholder
-        // as soon as a real superuser is created
-        // (`core/record_model_superusers.go`). Doing it in the same write keeps
-        // `_superusers` from ever exposing both accounts, even transiently.
-        let delete_installer = collection.name == "_superusers"
-            && data
-                .get("email")
-                .and_then(Value::as_str)
-                .is_some_and(|email| !ferrobase_core::is_installer_email(email));
-        let installer_cleanup = if delete_installer {
-            match installer_cleanup_statement() {
-                Ok(statement) => Some(statement),
-                Err(error) => {
-                    tracing::warn!(%error, "internal installer cleanup build failed");
-                    return Err(ApiError::internal(
-                        "Something went wrong while processing your request.",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
-        let collection_for_query = Arc::new(collection.clone());
-        let id_for_query = record_id.clone();
-        let result = app
-            .db()
-            .with_write_transaction(move |conn| {
-                conn.execute(&sql, params_from_iter(values.iter()))?;
-                if let Some((cleanup_sql, cleanup_values)) = installer_cleanup.as_ref() {
-                    conn.execute(cleanup_sql, params_from_iter(cleanup_values.iter()))?;
-                }
-                query_one_by_id(conn, &collection_for_query, &id_for_query)
-            })
-            .await;
-
-        match result {
-            Ok(Some(mut record)) => {
-                record.insert("collectionId".to_owned(), json!(collection.id));
-                record.insert("collectionName".to_owned(), json!(collection.name));
-                broadcast_record(
-                    app,
-                    collection,
-                    &record,
-                    ferrobase_realtime::RecordAction::Create,
-                )
-                .await;
-                Ok(record)
-            }
-            Ok(None) => Err(ApiError::internal(
-                "Something went wrong while processing your request.",
-            )),
-            Err(error) => {
-                tracing::warn!(%error, "internal record create failed");
-                let unique_errors = normalize_unique_constraint_error(&error, collection);
-                if unique_errors.is_empty() {
-                    Err(ApiError::bad_request("Failed to create record."))
-                } else {
-                    Err(validation_errors(unique_errors, "Failed to create record."))
-                }
-            }
-        }
-    }
-    .await;
+    } else {
+        Box::pin(state.run_save()).await
+    };
 
     match created {
-        Ok(record) => {
+        Ok(ModelSaveOutcome::Written(mut record)) => {
+            record.insert("collectionId".to_owned(), json!(collection.id));
+            record.insert("collectionName".to_owned(), json!(collection.name));
+            Box::pin(broadcast_record(
+                app,
+                collection,
+                &record,
+                ferrobase_realtime::RecordAction::Create,
+            ))
+            .await;
             if let Some(hook_record) = record_hooks::stored_record(collection, &record) {
-                record_hooks::trigger_model_success(app, RecordAction::Create, hook_record.clone())
-                    .await;
-                record_hooks::trigger_success(
+                // Record success first, then the model after-success slot: the
+                // record proxy sits at priority `-99` on the model chain
+                // (`core/record_model.go:112`, `tools/hook/hook.go:98-100`). A
+                // nested save defers both slots to the outer commit.
+                Box::pin(fire_write_success(
                     app,
                     RecordAction::Create,
-                    &collection.name,
+                    collection,
                     hook_record,
+                    None,
                     hook_actor,
                     hook_context,
-                )
+                ))
                 .await;
             }
             Ok(record)
         }
+        Ok(ModelSaveOutcome::Skipped(record)) => {
+            // Go's `Save` returned the handler's `nil`: the row was not written
+            // but the operation reports success and the response carries the
+            // record the model chain left (`apis/record_crud.go:370-390`).
+            let mut response = record.to_api_map();
+            response.insert("collectionId".to_owned(), json!(collection.id));
+            response.insert("collectionName".to_owned(), json!(collection.name));
+            Box::pin(broadcast_record(
+                app,
+                collection,
+                &response,
+                ferrobase_realtime::RecordAction::Create,
+            ))
+            .await;
+            Box::pin(fire_write_success(
+                app,
+                RecordAction::Create,
+                collection,
+                record.clone(),
+                None,
+                hook_actor,
+                hook_context,
+            ))
+            .await;
+            Ok(response)
+        }
         Err(error) => {
             // The error slot keeps the before-stage submitted record, exactly
-            // like the HTTP create path's error slot.
-            if let Some(hook_record) = error_record {
-                record_hooks::trigger_model_error(
+            // like the HTTP create path's error slot. A write failure already
+            // fired the slots inside the transaction with the scoped app.
+            if !error_hooks_fired.load(Ordering::SeqCst) {
+                Box::pin(fire_write_error_hooks(
                     app,
                     RecordAction::Create,
-                    hook_record.clone(),
-                    error.message.clone(),
-                )
-                .await;
-                record_hooks::trigger_error(
-                    app,
-                    RecordAction::Create,
-                    &collection.name,
-                    hook_record,
+                    collection,
+                    error_record,
                     hook_actor,
                     hook_context,
-                    error.message.clone(),
-                )
+                    &error,
+                ))
                 .await;
             }
             Err(error)
@@ -2058,6 +4172,8 @@ pub(crate) async fn update_record_internal(
     let Some(existing_record) = existing else {
         return Err(ApiError::not_found());
     };
+    let success_original =
+        (!app.hooks().on_record_update_success.is_empty()).then(|| existing_record.to_api_map());
 
     // `query_one` hides the `password` and `tokenKey` columns of auth
     // collections. Load them before the merge so a partial update does not fail
@@ -2072,7 +4188,7 @@ pub(crate) async fn update_record_internal(
     };
 
     let mut patch = patch;
-    let submitted_id = patch.get("id").map(cast_string);
+    let submitted_id = patch.get("id").cloned();
     prepare_record_values(collection, &mut patch);
     let auth_form = take_auth_password_form(collection, &mut patch);
     // `forms.RecordUpsert.Load` hashes the submitted password values before
@@ -2108,193 +4224,404 @@ pub(crate) async fn update_record_internal(
     // `app.Save` runs with the default context), hence no actor.
     let hook_actor = record_hooks::actor_from_auth(None);
     let hook_context = record_hooks::request_context(None, None);
+    if let Some(record) = hook_record.take() {
+        match Box::pin(record_hooks::trigger_before(
+            app,
+            RecordAction::Update,
+            &collection.name,
+            record,
+            hook_actor.clone(),
+            hook_context.clone(),
+        ))
+        .await
+        {
+            Ok(record) => {
+                // The handler's fields are written back into the storage map the
+                // UPDATE is built from and are part of the record the model
+                // slots and the after-error event observe (PocketBase persists
+                // the very `*core.Record` the hook mutated,
+                // `core/record_model.go:75-90`).
+                record_hooks::apply_hook_record(collection, &mut merged, &record);
+                hook_record = Some(record);
+            }
+            Err(error) => return Err(error),
+        }
+    }
     // The error slot reports the current record as it entered the hook
     // envelope (before the pipeline rotates the token key or hashes passwords),
     // while the working record stays in sync for the execute stage.
     let error_record = hook_record.clone();
-    if let Some(record) = hook_record.as_ref()
-        && let Err(error) = record_hooks::trigger_before(
-            app,
-            RecordAction::Update,
-            &collection.name,
-            record.clone(),
-            hook_actor.clone(),
-            hook_context.clone(),
-        )
-        .await
-    {
-        return Err(error);
-    }
 
-    let updated: Result<Map<String, Value>, ApiError> = async {
-        // PocketBase's `OnModelUpdate` stage for the internal update: after the
-        // record-before slot and before validation.
-        if let Some(record) = hook_record.as_ref() {
-            record_hooks::trigger_model_before(app, RecordAction::Update, record.clone()).await?;
-        }
-        // PocketBase's `OnModelValidate` stage (see the HTTP update path).
-        if let Some(record) = hook_record.clone()
-            && let Err(error) =
-                record_hooks::trigger_model_validate(app, RecordAction::Update, record).await
+    // Set when the write transaction fires the after-error slots inside its
+    // scope; the outer error branch then leaves them alone (fire once).
+    let error_hooks_fired = Arc::new(AtomicBool::new(false));
+    // PocketBase's `OnModelUpdate` is the root chain: its terminal default is
+    // the rest of the save (`core/db.go:262-336`) — the `OnModelValidate` chain,
+    // the `OnModelUpdateExecute` chain and the UPDATE. A handler that returns
+    // without `event.next()` writes nothing and Go's `Save` still reports
+    // success.
+    let model_failure = record_hooks::model_chain_failure();
+    let model_snapshot: Arc<Mutex<Option<Record>>> = Arc::new(Mutex::new(None));
+    let update_outcome: ChainResultSlot<Map<String, Value>> = Arc::new(Mutex::new(None));
+    let body_app = app.clone();
+    let body_collection = collection.clone();
+    let body_id = id.to_owned();
+    let body_merged = merged;
+    let body_actor = hook_actor.clone();
+    let body_context = hook_context.clone();
+    let body_error_record = error_record.clone();
+    let body_fired = Arc::clone(&error_hooks_fired);
+    let body_raw_auth = raw_auth;
+    let body_auth_form = auth_form;
+    let body_passwords = passwords;
+    let body_submitted_passwords = submitted_passwords;
+    let body_submitted_id = submitted_id;
+    let body_existing_email = existing_email;
+    let body_snapshot = Arc::clone(&model_snapshot);
+    let update_body: BoxedApiFuture<Map<String, Value>> = Box::pin(async move {
+        let app = &body_app;
+        let collection = &body_collection;
+        let id = body_id.as_str();
+        let mut merged = body_merged;
+        let hook_actor = body_actor;
+        let hook_context = body_context;
+        let error_record = body_error_record;
+        let error_hooks_fired = body_fired;
+        let raw_auth = body_raw_auth;
+        let auth_form = body_auth_form;
+        let passwords = body_passwords;
+        let submitted_passwords = body_submitted_passwords;
+        let submitted_id = body_submitted_id;
+        let existing_email = body_existing_email;
+        // PocketBase hands `OnModelUpdate` the record `OnRecordUpdate` left and
+        // every later slot the same record: a handler's `Set(...)` before
+        // `next()` reaches the values the UPDATE is built from.
+        if let Some(record) = body_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
         {
-            return Err(error);
+            record_hooks::apply_hook_record(collection, &mut merged, &record);
         }
-
-        // The validate hook already saw the bcrypt hash; restore the plain value
-        // for the schema password checks only.
-        restore_password_plaintext(&mut merged, &passwords);
-        let mut errors = collection
-            .validate_record_values(&merged)
-            .err()
-            .unwrap_or_default();
-        // Go's `TextField.ValidateValue` rejects a primary key change for an
-        // existing record (the submitted `id` reaches the model through
-        // `Record.Load`).
-        if submitted_id
-            .as_deref()
-            .is_some_and(|submitted| submitted != id)
-        {
-            errors.insert(
-                0,
-                ferrobase_schema::ValidationError::new(
-                    "validation_pk_change",
-                    "The record primary key cannot be changed.",
-                )
-                .at("id"),
-            );
-        }
-        errors.extend(validate_storage_constraints(app, collection, &merged, Some(id)).await);
-        if !errors.is_empty() {
-            return Err(validation_errors(errors, "Failed to update record."));
-        }
-        // Go's `onRecordSaveExecute` rotation applies to internal saves too (the
-        // OAuth2 flow sets random passwords and links provider emails).
-        if collection.collection_type == ferrobase_schema::CollectionType::Auth {
-            let password_changed = !auth_form.password().is_empty();
-            let email_changed =
-                merged.get("email").and_then(Value::as_str) != existing_email.as_deref();
-            if password_changed || email_changed {
-                merged.insert("tokenKey".to_owned(), json!(random_auth_token()));
-                sync_update_hook_record(&mut hook_record, &merged, "tokenKey");
+        // PocketBase's `OnModelUpdate` terminal default owns the rest of the
+        // save (`core/db.go:262-336`): the `OnModelValidate` chain (its terminal
+        // default is the record/schema validation) followed by the
+        // `OnModelUpdateExecute` chain (its terminal default is the UPDATE).
+        // Both stage bodies run inside `event.next()`, so a handler observes the
+        // completed stage and receives its error from `next().await?`.
+        let stage = Arc::new(UpdateStageContext {
+            collection: Arc::new(collection.clone()),
+            id: id.to_owned(),
+            actor: hook_actor.clone(),
+            context: hook_context.clone(),
+            auth_form,
+            passwords,
+            submitted_passwords,
+            submitted_id,
+            existing_email,
+            upload_errors: Vec::new(),
+            raw_auth,
+        });
+        let state_cell: Arc<Mutex<Option<UpdateWriteState>>> =
+            Arc::new(Mutex::new(Some(UpdateWriteState {
+                merged,
+                saved_files: Vec::new(),
+                token_key_rotated: false,
+                written: None,
+            })));
+        let validate_record = state_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|state| state.chain_record(collection));
+        if let Some(record) = validate_record {
+            let validate_failure = record_hooks::model_chain_failure();
+            let cell = Arc::clone(&state_cell);
+            let terminal_failure = Arc::clone(&validate_failure);
+            let terminal_stage = Arc::clone(&stage);
+            let terminal_app = app.clone();
+            let run = Box::pin(record_hooks::trigger_model_validate_chain(
+                app,
+                RecordAction::Update,
+                record,
+                Arc::clone(&validate_failure),
+                move |event| {
+                    let cell = Arc::clone(&cell);
+                    let failure = Arc::clone(&terminal_failure);
+                    let stage = Arc::clone(&terminal_stage);
+                    let app = terminal_app.clone();
+                    let snapshot = event.model.as_record().cloned();
+                    Box::pin(async move {
+                        let mut state = take_chain_state(&cell);
+                        if let Some(record) = snapshot.as_ref() {
+                            state.apply_model_record(stage.collection.as_ref(), record);
+                        }
+                        let result =
+                            Box::pin(run_update_validation(&app, &stage, &mut state)).await;
+                        // PocketBase shares the record with the model event; the
+                        // service path needs the same post-validate write-back as
+                        // the HTTP update (see `run_create_validate`).
+                        if result.is_ok() {
+                            record_hooks::sync_model_event_record(
+                                event,
+                                state.chain_record(stage.collection.as_ref()),
+                            );
+                        }
+                        put_chain_state(&cell, state);
+                        store_stage_result(&failure, result)
+                    })
+                },
+            ))
+            .await?;
+            // When the terminal ran, it already wrote the `OnRecordValidate`
+            // mutation into the storage map (`run_update_validation`), and the
+            // model event still carries the pre-validate snapshot: re-applying
+            // it here would undo a handler's repair before the UPDATE. Only a
+            // stopped chain needs the model record applied, exactly like the
+            // create path (`run_create_validation`). A post-`next()` model
+            // mutation is deliberately not applied: in PocketBase `e.Next()`
+            // already ran the UPDATE (`core/db.go:375-385`), so it cannot reach
+            // the row (see `model_create_mutation_after_next_is_too_late`).
+            if !run.ran_default {
+                let mut state = take_chain_state(&state_cell);
+                state.apply_model_record(collection, &run.record);
+                put_chain_state(&state_cell, state);
             }
         }
-        hash_password_fields_before_write(
-            collection,
-            &mut merged,
-            &submitted_passwords,
-            &passwords.hashes,
-            "Failed to update record.",
-        )?;
-        for field in &submitted_passwords {
-            sync_update_hook_record(&mut hook_record, &merged, field);
-        }
-
-        // PocketBase's `OnModelUpdateExecute` stage: after validation succeeded
-        // and before the UPDATE SQL.
-        if let Some(record) = hook_record.clone()
-            && let Err(error) =
-                record_hooks::trigger_model_execute(app, RecordAction::Update, record).await
-        {
-            return Err(error);
-        }
-
-        let token_key_rotated = raw_auth.as_ref().is_some_and(|raw| {
-            merged
-                .get("tokenKey")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                != raw.token_key
-        });
-
-        let statement = update_statement(collection, &merged, id).map_err(|error| {
-            tracing::warn!(%error, "internal record update query build failed");
-            ApiError::internal("Something went wrong while processing your request.")
-        })?;
-        let values = dbx_bind_values(&statement);
-        let sql = statement.sql;
-        let collection_for_query = Arc::new(collection.clone());
-        let id_for_query = id.to_owned();
-        let otp_collection_id = collection.id.clone();
-        let result = app
-            .db()
-            .with_write_transaction(move |conn| {
-                conn.execute(&sql, params_from_iter(values.iter()))?;
-                if token_key_rotated {
-                    delete_otps_for_record_conn(conn, &otp_collection_id, &id_for_query)?;
+        // PocketBase's `OnModelUpdateExecute`/`OnRecordUpdateExecute` stages and
+        // the UPDATE run inside one transaction through a transaction-bound app
+        // view (PocketBase's `e.App = txApp`), like the HTTP update path: a
+        // handler's `event.app()` is the scoped app and its `app.db()` writes
+        // commit/roll back with this update. The post-commit work (client
+        // detach, broadcast) stays outside.
+        let collection_for_tx = Arc::new(collection.clone());
+        let error_record_for_tx = error_record.clone();
+        let fired_for_tx = Arc::clone(&error_hooks_fired);
+        let state_for_tx = Arc::clone(&state_cell);
+        let stage_for_tx = Arc::clone(&stage);
+        let written = Box::pin(app.transaction_scoped(
+            move |tx_app| {
+                let collection = Arc::clone(&collection_for_tx);
+                let error_record = error_record_for_tx.clone();
+                let fired = Arc::clone(&fired_for_tx);
+                let state_cell = Arc::clone(&state_for_tx);
+                let stage = Arc::clone(&stage_for_tx);
+                async move {
+                    let result: Result<(), ApiError> = async {
+                        let execute_record = state_cell
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_ref()
+                            .and_then(|state| state.chain_record(&collection));
+                        let Some(record) = execute_record else {
+                            let mut state = take_chain_state(&state_cell);
+                            let result =
+                                Box::pin(run_update_execute(tx_app.as_ref(), &stage, &mut state))
+                                    .await;
+                            put_chain_state(&state_cell, state);
+                            return result;
+                        };
+                        let execute_failure = record_hooks::model_chain_failure();
+                        let cell = Arc::clone(&state_cell);
+                        let terminal_failure = Arc::clone(&execute_failure);
+                        let terminal_stage = Arc::clone(&stage);
+                        let terminal_app = tx_app.as_ref().clone();
+                        let run = Box::pin(record_hooks::trigger_model_execute_chain(
+                            tx_app.as_ref(),
+                            RecordAction::Update,
+                            record,
+                            Arc::clone(&execute_failure),
+                            move |event| {
+                                let cell = Arc::clone(&cell);
+                                let failure = Arc::clone(&terminal_failure);
+                                let stage = Arc::clone(&terminal_stage);
+                                let app = terminal_app.clone();
+                                let snapshot = event.model.as_record().cloned();
+                                Box::pin(async move {
+                                    let mut state = take_chain_state(&cell);
+                                    if let Some(record) = snapshot.as_ref() {
+                                        state.apply_model_record(stage.collection.as_ref(), record);
+                                    }
+                                    let result =
+                                        Box::pin(run_update_execute(&app, &stage, &mut state))
+                                            .await;
+                                    put_chain_state(&cell, state);
+                                    store_stage_result(&failure, result)
+                                })
+                            },
+                        ))
+                        .await?;
+                        // PocketBase shares the record with the later slots;
+                        // a post-`next()` mutation is applied but cannot
+                        // change a statement that already ran.
+                        let mut state = take_chain_state(&state_cell);
+                        state.apply_model_record(&collection, &run.record);
+                        if !run.ran_default {
+                            // A handler stopped the chain before the UPDATE:
+                            // answer the record the model carries.
+                            let mut response = run.record.to_api_map();
+                            response.insert("collectionId".to_owned(), json!(collection.id));
+                            response.insert("collectionName".to_owned(), json!(collection.name));
+                            state.written = Some(response);
+                        }
+                        put_chain_state(&state_cell, state);
+                        Ok(())
+                    }
+                    .await;
+                    if let Err(error) = &result {
+                        Box::pin(fire_write_error_hooks(
+                            tx_app.as_ref(),
+                            RecordAction::Update,
+                            &collection,
+                            error_record,
+                            stage.actor.clone(),
+                            stage.context.clone(),
+                            error,
+                        ))
+                        .await;
+                        fired.store(true, Ordering::SeqCst);
+                    }
+                    result
                 }
-                query_one_by_id(conn, &collection_for_query, &id_for_query)
-            })
-            .await;
+            },
+            |error| scoped_write_error("Failed to update record.", error),
+        ))
+        .await;
 
-        match result {
-            Ok(Some(mut record)) => {
+        match written {
+            Ok(()) => {
+                let mut state = take_chain_state(&state_cell);
+                let Some(mut record) = state.written.take() else {
+                    return Err(ApiError::internal(
+                        "Something went wrong while processing your request.",
+                    ));
+                };
                 record.insert("collectionId".to_owned(), json!(collection.id));
                 record.insert("collectionName".to_owned(), json!(collection.name));
-                if token_key_rotated {
+                if state.token_key_rotated {
                     unset_clients_auth_for_record(app, collection, id);
                 }
-                broadcast_record(
+                Box::pin(broadcast_record(
                     app,
                     collection,
                     &record,
                     ferrobase_realtime::RecordAction::Update,
-                )
+                ))
                 .await;
                 Ok(record)
             }
-            Ok(None) => Err(ApiError::not_found()),
-            Err(error) => {
-                tracing::warn!(%error, "internal record update failed");
-                let unique_errors = normalize_unique_constraint_error(&error, collection);
-                if unique_errors.is_empty() {
-                    Err(ApiError::bad_request("Failed to update record."))
-                } else {
-                    Err(validation_errors(unique_errors, "Failed to update record."))
-                }
-            }
+            Err(error) => Err(error),
         }
-    }
-    .await;
+    });
+    let update_body_cell = Arc::new(Mutex::new(Some(update_body)));
+    let updated: Result<Map<String, Value>, ApiError> = if let Some(record) = hook_record.clone() {
+        let terminal_body = Arc::clone(&update_body_cell);
+        let terminal_outcome = Arc::clone(&update_outcome);
+        let terminal_failure = Arc::clone(&model_failure);
+        let terminal_snapshot = Arc::clone(&model_snapshot);
+        let run = Box::pin(record_hooks::trigger_model_write_chain(
+            app,
+            RecordAction::Update,
+            record,
+            Arc::clone(&model_failure),
+            move |event| {
+                let body = Arc::clone(&terminal_body);
+                let outcome = Arc::clone(&terminal_outcome);
+                let failure = Arc::clone(&terminal_failure);
+                let snapshot = Arc::clone(&terminal_snapshot);
+                let model_record = event.model.as_record().cloned();
+                Box::pin(async move {
+                    *snapshot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = model_record;
+                    let body = body
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .expect("the update body runs once");
+                    let result = body.await;
+                    let chained = match &result {
+                        Ok(_) => Ok(()),
+                        Err(error) => {
+                            store_chain_failure(&failure, error);
+                            Err(record_hooks::api_error_to_core(error))
+                        }
+                    };
+                    *outcome
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+                    chained
+                })
+            },
+        ))
+        .await;
+        match run {
+            Err(error) => Err(error),
+            Ok(run) => match take_chain_result(&update_outcome) {
+                Some(result) => result,
+                None => {
+                    // Go's `Save` returned the handler's `nil`: no row was
+                    // written, the endpoint answers the model record.
+                    let mut response = run.record.to_api_map();
+                    response.insert("collectionId".to_owned(), json!(collection.id));
+                    response.insert("collectionName".to_owned(), json!(collection.name));
+                    Box::pin(broadcast_record(
+                        app,
+                        collection,
+                        &response,
+                        ferrobase_realtime::RecordAction::Update,
+                    ))
+                    .await;
+                    Ok(response)
+                }
+            },
+        }
+    } else {
+        let body = update_body_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the update body runs once");
+        body.await
+    };
 
     match updated {
         Ok(record) => {
             // The success slots see the stored row, exactly like the HTTP
             // update path (this internal path has no expand step).
             if let Some(hook_record) = record_hooks::stored_record(collection, &record) {
-                record_hooks::trigger_model_success(app, RecordAction::Update, hook_record.clone())
-                    .await;
-                record_hooks::trigger_success(
+                // Record success first, then the model after-success slot: the
+                // record proxy sits at priority `-99` on the model chain
+                // (`core/record_model.go:184`, `tools/hook/hook.go:98-100`). A
+                // nested save defers both slots to the outer commit.
+                Box::pin(fire_write_success(
                     app,
                     RecordAction::Update,
-                    &collection.name,
+                    collection,
                     hook_record,
+                    success_original,
                     hook_actor,
                     hook_context,
-                )
+                ))
                 .await;
             }
             Ok(record)
         }
         Err(error) => {
             // The error slots keep the current record as it entered the hook
-            // envelope, mirroring the HTTP update path's before-stage record.
-            if let Some(hook_record) = error_record {
-                record_hooks::trigger_model_error(
+            // envelope, mirroring the HTTP update path's before-stage record. A
+            // write failure already fired the slots inside the transaction with
+            // the scoped app.
+            if !error_hooks_fired.load(Ordering::SeqCst) {
+                Box::pin(fire_write_error_hooks(
                     app,
                     RecordAction::Update,
-                    hook_record.clone(),
-                    error.message.clone(),
-                )
-                .await;
-                record_hooks::trigger_error(
-                    app,
-                    RecordAction::Update,
-                    &collection.name,
-                    hook_record,
+                    collection,
+                    error_record,
                     hook_actor,
                     hook_context,
-                    error.message.clone(),
-                )
+                    &error,
+                ))
                 .await;
             }
             Err(error)
@@ -2353,28 +4680,64 @@ async fn delete(
     }
     let auth = auth_context(&request);
     let request_info = RequestInfo::from_http(&request, REQUEST_CONTEXT_DEFAULT);
-    // PocketBase's `OnRecordDeleteRequest` stage: collection, auth and the
-    // target id are known, but the row has not been loaded. A handler error
-    // aborts before the delete pipeline runs and maps to the generic 500.
-    if let Err(error) = record_hooks::trigger_request(
+    // PocketBase's `OnRecordDeleteRequest` stage wraps the delete pipeline
+    // (`apis/record_crud.go:622`): a handler that returns without `e.Next()`
+    // answers the un-written empty `200` and no row is deleted.
+    let event = record_hooks::request_event(
         &app,
-        record_hooks::RequestAction::Delete,
         &collection,
-        || Some(Record::with_id(Arc::clone(&collection), id.clone())),
+        Some(Record::with_id(Arc::clone(&collection), id.clone())),
         auth.as_ref(),
         Some(&request_info),
+    );
+    let default_app = Arc::clone(&app);
+    record_hooks::trigger_request_chain(
+        &app,
+        record_hooks::RequestAction::Delete,
+        event,
+        move |event| {
+            Box::pin(async move {
+                let response =
+                    delete_default(default_app, collection, id, auth, request_info).await;
+                event.set_response(response);
+                Ok(())
+            })
+        },
     )
     .await
-    {
-        return error.into_response();
-    }
+}
+
+/// The default work of a `DELETE /api/collections/{collection}/records/{id}`
+/// request.
+///
+/// PocketBase's `recordDelete` body (`apis/record_crud.go:596`), run as the
+/// terminal element of the [`record_hooks::trigger_request_chain`] chain: the
+/// shared [`delete_record_with_rules_outcome`] pipeline enforces the rule, loads
+/// and deletes the row and fires the model/record slots.
+async fn delete_default(
+    app: Arc<App>,
+    collection: Arc<Collection>,
+    id: String,
+    auth: Option<AuthContext>,
+    request_info: RequestInfo,
+) -> Response {
     if collection.delete_rule.is_none() && !is_superuser(auth.as_ref()) {
         return only_superusers().into_response();
     }
 
-    match delete_record_with_rules(&app, &collection, &id, auth.as_ref(), Some(&request_info)).await
+    match Box::pin(delete_record_with_rules_outcome(
+        &app,
+        &collection,
+        &id,
+        auth.as_ref(),
+        Some(&request_info),
+    ))
+    .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(RecordWriteOutcome::Done(())) => StatusCode::NO_CONTENT.into_response(),
+        // A query-hook handler returned without `e.Next()`: no row was loaded
+        // or deleted, so the request answers the un-written `200 OK`.
+        Ok(RecordWriteOutcome::Skipped) => record_hooks::default_skipped_response(),
         Err(error) => error.into_response(),
     }
 }
@@ -2394,10 +4757,24 @@ async fn delete(
 /// duplicate checks here make the service enforce the same contract.
 ///
 /// The `on_record_delete*` hooks fire here (see [`crate::record_hooks`]): the
-/// before slot after the local gates and before the delete rule check, the
-/// success slot after the cascade committed and the realtime effects were
+/// before slot after the local gates and before the delete rule check (a delete
+/// writes no row, so the fields it sets on `event.record` only reach the later
+/// delete events, not the cascade), the
+/// success slot after the delete chain returned and the realtime effects were
 /// dispatched, and the error slot on every later failure. Both HTTP and
 /// [`crate::record_service::RecordService`] callers share this trigger point.
+///
+/// The delete unit itself runs as PocketBase's nested **chains**
+/// (`on_model_delete_execute` → `on_record_delete_execute` → row delete +
+/// cascade, see [`crate::record_hooks`]). A handler that returns without
+/// `next()` on either chain skips the unit: the row survives and the pipeline
+/// still reports success, so the endpoint answers its normal `204` while the
+/// success slots fire exactly like Go's `App.Delete` does when the chain stops.
+///
+/// A handler that stops the `on_record_delete_query` chain before `next()`
+/// skips the row lookup; this service-facing wrapper reports the normal `404`
+/// (see [`RecordWriteOutcome`]), while the HTTP default uses
+/// [`delete_record_with_rules_outcome`] and answers the un-written `200 OK`.
 pub(crate) async fn delete_record_with_rules(
     app: &App,
     collection: &Collection,
@@ -2405,6 +4782,24 @@ pub(crate) async fn delete_record_with_rules(
     auth: Option<&AuthContext>,
     request: Option<&RequestInfo>,
 ) -> Result<(), ApiError> {
+    match delete_record_with_rules_outcome(app, collection, id, auth, request).await? {
+        RecordWriteOutcome::Done(()) => Ok(()),
+        RecordWriteOutcome::Skipped => Err(ApiError::not_found_row()),
+    }
+}
+
+/// [`delete_record_with_rules`] with the chain-stop outcome kept visible.
+///
+/// The HTTP default uses this entry so a handler that returns without
+/// `on_record_delete_query`'s `next()` can answer Go's un-written `200 OK`
+/// instead of a `404`.
+pub(crate) async fn delete_record_with_rules_outcome(
+    app: &App,
+    collection: &Collection,
+    id: &str,
+    auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
+) -> Result<RecordWriteOutcome<()>, ApiError> {
     if collection.is_view() {
         return Err(ApiError::bad_request("Unsupported collection type."));
     }
@@ -2415,25 +4810,78 @@ pub(crate) async fn delete_record_with_rules(
     // PocketBase's `OnRecordDelete` stage: fires after the local gates and
     // before the delete rule check. Only the target id is known here (the rule
     // is evaluated before the row is loaded), so the before/error event carries
-    // that id; it is replaced with the stored row as soon as it is loaded.
+    // that id; it is replaced with the stored row as soon as it is loaded and
+    // the handler's fields are layered back on top then.
     let hook_actor = record_hooks::actor_from_auth(auth);
     let hook_context = record_hooks::request_context(auth, request);
     let mut hook_record =
         ferrobase_record::Record::with_id(Arc::new(collection.clone()), id.to_owned());
-    record_hooks::trigger_before(
+    // PocketBase's `OnRecordDelete` gives the handler the record the model
+    // delete uses (`core/record_model.go:75-90`), so a mutation made here stays
+    // on the record every later delete event sees. A delete writes no row: the
+    // mutation reaches the model/record delete execute, success and error events
+    // and never the relation cascade, which deletes the row it loaded.
+    let before_record = Box::pin(record_hooks::trigger_before(
         app,
         RecordAction::Delete,
         &collection.name,
-        hook_record.clone(),
+        hook_record,
         hook_actor.clone(),
         hook_context.clone(),
-    )
+    ))
     .await?;
+    hook_record = before_record.clone();
 
-    let deleted: Result<(), ApiError> = async {
-        // PocketBase's `OnModelDelete` stage: after the outer record-before
-        // slot and before the delete rule check/row load.
-        record_hooks::trigger_model_before(app, RecordAction::Delete, hook_record.clone()).await?;
+    // Set when the delete transaction fires the after-error slots inside its
+    // scope; the outer error branch then leaves them alone (see the delete
+    // pipeline's "fire once" contract).
+    let error_hooks_fired = Arc::new(AtomicBool::new(false));
+    // PocketBase's `OnModelDelete` is the root chain: its terminal default is
+    // the delete rule check, the `OnRecordDeleteQuery` row load, the
+    // `OnModelDeleteExecute` chain and the row DELETE (`core/db.go:117-178`). A
+    // handler that returns without `event.next()` skips the delete while
+    // `App.Delete` still reports success (`apis/record_crud.go:640-642`).
+    let model_failure = record_hooks::model_chain_failure();
+    let model_snapshot: Arc<Mutex<Option<Record>>> = Arc::new(Mutex::new(None));
+    let delete_outcome: ChainResultSlot<(RecordWriteOutcome<()>, Record)> =
+        Arc::new(Mutex::new(None));
+    let body_app = app.clone();
+    let body_collection = collection.clone();
+    let body_id = id.to_owned();
+    let body_auth = auth.cloned();
+    let body_request = request.cloned();
+    let body_hook_record = hook_record.clone();
+    let body_before = before_record;
+    let body_actor = hook_actor.clone();
+    let body_context = hook_context.clone();
+    let body_fired = Arc::clone(&error_hooks_fired);
+    let body_snapshot = Arc::clone(&model_snapshot);
+    // The after-success event exposes the row as loaded (PocketBase's
+    // `e.Record.Original()`), before any before-hook mutation. The load happens
+    // inside the body future, so the map travels out through a one-shot slot.
+    let success_original_slot: Arc<Mutex<Option<Map<String, Value>>>> = Arc::new(Mutex::new(None));
+    let success_original_body = Arc::clone(&success_original_slot);
+    let delete_body: BoxedApiFuture<(RecordWriteOutcome<()>, Record)> = Box::pin(async move {
+        let app = &body_app;
+        let collection = &body_collection;
+        let id = body_id.as_str();
+        let auth = body_auth.as_ref();
+        let request = body_request.as_ref();
+        let mut hook_record = body_hook_record;
+        let before_record = body_before;
+        let hook_actor = body_actor;
+        let hook_context = body_context;
+        let error_hooks_fired = body_fired;
+        // PocketBase hands every delete slot the same model record: a mutation
+        // an `OnModelDelete` handler made before `next()` travels with the later
+        // delete events and the success slots.
+        if let Some(record) = body_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            hook_record = record;
+        }
         if !is_superuser(auth)
             && let Some(rule) = collection
                 .delete_rule
@@ -2456,171 +4904,490 @@ pub(crate) async fn delete_record_with_rules(
             }
         }
 
-        let statement = record_by_id_select(collection, id).map_err(|error| {
-            tracing::warn!(%error, "load record for delete query build failed");
-            ApiError::internal("Something went wrong while processing your request.")
-        })?;
-        let collection_for_query = Arc::new(collection.clone());
-        let existing = app
-            .db()
-            .with_conn_retry(move |conn| {
-                query_one(
-                    conn,
-                    &statement.sql,
-                    &dbx_bind_values(&statement),
-                    &collection_for_query,
-                )
-            })
-            .await;
-        let existing = match existing {
-            Ok(Some(record)) => record.to_api_map(),
-            Ok(None) => return Err(ApiError::not_found_row()),
-            Err(error) => {
-                tracing::warn!(%error, "load record for delete failed");
-                return Err(record_fetch_db_error(error));
+        // PocketBase's `OnRecordDeleteQuery` stage: the delete rule was evaluated
+        // and the row lookup is about to run. The trigger lives in this shared
+        // pipeline, so the HTTP handler and `RecordService::delete` share it
+        // (the service path has no request and uses the default context). The
+        // handler gets the real `SelectQuery` (id predicate + delete rule +
+        // LIMIT 1) and its field resolver; the delete rule is AND-ed into that
+        // query exactly like PocketBase's `FindRecordById` `ruleFunc`
+        // (`apis/record_crud.go:580-601`), so a handler cannot escape it by
+        // mutating the handle. The `record_satisfies_rule` check above stays as
+        // the first gate. A handler condition that matches no row follows
+        // `recordFetchError` and is reported as the normal 404.
+        //
+        // The point read is the chain's terminal element
+        // (`point_read_with_query_hook`): `next()` executes it with the query
+        // the handler left; a handler that returns without `next()` stops the
+        // chain before anything is read, so the whole delete is skipped.
+        let existing = if app.hooks().on_record_delete_query.is_empty() {
+            let statement = record_select_statement_with_condition(
+                collection, id, None, None, None,
+            )
+            .map_err(|error| {
+                tracing::warn!(%error, "load record for delete query build failed");
+                ApiError::internal("Something went wrong while processing your request.")
+            })?;
+            let collection_for_query = Arc::new(collection.clone());
+            let existing = app
+                .db()
+                .with_conn_retry(move |conn| {
+                    query_one(
+                        conn,
+                        &statement.sql,
+                        &dbx_bind_values(&statement),
+                        &collection_for_query,
+                    )
+                })
+                .await;
+            match existing {
+                Ok(Some(record)) => record.to_api_map(),
+                Ok(None) => return Err(ApiError::not_found_row()),
+                Err(error) => {
+                    tracing::warn!(%error, "load record for delete failed");
+                    return Err(record_fetch_db_error(error));
+                }
+            }
+        } else {
+            let collections = app.collections();
+            let (rule_sql, rule_params) = if is_superuser(auth) {
+                (String::new(), Vec::new())
+            } else {
+                match rule_clause(
+                    collection,
+                    collections.as_slice(),
+                    collection.delete_rule.as_deref(),
+                    auth,
+                    request,
+                ) {
+                    Ok(clause) => clause,
+                    Err(error) => return Err(ApiError::bad_request(error)),
+                }
+            };
+            let rule = Some((rule_sql.as_str(), rule_params.as_slice()));
+            match point_read_with_query_hook(
+                app,
+                &Arc::new(collection.clone()),
+                id,
+                rule,
+                record_hooks::QueryAction::Delete,
+                auth,
+                request,
+            )
+            .await?
+            {
+                None => return Ok((RecordWriteOutcome::Skipped, hook_record)),
+                Some(Some(record)) => record.to_api_map(),
+                Some(None) => return Err(ApiError::not_found_row()),
             }
         };
         // From here on the stored row is known, so the success and late error
-        // events see the full record instead of just its id.
-        if let Some(record) = record_hooks::stored_record(collection, &existing) {
+        // events see the full record instead of just its id. The before slot's
+        // mutation is layered on top: PocketBase gives every delete event the
+        // same `*core.Record`, and the before event here started from the
+        // id-only record, so the fields it carries are exactly the ones the
+        // handler set. The cascade below keeps using `existing` — a delete
+        // removes the row it loaded, whatever the hooks changed on the event.
+        if !app.hooks().on_record_delete_success.is_empty() {
+            *success_original_body
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(existing.clone());
+        }
+        let mut hook_row = existing.clone();
+        record_hooks::apply_hook_record(collection, &mut hook_row, &before_record);
+        if let Some(record) = record_hooks::stored_record(collection, &hook_row) {
             hook_record = record;
         }
-        // PocketBase's `OnModelDeleteExecute` stage: the row is known and the
-        // delete transaction/cascade is about to run. A hook error aborts before
-        // the transaction, so nothing is deleted.
-        record_hooks::trigger_model_execute(app, RecordAction::Delete, hook_record.clone()).await?;
-
-        // Go's `onRecordDeleteExecute` runs the row delete *and* the whole
-        // relation cascade inside one transaction. A batch item already runs in
-        // the batch transaction (and buffers its realtime effects there), so only
-        // a standalone DELETE opens its own scope. A busy/locked failure retries
-        // the whole unit with PocketBase's `execLockRetry` schedule: the failed
-        // scope is rolled back before the backoff, so nothing is half-deleted.
-        let in_scope = app.db().in_transaction_scope();
-        let mut attempt = 0;
-        let outcome = loop {
-            let result = if in_scope {
-                crate::cascade::delete_record(app, collection, &existing).await
-            } else {
-                delete_in_own_transaction(app, collection, &existing).await
-            };
-            match result {
-                Ok(effects) => break Ok(effects),
-                Err(error) => {
-                    // A nested batch transaction is retried by the batch owner, so
-                    // only a standalone delete owns its retry budget.
-                    if !in_scope && error.is_lock_error() && attempt < LOCK_RETRY_MAX_ATTEMPTS {
-                        attempt += 1;
-                        tokio::time::sleep(ferrobase_db::lock_retry_delay(attempt)).await;
-                        continue;
-                    }
-                    break Err(error);
-                }
-            }
+        // PocketBase nests the delete unit inside two chains
+        // (`core/db.go:117-129`, `core/record_model.go:436-448`):
+        // `OnModelDeleteExecute`'s terminal default triggers the
+        // `OnRecordDeleteExecute` chain, whose terminal default is the row
+        // `DELETE` plus `cascadeRecordDelete`. A handler that returns without
+        // `next()` skips that default, so the row survives while `App.Delete`
+        // still reports success (the endpoint answers its normal `204`,
+        // `apis/record_crud.go:640-642`). Both defaults share
+        // `error_hooks_fired`/`DeleteErrorContext` so the after-error slots still
+        // fire exactly once, from the transaction that owns the failure.
+        //
+        // The chain hooks speak `ferrobase_core::Error`, while a delete failure
+        // is an [`ApiError`] that must keep its status, envelope and driver text.
+        // The default body therefore stores the failure in a one-shot slot and
+        // returns `Ok(())` (the same shape as the point-read query chain, see
+        // [`point_read_with_query_hook`]); the slot is read after the chains and
+        // its error wins over the chain's own success.
+        let delete_failure: Arc<Mutex<Option<ApiError>>> = Arc::new(Mutex::new(None));
+        let delete_error = DeleteErrorContext {
+            record: Some(hook_record.clone()),
+            actor: hook_actor.clone(),
+            context: hook_context.clone(),
         };
-
-        let effects = match outcome {
-            Ok(effects) => effects,
-            Err(error) => {
-                // Go maps every delete/cascade error to the same 400 envelope.
-                if error.is_lock_error() {
-                    note_lock_contention();
-                }
-                tracing::warn!(%error, "delete record failed");
-                return Err(ApiError::bad_request(DELETE_FAILED_MESSAGE));
-            }
+        let body_app = app.clone();
+        let body_collection = collection.clone();
+        let body_existing = existing;
+        let body_record = hook_record.clone();
+        let body_actor = hook_actor.clone();
+        let body_context = hook_context.clone();
+        let body_error = delete_error.clone();
+        let body_fired = Arc::clone(&error_hooks_fired);
+        let body_failure = Arc::clone(&delete_failure);
+        let chained_record = Box::pin(record_hooks::trigger_model_delete_execute(
+            app,
+            hook_record.clone(),
+            move |event| {
+                let app = body_app.clone();
+                let collection = body_collection.clone();
+                let existing = body_existing.clone();
+                let record = body_record.clone();
+                let actor = body_actor.clone();
+                let context = body_context.clone();
+                let error = body_error.clone();
+                let fired = Arc::clone(&body_fired);
+                let failure = Arc::clone(&body_failure);
+                Box::pin(async move {
+                    // A model handler that called `next()` may have rewritten the
+                    // model; the record slot sees the same value (PocketBase
+                    // shares one `*core.Record` across both event families).
+                    let record = event.model.as_record().cloned().unwrap_or(record);
+                    let app_for_default = app.clone();
+                    let collection_for_default = collection.clone();
+                    let existing_for_default = existing.clone();
+                    let error_for_default = error.clone();
+                    let fired_for_default = Arc::clone(&fired);
+                    let failure_for_default = Arc::clone(&failure);
+                    let chained = Box::pin(record_hooks::trigger_delete_execute(
+                        &app,
+                        &collection,
+                        record,
+                        actor,
+                        context,
+                        move |_event| {
+                            let app = app_for_default.clone();
+                            let collection = collection_for_default.clone();
+                            let existing = existing_for_default.clone();
+                            let error = error_for_default.clone();
+                            let fired = Arc::clone(&fired_for_default);
+                            let failure = Arc::clone(&failure_for_default);
+                            Box::pin(async move {
+                                if let Err(error) = Box::pin(run_delete_unit(
+                                    &app,
+                                    &collection,
+                                    &existing,
+                                    error,
+                                    &fired,
+                                ))
+                                .await
+                                {
+                                    *failure
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                        Some(error);
+                                }
+                                Ok(())
+                            })
+                        },
+                    ))
+                    .await;
+                    let record = match chained {
+                        Ok(record) => record,
+                        // A record-hook abort keeps its mapped envelope and skips
+                        // the record hand-back (the model event keeps the loaded
+                        // record).
+                        Err(error) => {
+                            *failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                            return Ok(());
+                        }
+                    };
+                    // PocketBase hands the record and model delete execute slots
+                    // the same `*core.Record`: a record-handler mutation reaches
+                    // the model event (and the success slot that reads it) too.
+                    event.model = ModelValue::Record(record);
+                    Ok(())
+                })
+            },
+        ));
+        hook_record = match chained_record.await {
+            Ok(record) => record,
+            // A model-hook abort: the chain's mapped envelope wins over the
+            // default body's own failure (Go keeps the handler's error).
+            Err(error) => return Err(error),
         };
-
-        if realtime_effects_active() {
-            // Inside `POST /api/batch` the effects are buffered and only applied
-            // after the batch transaction commits (or dropped on rollback).
-            for effect in effects {
-                dispatch_realtime_effect(app, effect);
-            }
-        } else {
-            for effect in effects {
-                apply_realtime_effect(app, effect).await;
-            }
+        if let Some(error) = delete_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(error);
         }
-        Ok(())
-    }
-    .await;
+        Ok((RecordWriteOutcome::Done(()), hook_record))
+    });
+    let delete_body_cell = Arc::new(Mutex::new(Some(delete_body)));
+    let deleted: Result<RecordWriteOutcome<()>, ApiError> = {
+        let terminal_body = Arc::clone(&delete_body_cell);
+        let terminal_outcome = Arc::clone(&delete_outcome);
+        let terminal_failure = Arc::clone(&model_failure);
+        let terminal_snapshot = Arc::clone(&model_snapshot);
+        let run = Box::pin(record_hooks::trigger_model_write_chain(
+            app,
+            RecordAction::Delete,
+            hook_record.clone(),
+            Arc::clone(&model_failure),
+            move |event| {
+                let body = Arc::clone(&terminal_body);
+                let outcome = Arc::clone(&terminal_outcome);
+                let failure = Arc::clone(&terminal_failure);
+                let snapshot = Arc::clone(&terminal_snapshot);
+                let model_record = event.model.as_record().cloned();
+                Box::pin(async move {
+                    *snapshot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = model_record;
+                    let body = body
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .expect("the delete body runs once");
+                    let result = body.await;
+                    let chained = match &result {
+                        Ok(_) => Ok(()),
+                        Err(error) => {
+                            store_chain_failure(&failure, error);
+                            Err(record_hooks::api_error_to_core(error))
+                        }
+                    };
+                    *outcome
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+                    chained
+                })
+            },
+        ))
+        .await;
+        match run {
+            Err(error) => Err(error),
+            Ok(run) => match take_chain_result(&delete_outcome) {
+                Some(result) => {
+                    if let Ok((_, record)) = &result {
+                        hook_record = record.clone();
+                    }
+                    result.map(|(outcome, _)| outcome)
+                }
+                None => {
+                    // Go's `App.Delete` returned the handler's `nil`: the row
+                    // survives and the endpoint answers its normal `204`.
+                    hook_record = run.record;
+                    Ok(RecordWriteOutcome::Done(()))
+                }
+            },
+        }
+    };
 
     match deleted {
-        Ok(()) => {
-            record_hooks::trigger_model_success(app, RecordAction::Delete, hook_record.clone())
-                .await;
-            record_hooks::trigger_success(
+        Ok(RecordWriteOutcome::Done(())) => {
+            // Record success first, then the model after-success slot: the
+            // record proxy sits at priority `-99` on the model chain
+            // (`core/record_model.go:256`, `tools/hook/hook.go:98-100`). A
+            // nested delete defers both slots to the outer commit.
+            let success_original = success_original_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            Box::pin(fire_write_success(
                 app,
                 RecordAction::Delete,
-                &collection.name,
+                collection,
                 hook_record,
+                success_original,
                 hook_actor,
                 hook_context,
-            )
+            ))
             .await;
-            Ok(())
+            Ok(RecordWriteOutcome::Done(()))
         }
+        // The query-hook chain stopped before the default read: nothing was
+        // read or deleted, so no success/error slot fires.
+        Ok(RecordWriteOutcome::Skipped) => Ok(RecordWriteOutcome::Skipped),
         Err(error) => {
-            record_hooks::trigger_model_error(
-                app,
-                RecordAction::Delete,
-                hook_record.clone(),
-                error.message.clone(),
-            )
-            .await;
-            record_hooks::trigger_error(
-                app,
-                RecordAction::Delete,
-                &collection.name,
-                hook_record,
-                hook_actor,
-                hook_context,
-                error.message.clone(),
-            )
-            .await;
+            // A pre-transaction failure (model before/execute, rule, lookup)
+            // still fires the slots here on the pooled app; a cascade failure
+            // already fired them inside the delete transaction with the scoped
+            // app.
+            if !error_hooks_fired.load(Ordering::SeqCst) {
+                Box::pin(fire_write_error_hooks(
+                    app,
+                    RecordAction::Delete,
+                    collection,
+                    Some(hook_record),
+                    hook_actor,
+                    hook_context,
+                    &error,
+                ))
+                .await;
+            }
             Err(error)
         }
     }
 }
 
-/// Runs one standalone DELETE inside its own `BEGIN IMMEDIATE` scope.
+/// Runs the delete unit: the row `DELETE`, its relation cascade and the
+/// realtime dispatch.
 ///
-/// The delete handler retries this whole function on lock contention; a failed
-/// commit/run rolls the scope back before returning so the retry starts from a
-/// clean transaction and the realtime/file effects of the failed attempt are
-/// dropped.
-async fn delete_in_own_transaction(
+/// This is the terminal default of the nested delete chains (see
+/// [`delete_record_with_rules_outcome`]): PocketBase's `onRecordDeleteExecute`
+/// runs the row delete and the relation cascade inside one transaction
+/// (`core/record_model.go:1490-1513`), and `on_model_delete_execute` handlers
+/// reach it only through `e.Next()`. A handler that returns without `next()`
+/// therefore skips this body and the row survives.
+///
+/// A batch item already runs in the batch transaction (and buffers its realtime
+/// effects there), so only a standalone DELETE opens its own scope. A busy/locked
+/// failure retries the whole unit with PocketBase's `execLockRetry` schedule: the
+/// failed scope is rolled back before the backoff, so nothing is half-deleted.
+async fn run_delete_unit(
     app: &App,
     collection: &Collection,
     existing: &Map<String, Value>,
-) -> Result<Vec<RealtimeEffect>, crate::cascade::CascadeError> {
-    let scope = app
-        .db()
-        .begin_transaction_scope()
-        .await
-        .map_err(crate::cascade::CascadeError::from)?;
-    match scope
-        .run(crate::cascade::delete_record(app, collection, existing))
-        .await
-    {
-        Ok(effects) => match scope.commit() {
-            Ok(()) => Ok(effects),
+    error_context: DeleteErrorContext,
+    error_hooks_fired: &Arc<AtomicBool>,
+) -> Result<(), ApiError> {
+    let in_scope = app.db().in_transaction_scope();
+    // The after-error slots fire inside the delete transaction, before the
+    // rollback decision, with the scoped app: a handler sees the uncommitted
+    // cascade (the row is already gone) while the transaction is still open. The
+    // flag stops the outer error branch from firing the same slots again.
+    let mut attempt = 0;
+    let outcome = loop {
+        let will_retry = !in_scope && attempt < LOCK_RETRY_MAX_ATTEMPTS;
+        let result = Box::pin(delete_in_transaction(
+            app,
+            collection,
+            existing,
+            error_context.clone(),
+            error_hooks_fired,
+            will_retry,
+        ))
+        .await;
+        match result {
+            Ok(effects) => break Ok(effects),
             Err(error) => {
-                tracing::warn!(%error, "delete transaction commit failed");
-                if let Err(rollback) = scope.rollback() {
-                    tracing::warn!(%rollback, "delete transaction rollback failed");
+                // A nested batch transaction is retried by the batch owner, so
+                // only a standalone delete owns its retry budget.
+                if will_retry && error.is_lock_error() {
+                    attempt += 1;
+                    tokio::time::sleep(ferrobase_db::lock_retry_delay(attempt)).await;
+                    continue;
                 }
-                Err(crate::cascade::CascadeError::from(error))
+                break Err(error);
+            }
+        }
+    };
+
+    let effects = match outcome {
+        Ok(effects) => effects,
+        Err(error) => {
+            // Go maps every delete/cascade error to the same 400 envelope.
+            if error.is_lock_error() {
+                note_lock_contention();
+            }
+            tracing::warn!(%error, "delete record failed");
+            return Err(delete_failure(&error));
+        }
+    };
+
+    // Every effect is deferred when the delete joined the batch transaction or a
+    // nested app-owned transaction: the batch queue flushes after its commit,
+    // the transaction completion runs in registration order on commit and is
+    // dropped on rollback.
+    for effect in effects {
+        dispatch_or_apply_realtime_effect(app, effect).await;
+    }
+    Ok(())
+}
+
+/// The `400 Failed to delete record. ...` envelope for a cascade failure.
+fn delete_failure(error: &crate::cascade::CascadeError) -> ApiError {
+    crate::hook_errors::with_driver_error(ApiError::bad_request(DELETE_FAILED_MESSAGE), error)
+}
+
+/// The hook payload a failed delete reports through the after-error slots.
+///
+/// Bundled so the write helper's signature stays within clippy's argument
+/// budget; it is cloned for every retry attempt.
+#[derive(Clone)]
+struct DeleteErrorContext {
+    /// The record the delete attempted (the stored row once it was loaded).
+    record: Option<Record>,
+    /// Authenticated actor, `None` for an anonymous caller.
+    actor: Option<Actor>,
+    /// Request metadata for the record error event.
+    context: RequestContext,
+}
+
+/// Runs one DELETE unit (the row and its relation cascade) inside a
+/// transaction-bound app view.
+///
+/// A standalone `DELETE` opens its own `BEGIN IMMEDIATE` scope; inside
+/// `POST /api/batch` the call joins the batch transaction instead (the ambient
+/// scope already routes the task's database calls). Either way the app handed
+/// to the cascade is [`App::is_transactional`], so the after-error slots fire
+/// **inside** that transaction, before the rollback decision
+/// (`core/db.go:337-372`): a handler sees the uncommitted cascade (the row is
+/// already deleted) and can compensate in the same unit of work.
+///
+/// A retryable lock failure is not a terminal failure — the caller owns the
+/// whole-unit retry loop — so the slots stay silent on that attempt.
+async fn delete_in_transaction(
+    app: &App,
+    collection: &Collection,
+    existing: &Map<String, Value>,
+    error_context: DeleteErrorContext,
+    error_hooks_fired: &Arc<AtomicBool>,
+    retry_budget_left: bool,
+) -> Result<Vec<RealtimeEffect>, crate::cascade::CascadeError> {
+    let fired = Arc::clone(error_hooks_fired);
+    // The delete handler already owns the whole-unit retry loop (`attempt` in
+    // `run_delete_unit`), so the scope start must not retry the
+    // BEGIN on its own: a busy lock has to reach that loop immediately, exactly
+    // like the pre-ticket `begin_transaction_scope` call did.
+    Box::pin(app.transaction_scoped_with_begin_retries(
+        |tx_app| async move {
+            match Box::pin(crate::cascade::delete_record(
+                tx_app.as_ref(),
+                collection,
+                existing,
+            ))
+            .await
+            {
+                Ok(effects) => Ok(effects),
+                Err(error) => {
+                    // A retryable lock error is replayed by the caller, so the
+                    // operation is not reported as failed yet.
+                    if !(retry_budget_left && error.is_lock_error()) {
+                        let failure = delete_failure(&error);
+                        Box::pin(fire_write_error_hooks(
+                            tx_app.as_ref(),
+                            RecordAction::Delete,
+                            collection,
+                            error_context.record,
+                            error_context.actor,
+                            error_context.context,
+                            &failure,
+                        ))
+                        .await;
+                        fired.store(true, Ordering::SeqCst);
+                    }
+                    Err(error)
+                }
             }
         },
-        Err(error) => {
-            if let Err(rollback) = scope.rollback() {
-                tracing::warn!(%rollback, "delete transaction rollback failed");
-            }
-            Err(error)
-        }
-    }
+        |error| {
+            tracing::warn!(%error, "delete transaction failed");
+            crate::cascade::CascadeError::from(error)
+        },
+        0,
+    ))
+    .await
 }
 
 fn require_rule(
@@ -3130,6 +5897,232 @@ fn list_statement(
     query
 }
 
+/// The page/count renderers a record list needs from its query shape.
+///
+/// The default path keeps the [`ListQuery`] wrapper; the hook path hands the
+/// endpoint a [`SelectQuery`] handle. Both render through the same dbx code, so
+/// this trait lets the endpoint render either without duplicating the error
+/// mapping.
+trait ListStatements {
+    fn render_page(&self) -> ferrobase_dbx::Result<SqlExpr>;
+    fn render_count(&self) -> ferrobase_dbx::Result<SqlExpr>;
+}
+
+impl ListStatements for ListQuery {
+    fn render_page(&self) -> ferrobase_dbx::Result<SqlExpr> {
+        self.to_sql()
+    }
+
+    fn render_count(&self) -> ferrobase_dbx::Result<SqlExpr> {
+        self.to_count_sql()
+    }
+}
+
+impl ListStatements for SelectQuery {
+    fn render_page(&self) -> ferrobase_dbx::Result<SqlExpr> {
+        self.to_sql()
+    }
+
+    fn render_count(&self) -> ferrobase_dbx::Result<SqlExpr> {
+        self.to_count_sql()
+    }
+}
+
+/// A rendered list statement: SQL text plus its bound values.
+type RenderedStatement = (String, Vec<SqlValue>);
+
+/// The materialised page a chained list-query read produced.
+///
+/// The chained default executes the page and count statements itself, so the
+/// response facets (the normalized provider `page`/`perPage`, or the handle's
+/// own window when a handler wrote it) and `totalItems` are captured with the
+/// rows: a handler that keeps editing the event after `next()` cannot change
+/// what already ran.
+struct ListQueryRead {
+    /// Rows the page statement returned, hydrated against the collection.
+    items: Vec<Record>,
+    /// `totalItems`, or `-1` when the count statement was skipped
+    /// (`?skipTotal=1`, PocketBase's sentinel).
+    total: i64,
+    /// Response `page`: the normalized provider page, or the handle's encoded
+    /// page when a handler changed the query's `LIMIT`/`OFFSET`.
+    page: usize,
+    /// Response `perPage`: the normalized provider page size, or the handle's
+    /// encoded page size when a handler changed the query's `LIMIT`/`OFFSET`.
+    per_page: usize,
+}
+
+/// Executes a rendered page/count pair and materialises the page rows.
+///
+/// Shared by the chained default (which runs it inside `next()`) and the
+/// no-hook path (which runs it right after building the query), so both keep the
+/// same SQL, the same count-then-page order and the same error envelopes.
+async fn read_list_page(
+    app: &App,
+    collection: &Collection,
+    statements: (RenderedStatement, RenderedStatement),
+    skip_total: bool,
+    page: usize,
+    per_page: usize,
+) -> Result<ListQueryRead, ApiError> {
+    let ((select_sql, page_values), (count_sql, count_values)) = statements;
+    let collection_for_query = Arc::new(collection.clone());
+    let result = app
+        .db()
+        .with_conn_retry(move |conn| {
+            let total: i64 = if skip_total {
+                -1
+            } else {
+                conn.query_row(&count_sql, params_from_iter(count_values.iter()), |row| {
+                    row.get(0)
+                })?
+            };
+            let items = query_records(conn, &select_sql, &page_values, &collection_for_query)?;
+            Ok((total, items))
+        })
+        .await;
+    match result {
+        Ok((total, items)) => Ok(ListQueryRead {
+            items,
+            total,
+            page,
+            per_page,
+        }),
+        Err(error) => {
+            tracing::warn!(%error, "list records failed");
+            // Go's list handler wraps the provider error with
+            // `e.BadRequestError("", err)`: a query-timeout cancellation and
+            // the phantom-cache collection's missing table are both 400 with
+            // the generic message (the raw error goes to the log).
+            if error.is_query_timeout() || error.is_missing_table() {
+                return Err(ApiError::bad_request(GENERIC_BAD_REQUEST)
+                    .with_raw_data(json!(error.to_string())));
+            }
+            Err(ApiError::internal(
+                "Something went wrong while processing your request.",
+            ))
+        }
+    }
+}
+
+/// Renders the list page and count statements, mapping a dbx build failure to
+/// the generic `500` envelope.
+fn render_list_statements<Q: ListStatements>(
+    query: &Q,
+) -> Result<(RenderedStatement, RenderedStatement), ApiError> {
+    let (select_sql, page_values) = match query.render_page() {
+        Ok(expression) => {
+            let values = dbx_bind_values(&expression);
+            (expression.sql, values)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "list select build failed");
+            return Err(ApiError::internal(
+                "Something went wrong while processing your request.",
+            ));
+        }
+    };
+    // Go's provider counts `COUNT(DISTINCT table.id)`; this keeps `totalItems`
+    // stable when a multi-value relation sort duplicates rows. The sort joins
+    // are included because a sort-path `listRule` constraint in the filter
+    // references their aliases (Go's count query is a clone of the data query
+    // before pagination, so it carries the same joins).
+    let (count_sql, count_values) = match query.render_count() {
+        Ok(expression) => {
+            let values = dbx_bind_values(&expression);
+            (expression.sql, values)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "list count build failed");
+            return Err(ApiError::internal(
+                "Something went wrong while processing your request.",
+            ));
+        }
+    };
+    Ok(((select_sql, page_values), (count_sql, count_values)))
+}
+
+/// Builds the owned field resolver the list-query hook exposes as
+/// `e.Query.Resolver()`.
+///
+/// Mirrors the resolver the endpoint builds for a client filter: same auth,
+/// request context and hidden-field gate, so a handler's dotted path or
+/// `@request.*` macro resolves to the same SQL it would in `?filter=`.
+fn list_query_resolver(
+    collection: &Arc<Collection>,
+    collections: &Arc<Vec<Collection>>,
+    auth: Option<&AuthContext>,
+    request: &RequestInfo,
+) -> OwnedRecordFilterResolver {
+    let filter_auth = auth.map(|auth| FilterAuth {
+        collection_id: auth.record.collection_id.clone(),
+        record_id: auth.record.id.clone(),
+    });
+    let mut resolver = OwnedRecordFilterResolver::owned(
+        Arc::clone(collection),
+        Arc::clone(collections),
+        filter_auth,
+    )
+    .with_context(REQUEST_CONTEXT_DEFAULT)
+    .with_allow_hidden_fields(is_superuser(auth))
+    .with_request(
+        request.method.clone(),
+        request.headers.clone(),
+        request.query.clone(),
+    );
+    if let Some(body) = request.body.clone() {
+        resolver = resolver.with_body(body);
+    }
+    resolver
+}
+
+/// Normalizes the event's page like PocketBase's `search.Provider.Exec`.
+///
+/// Go's provider normalizes once, right before it builds the statement:
+/// `page <= 0` becomes 1 (`tools/search/provider.go:297-300`).
+fn provider_page(page: i64) -> usize {
+    usize::try_from(page)
+        .ok()
+        .filter(|page| *page > 0)
+        .unwrap_or(DEFAULT_PAGE)
+}
+
+/// Normalizes the event's page size like PocketBase's `search.Provider.Exec`.
+///
+/// `perPage <= 0` becomes `DefaultPerPage` (30) and a value above
+/// `MaxPerPage` is clamped to it (`tools/search/provider.go:302-307`); the same
+/// values are the statement's `LIMIT` and the response's `perPage`.
+fn provider_per_page(per_page: i64) -> usize {
+    match usize::try_from(per_page) {
+        Ok(per_page) if per_page > 0 => per_page.min(MAX_PER_PAGE),
+        _ => DEFAULT_PER_PAGE,
+    }
+}
+
+/// Encodes the response `page`/`perPage` from a query handle whose window a
+/// handler wrote directly.
+///
+/// This is the Ferrobase-only escape hatch over PocketBase's provider view:
+/// PocketBase's `e.Query` carries no paging (its `search.Provider.Exec` applies
+/// `LIMIT`/`OFFSET` from `page`/`perPage` *after* the event), while Ferrobase
+/// hands the endpoint's real statement to the handler. When a handler calls
+/// `query_mut().limit(..)`/`.offset(..)`, the statement it wrote is the source
+/// of truth and the response reports the window that statement encodes:
+/// `perPage` is the handle's `LIMIT` (never above `search.MaxPerPage`; a handle
+/// without a positive limit falls back to the event's provider page size) and
+/// `page` is `OFFSET / LIMIT + 1`. The caller snaps the executed query to the
+/// derived pair so the response and the statement agree.
+fn handle_paging(query: &SelectQuery, provider_per_page: usize) -> (usize, usize) {
+    let per_page = query
+        .limit_value()
+        .filter(|limit| *limit > 0)
+        .map_or(provider_per_page, |limit| limit.min(MAX_PER_PAGE));
+    let page = query
+        .offset_value()
+        .map_or(DEFAULT_PAGE, |offset| offset / per_page + 1);
+    (page, per_page)
+}
+
 /// Builds the `ORDER BY` clause for a client `?sort=` parameter.
 ///
 /// Mirrors Go's `search.ParseSortFromString` + `SortField.BuildExpr`:
@@ -3238,6 +6231,19 @@ fn client_sort(
         joins,
         constraints,
     })
+}
+
+/// Parses the sort a query hook set through `set_sort` (the approximation of
+/// PocketBase's `SelectQuery.OrderBy`).
+///
+/// The value is server-side: it is not a client `?sort=` parameter, so hidden
+/// fields stay allowed, exactly like a rule expression. Everything else follows
+/// the client path (`-created,title` syntax, `@random`/`@rowid`, resolver
+/// joins/constraints); an empty string clears the ordering and a parse/resolve
+/// failure uses the same generic `400` envelope as a client sort.
+fn parse_hook_sort(app: &App, collection: &Collection, sort: &str) -> Result<ClientSort, ApiError> {
+    let collections = app.collections();
+    client_sort(collection, collections.as_slice(), Some(sort), true)
 }
 
 /// Default record list order when no `sort` is requested.
@@ -3385,6 +6391,26 @@ fn record_select_statement(
     id: &str,
     rule: Option<(&str, &[SqlValue])>,
 ) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
+    record_select_statement_with_condition(collection, id, rule, None, None)
+}
+
+/// Builds the point-read statement with an extra query-hook condition and sort.
+///
+/// `condition` is the expression an `OnRecord{View,Update,Delete}Query` handler
+/// appended through `and_where`/`or_where`; it is AND-ed into the same
+/// `SelectQuery` after the id predicate and the optional rule fragment, so the
+/// anonymous `?` placeholders are rebased into one bind sequence by dbx.
+/// `sort` is the handler's `set_sort` value parsed with the same resolver as a
+/// client `?sort=`; its trusted terms are appended as `ORDER BY`, mirroring
+/// PocketBase's `SelectQuery.OrderBy`. The id predicate still selects at most
+/// one row, so the clause cannot change which row (or 404) the operation gets.
+fn record_select_statement_with_condition(
+    collection: &Collection,
+    id: &str,
+    rule: Option<(&str, &[SqlValue])>,
+    condition: Option<&RawExpr>,
+    sort: Option<&ClientSort>,
+) -> Result<SqlExpr, ferrobase_dbx::DbxError> {
     let mut query = SelectQuery::new(&["*"])
         .from_table(collection.name.clone())
         .where_(HashExp::new(dbx_params([("id", json!(id))])));
@@ -3394,7 +6420,255 @@ fn record_select_statement(
             params.iter().map(sql_value_to_json).collect(),
         ));
     }
+    if let Some(condition) = condition {
+        query = query.and_where(condition.clone());
+    }
+    if let Some(sort) = sort {
+        for term in &sort.order_by {
+            query = query.order_by(term.clone());
+        }
+    }
     query.to_sql()
+}
+
+/// Builds the point-read [`SelectQuery`] the single-record query hook receives
+/// (PocketBase's `e.Query`).
+///
+/// The shape is the one Go's `FindRecordById` runs, but held as a live handle:
+/// the `id` predicate, the optional collection rule fragment, `SELECT
+/// "table".*` (joined columns never leak into the hydrated record) and
+/// `LIMIT 1 OFFSET 0`. The rule is part of the query, so a handler that mutates
+/// the handle cannot escape it.
+fn point_read_query(
+    collection: &Collection,
+    id: &str,
+    rule: Option<(&str, &[SqlValue])>,
+) -> SelectQuery {
+    let mut query = SelectQuery::select_all_from(collection.name.clone())
+        .where_(HashExp::new(dbx_params([("id", json!(id))])))
+        .limit(1)
+        .offset(0);
+    if let Some((sql, params)) = rule.filter(|(sql, _)| !sql.is_empty()) {
+        query = query.and_where(RawExpr::new(
+            format!("({sql})"),
+            params.iter().map(sql_value_to_json).collect(),
+        ));
+    }
+    query
+}
+
+/// Builds the owned field resolver the single-record query hook exposes as
+/// `e.Query.Resolver()`.
+///
+/// Mirrors [`list_query_resolver`] for the auth/request context, so a handler's
+/// dotted path or `@request.*` macro resolves to the same SQL it would in
+/// `?filter=`. Accepts the service path's missing request (PocketBase's default
+/// context).
+///
+/// `allow_hidden_fields` is always `true`, unlike the list resolver's
+/// `is_superuser` gate: PocketBase builds the single-record query resolver with
+/// `core.NewRecordFieldResolver(e.App, collection, requestInfo, true)`
+/// (`apis/record_crud.go:192`, same at `:457`/`:583`), so a query-hook handler
+/// may resolve hidden/system columns for view, update and delete alike. The
+/// client-visible `?filter=`/`?sort=` gate is enforced by the endpoint's own
+/// parser, not by this hook resolver.
+fn point_read_resolver(
+    collection: &Collection,
+    collections: &Arc<Vec<Collection>>,
+    auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
+) -> OwnedRecordFilterResolver {
+    let filter_auth = auth.map(|auth| FilterAuth {
+        collection_id: auth.record.collection_id.clone(),
+        record_id: auth.record.id.clone(),
+    });
+    let mut resolver = OwnedRecordFilterResolver::owned(
+        Arc::new(collection.clone()),
+        Arc::clone(collections),
+        filter_auth,
+    )
+    .with_context(request.map_or(REQUEST_CONTEXT_DEFAULT, |info| info.context.as_str()))
+    .with_allow_hidden_fields(true);
+    if let Some(info) = request {
+        resolver = resolver.with_request(
+            info.method.clone(),
+            info.headers.clone(),
+            info.query.clone(),
+        );
+        if let Some(body) = info.body.clone() {
+            resolver = resolver.with_body(body);
+        }
+    }
+    resolver
+}
+
+/// Builds the statement a single-record endpoint executes after the query hook.
+///
+/// `before_hook` is the [`SelectQuery::to_sql`] fingerprint of the query the
+/// endpoint built before firing the hook. When the handler left that handle
+/// untouched, [`record_select_statement_with_condition`] renders the statement
+/// instead — the same SQL a no-hook request renders, plus the collection rule
+/// every single-record path ANDs into its built query — so the legacy
+/// condition/sort facets keep their meaning unchanged. When the handle changed
+/// it is authoritative (PocketBase's live `e.Query`): the legacy condition is
+/// still AND-ed in and the legacy sort is ignored, because the handle owns the
+/// ordering. A handler condition that matches no row yields the operation's
+/// normal `404` path.
+///
+/// `collections` is the resolver snapshot the legacy sort parses against
+/// (`parse_hook_sort`), passed in so the chained default can stay `'static`
+/// instead of borrowing the app.
+fn point_read_statement_after_hook(
+    collection: &Collection,
+    id: &str,
+    rule: Option<(&str, &[SqlValue])>,
+    changes: record_hooks::QueryHookResult,
+    before_hook: Option<SqlExpr>,
+    collections: &[Collection],
+) -> Result<SqlExpr, ApiError> {
+    let mut query = changes.query;
+    if query.to_sql().ok() != before_hook {
+        if let Some(condition) = changes.condition {
+            query = query.and_where(condition);
+        }
+        return query.to_sql().map_err(|error| {
+            tracing::warn!(%error, "record query hook statement build failed");
+            ApiError::internal("Something went wrong while processing your request.")
+        });
+    }
+    let query_sort = match changes.sort.as_deref() {
+        Some(sort_value) => Some(client_sort(
+            collection,
+            collections,
+            Some(sort_value),
+            true,
+        )?),
+        None => None,
+    };
+    record_select_statement_with_condition(
+        collection,
+        id,
+        rule,
+        changes.condition.as_ref(),
+        query_sort.as_ref(),
+    )
+    .map_err(|error| {
+        tracing::warn!(%error, "record query hook statement build failed");
+        ApiError::internal("Something went wrong while processing your request.")
+    })
+}
+
+/// One-shot slot the chained point-read default publishes its outcome to.
+///
+/// `None` (the slot was never filled) means the handler stopped the chain
+/// before `next()`, so nothing was read; `Some(Ok(record))` / `Some(Err(error))`
+/// is the default read's result.
+type QueryReadSlot = Arc<Mutex<Option<Result<Option<Record>, ApiError>>>>;
+
+/// Runs one single-record query hook as a chain and executes its default read.
+///
+/// PocketBase triggers `OnRecord{View,Update,Delete}Query` before its own
+/// `FindRecordById` (`apis/record_crud.go:208`/`:480`); Ferrobase runs the point
+/// read as the chain's terminal element ([`record_hooks::trigger_query`]), so a
+/// handler's `next()` executes it with the query the handler left on the event.
+/// The read needs owned inputs (the chained default is `'static`), so it captures
+/// a clone of the clonable database handle and the collection snapshot rather
+/// than borrowing the app.
+///
+/// Returns:
+///
+/// - `Ok(None)` when no handler reached `next()`: nothing was read, and the HTTP
+///   caller answers Go's un-written `200 OK` with an empty body;
+/// - `Ok(Some(record))` after the default read ran. `record` is `None` when the
+///   executed query matched no row, which every caller maps to the operation's
+///   normal `404`.
+async fn point_read_with_query_hook(
+    app: &App,
+    collection: &Arc<Collection>,
+    id: &str,
+    rule: Option<(&str, &[SqlValue])>,
+    action: record_hooks::QueryAction,
+    auth: Option<&AuthContext>,
+    request: Option<&RequestInfo>,
+) -> Result<Option<Option<Record>>, ApiError> {
+    let query = point_read_query(collection, id, rule);
+    let before_hook = query.to_sql().ok();
+    let collections = app.collections();
+    let resolver = point_read_resolver(collection, &collections, auth, request);
+    let actor = record_hooks::actor_from_auth(auth);
+    let context = record_hooks::request_context(auth, request);
+
+    // One-shot result slot: `None` means the chain stopped before the read ran;
+    // `Some(Ok(record))` / `Some(Err(error))` is the default read's outcome.
+    let slot: QueryReadSlot = Arc::new(Mutex::new(None));
+    let default_slot = Arc::clone(&slot);
+    let db = app.db().clone();
+    let default_collection = Arc::clone(collection);
+    let default_id = id.to_owned();
+    let rule_sql = rule.map(|(sql, _)| sql.to_owned());
+    let rule_params = rule.map(|(_, params)| params.to_vec());
+
+    record_hooks::trigger_query(
+        app,
+        action,
+        record_hooks::RecordQueryHookInput {
+            collection: collection.as_ref(),
+            query,
+            resolver,
+            actor,
+            context,
+            hook_request: request.and_then(|info| info.hook_request.clone()),
+        },
+        move |event| {
+            let slot = Arc::clone(&default_slot);
+            let db = db.clone();
+            let collections = Arc::clone(&collections);
+            let collection = Arc::clone(&default_collection);
+            let id = default_id;
+            let rule_sql = rule_sql;
+            let rule_params = rule_params;
+            Box::pin(async move {
+                let rule = rule_sql.as_deref().zip(rule_params.as_deref());
+                // The default read takes the event's query at `next()` time, so
+                // a post-`next()` handler mutation cannot change the read.
+                let changes = record_hooks::QueryHookResult::take_from(event);
+                let outcome = match point_read_statement_after_hook(
+                    &collection,
+                    &id,
+                    rule,
+                    changes,
+                    before_hook,
+                    collections.as_slice(),
+                ) {
+                    Ok(statement) => {
+                        let collection_for_query = Arc::new(collection.as_ref().clone());
+                        db.with_conn_retry(move |conn| {
+                            query_one(
+                                conn,
+                                &statement.sql,
+                                &dbx_bind_values(&statement),
+                                &collection_for_query,
+                            )
+                        })
+                        .await
+                        .map_err(record_fetch_db_error)
+                    }
+                    Err(error) => Err(error),
+                };
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+                Ok(())
+            })
+        },
+    )
+    .await?;
+
+    let outcome = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    outcome.transpose()
 }
 
 /// Plain `WHERE id = ?1` point read used by update/delete/cascade probes.
@@ -4879,12 +8153,17 @@ fn param<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a String> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-/// Parses `?page=` / `?perPage=` exactly like Go's `search.Provider`.
+/// Parses `?page=` / `?perPage=` exactly like Go's `search.Provider.Parse`.
 ///
-/// `strconv.Atoi` errors abort the request with the generic 400 envelope. The
-/// provider then normalizes `page <= 0` to 1, `perPage <= 0` to the default 30
-/// and `perPage > 1000` to 1000.
-fn parse_paging(params: &[(String, String)]) -> Result<(usize, usize), ApiError> {
+/// `strconv.Atoi` errors abort the request with the generic 400 envelope before
+/// the hook fires. The returned values are the **raw** provider values, not the
+/// normalized ones: `None` when the parameter is absent or empty (the provider
+/// keeps its `NewProvider` default then) and otherwise the parsed number
+/// untouched (`?page=0` is `0`, `?perPage=5000` is `5000`, `?page=-3` is `-3`).
+/// That is what `e.Page()`/`e.PerPage()` expose to handlers; the endpoint
+/// normalizes the values with [`provider_page`]/[`provider_per_page`] when it
+/// builds `LIMIT`/`OFFSET`, like `search.Provider.Exec`.
+fn parse_paging(params: &[(String, String)]) -> Result<(Option<i64>, Option<i64>), ApiError> {
     let parse = |name: &str| -> Result<Option<i64>, ApiError> {
         match param(params, name).map(String::as_str) {
             None | Some("") => Ok(None),
@@ -4895,12 +8174,7 @@ fn parse_paging(params: &[(String, String)]) -> Result<(usize, usize), ApiError>
         }
     };
 
-    let page = parse("page")?.filter(|value| *value > 0).unwrap_or(1) as usize;
-    let per_page = match parse("perPage")? {
-        Some(value) if value > 0 => value.min(MAX_PER_PAGE as i64) as usize,
-        _ => DEFAULT_PER_PAGE,
-    };
-    Ok((page, per_page))
+    Ok((parse("page")?, parse("perPage")?))
 }
 
 /// Go's `search.MaxFilterLength`.
@@ -5216,21 +8490,75 @@ pub(crate) fn realtime_effects_active() -> bool {
     REALTIME_EFFECTS.try_with(|_| ()).is_ok()
 }
 
-/// Applies a side effect immediately or buffers it for the open transaction.
+/// Registers `effect` to run when the **outermost** transaction `app` is bound
+/// to commits, and to be dropped when it rolls back.
+///
+/// The caller must have checked [`App::is_transactional`] and
+/// [`App::tx_scope`]: those are exactly the filter
+/// [`App::defer_transaction_completion`] applies, so a live app-owned
+/// transaction always accepts the callback. PocketBase runs its realtime
+/// broadcast/client-detach hooks from `txInfo.OnComplete` (`core/db.go:337-372`),
+/// so a write nested in a surrounding transaction must not reach subscribers
+/// before that transaction commits.
+fn defer_realtime_effect_to_commit(app: &App, effect: RealtimeEffect) -> bool {
+    let view = app.clone();
+    app.defer_transaction_completion(Box::new(move |outcome| {
+        Box::pin(async move {
+            if outcome == TransactionOutcome::Committed {
+                apply_realtime_effect(&view, effect).await;
+            }
+        })
+    }))
+}
+
+/// Applies a side effect immediately, buffers it for the batch transaction, or
+/// defers it to the outermost commit of a nested transaction.
+async fn dispatch_or_apply_realtime_effect(app: &App, effect: RealtimeEffect) {
+    if realtime_effects_active() {
+        // The batch endpoint already owns an effect queue and flushes it after
+        // its own commit (or drops it on rollback). Queueing here must not be
+        // nested inside a second deferral.
+        dispatch_realtime_effect(app, effect);
+        return;
+    }
+    if app.is_transactional() && app.tx_scope().is_some() {
+        let deferred = defer_realtime_effect_to_commit(app, effect);
+        debug_assert!(deferred, "a live app-owned transaction accepts completions");
+        return;
+    }
+    apply_realtime_effect(app, effect).await;
+}
+
+/// Applies a side effect immediately, buffers it for the batch transaction, or
+/// defers it to the outermost commit of a nested transaction.
+///
+/// The synchronous variant used by client-detach effects, which are applied
+/// without any async preparation.
 pub(crate) fn dispatch_realtime_effect(app: &App, effect: RealtimeEffect) {
     let mut pending = Some(effect);
-    let deferred = REALTIME_EFFECTS
+    let queued = REALTIME_EFFECTS
         .try_with(|queue| {
             queue.push(pending.take().expect("realtime effect"));
         })
         .is_ok();
 
-    if !deferred && let Some(effect) = pending {
-        // Outside a transaction the effect is applied synchronously; record
-        // broadcasts still need the async preparation step, so they are run on
-        // a small local executor-free future in `broadcast_record` instead.
-        apply_realtime_effect_now(app, effect);
+    if queued {
+        return;
     }
+    let Some(effect) = pending else {
+        return;
+    };
+    if app.is_transactional() && app.tx_scope().is_some() {
+        // Nested in an app-owned transaction: the detach waits for the
+        // outermost commit and never happens on rollback.
+        let deferred = defer_realtime_effect_to_commit(app, effect);
+        debug_assert!(deferred, "a live app-owned transaction accepts completions");
+        return;
+    }
+    // Outside a transaction the effect is applied synchronously; record
+    // broadcasts still need the async preparation step, so they go through
+    // `dispatch_or_apply_realtime_effect` instead.
+    apply_realtime_effect_now(app, effect);
 }
 
 /// Synchronous part of [`apply_realtime_effect`] for non-transactional paths.
@@ -5332,6 +8660,133 @@ pub(crate) fn delete_otps_for_record_conn(
     )
 }
 
+/// Selects the pending OTP rows of one record in PocketBase's order
+/// (`core/otp_query.go:11-23`: `created DESC`).
+const OTP_ROWS_BY_RECORD_SQL: &str = "SELECT `id`, `collectionRef`, `recordRef`, `password`, `sentTo`, `created`, `updated` FROM `_otps` WHERE `collectionRef` = ?1 AND `recordRef` = ?2 ORDER BY `created` DESC";
+
+/// Deletes every pending `_otps` row of an auth record through the model-delete
+/// slot.
+///
+/// PocketBase's token-key rotation hook runs *after* the record UPDATE and calls
+/// `DeleteAllOTPsByRecord`, which loads the OTP models and calls `app.Delete` on
+/// each (`core/otp_model.go:122-153`, `core/otp_query.go:62-78`), so every
+/// `OnModelDelete*` slot fires once per `_otps` row. The caller is already
+/// inside the record update's `transaction_scoped`, so the deletes and a
+/// rejected hook roll back with the UPDATE.
+async fn delete_otps_for_record_model(
+    app: &App,
+    collection_name: &str,
+    collection_id: &str,
+    record_id: &str,
+) -> Result<(), ApiError> {
+    let rows = load_otp_rows(app, collection_id, record_id).await?;
+    for row in rows {
+        let otp_id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let write_app = app.clone();
+        app.write_other_model(
+            ferrobase_auth::COLLECTION_NAME_OTPS,
+            row,
+            ModelAction::Delete,
+            move || {
+                let app = write_app;
+                async move {
+                    app.db()
+                        .with_write_transaction(move |conn| {
+                            conn.execute("DELETE FROM `_otps` WHERE `id` = ?1", [otp_id.as_str()])
+                        })
+                        .await
+                        .map(|_| ())
+                        .map_err(ferrobase_core::Error::from)
+                }
+            },
+        )
+        .await
+        .map_err(|error| otps_delete_model_error(collection_name, record_id, &error))?;
+    }
+    Ok(())
+}
+
+/// Loads the OTP rows the delete hooks observe, as the model JSON PocketBase
+/// exposes through `event.Model` (all `_otps` columns are text).
+async fn load_otp_rows(
+    app: &App,
+    collection_id: &str,
+    record_id: &str,
+) -> Result<Vec<Value>, ApiError> {
+    let collection_id = collection_id.to_owned();
+    let record_id = record_id.to_owned();
+    app.db()
+        .with_conn(move |conn| {
+            let mut statement = conn.prepare(OTP_ROWS_BY_RECORD_SQL)?;
+            let rows =
+                statement.query_map([collection_id.as_str(), record_id.as_str()], |row| {
+                    let mut value = Map::new();
+                    for (index, field) in [
+                        "id",
+                        "collectionRef",
+                        "recordRef",
+                        "password",
+                        "sentTo",
+                        "created",
+                        "updated",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        value.insert((*field).to_owned(), Value::String(row.get(index)?));
+                    }
+                    Ok(Value::Object(value))
+                })?;
+            rows.collect()
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "load record otps failed");
+            ApiError::internal(crate::hook_errors::GENERIC_HOOK_MESSAGE)
+        })
+}
+
+/// Renders a rejected `_otps` model delete as PocketBase's token-key rotation
+/// failure.
+///
+/// PB's `OnRecordUpdateExecute` handler wraps the delete error with
+/// `[<collection>] failed to delete all previous OTPs for record "<id>": <err>`
+/// (`core/otp_model.go:136-148`), and the update handler then answers the
+/// record-update envelope (`apis/record_crud.go:521`).
+fn otps_delete_model_error(
+    collection_name: &str,
+    record_id: &str,
+    error: &ferrobase_core::Error,
+) -> ApiError {
+    use crate::hook_errors::{HookStage, hook_error, hook_error_text, with_driver_error};
+
+    match error {
+        ferrobase_core::Error::Db(_) => with_driver_error(
+            ApiError::bad_request(crate::hook_errors::record_hook_message(
+                RecordAction::Update,
+            )),
+            error,
+        ),
+        ferrobase_core::Error::Api { .. } => {
+            hook_error(HookStage::Record(RecordAction::Update), error)
+        }
+        other => {
+            let message = format!(
+                "[{collection_name}] failed to delete all previous OTPs for record \"{record_id}\": {}",
+                hook_error_text(other)
+            );
+            hook_error(
+                HookStage::Record(RecordAction::Update),
+                &ferrobase_core::Error::Hook(message),
+            )
+        }
+    }
+}
+
 /// Clears the realtime auth of every client authenticated against a collection.
 ///
 /// Mirrors Go's `realtimeUnsetClientsAuthByCollection` (auth secret rotation or
@@ -5349,28 +8804,25 @@ pub(crate) fn unset_clients_auth_for_collection(app: &App, collection: &Collecti
 }
 
 /// Broadcasts a record event to every eligible subscription.
+///
+/// The whole effect (including the access-check preparation, which reads the
+/// committed database and the post-commit client auth) is deferred when the
+/// write runs inside the batch transaction or a nested app-owned transaction.
 async fn broadcast_record(
     app: &App,
     collection: &Collection,
     record: &Map<String, Value>,
     action: ferrobase_realtime::RecordAction,
 ) {
-    // Inside a transaction the whole broadcast is deferred: preparation reads
-    // the committed database and the post-commit client auth.
-    if realtime_effects_active() {
-        dispatch_realtime_effect(
-            app,
-            RealtimeEffect::Record(Box::new(DeferredRecord {
-                collection: collection.clone(),
-                record: record.clone(),
-                action,
-            })),
-        );
-        return;
-    }
-
-    let pending = prepare_record_broadcast(app, collection, record, action).await;
-    send_record_events(app, pending);
+    dispatch_or_apply_realtime_effect(
+        app,
+        RealtimeEffect::Record(Box::new(DeferredRecord {
+            collection: collection.clone(),
+            record: record.clone(),
+            action,
+        })),
+    )
+    .await;
 }
 
 /// Evaluates rules and builds the per-client messages without sending them.
@@ -6250,6 +9702,30 @@ pub(crate) struct UploadPart {
     pub(crate) upload: ferrobase_files::Upload,
 }
 
+/// Describes one parsed multipart part for the request-hook snapshot.
+///
+/// Mirrors `filesystem.NewFileFromMultipart` (`tools/filesystem/file.go:81-90`),
+/// which PocketBase's `e.FindUploadedFiles(field)` returns: the name is the
+/// content-normalized filename (`File.Name`), the field is the multipart key
+/// (`Request.MultipartForm.File[field]`) and the type is the client-declared
+/// part type, falling back to the bytes-detected one.
+fn hook_upload_descriptor(part: &UploadPart) -> UploadDescriptor {
+    let upload = &part.upload;
+    UploadDescriptor {
+        name: ferrobase_files::normalize_filename_with_content(
+            &upload.original_name,
+            &upload.bytes,
+        ),
+        field: Some(part.field.clone()),
+        size: upload.bytes.len() as u64,
+        mime: upload
+            .content_type
+            .clone()
+            .unwrap_or_else(|| ferrobase_files::mime::detect_content_type(&upload.bytes)),
+        temp_path: None,
+    }
+}
+
 async fn read_record_body(
     request: Request,
     collection: &Collection,
@@ -7051,6 +10527,23 @@ pub(crate) struct UploadOutcome {
     pub(crate) errors: Vec<ferrobase_schema::ValidationError>,
 }
 
+/// Bundled inputs for [`apply_uploads`].
+///
+/// The create path (HTTP and [`crate::record_service::RecordService`]) and the
+/// update pipeline both resolve uploads here, so the struct keeps the signature
+/// within clippy's argument budget without an allow. The field order mirrors
+/// the former argument order.
+pub(crate) struct UploadContext<'a> {
+    pub(crate) collection: &'a Collection,
+    pub(crate) record_id: &'a str,
+    pub(crate) raw: &'a Map<String, Value>,
+    pub(crate) data: &'a mut Map<String, Value>,
+    pub(crate) uploads: Vec<UploadPart>,
+    pub(crate) existing_files: &'a [(String, String)],
+    pub(crate) failure_message: &'a str,
+    pub(crate) new_record: bool,
+}
+
 /// Resolves the submitted file parts against the record value, validates them
 /// like PocketBase's `FileField.ValidateValue`, and stores only the parts that
 /// survive the `field+`/`+field`/`field-` modifiers and the single-value "last
@@ -7062,18 +10555,20 @@ pub(crate) struct UploadOutcome {
 /// simulation and only calls [`ferrobase_files::Storage::save`] for the selected
 /// parts, so there is nothing to clean up on the success path (and validation
 /// failures never write anything at all).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_uploads(
     app: &App,
-    collection: &Collection,
-    record_id: &str,
-    raw: &Map<String, Value>,
-    data: &mut Map<String, Value>,
-    uploads: Vec<UploadPart>,
-    existing_files: &[(String, String)],
-    failure_message: &str,
-    new_record: bool,
+    context: UploadContext<'_>,
 ) -> Result<UploadOutcome, ApiError> {
+    let UploadContext {
+        collection,
+        record_id,
+        raw,
+        data,
+        uploads,
+        existing_files,
+        failure_message,
+        new_record,
+    } = context;
     // Group the parts by their raw form key like Go's `FindUploadedFiles`,
     // which returns one file list per key (repeated keys are not separate
     // fields). Keys are then applied shortest first, matching
@@ -7442,6 +10937,149 @@ async fn cleanup_empty_record_dirs(app: &App, collection: &Collection, record_id
             .delete_empty_record_dir(collection.id.clone(), record_id.to_owned())
             .await;
     }
+}
+
+/// Maps the driver error of a failed `BEGIN`/`COMMIT` in
+/// [`App::transaction_scoped`] to the write pipeline's failure envelope.
+///
+/// The record pipelines open their transaction around the execute hooks and the
+/// write, so a transaction that cannot even start (or commit) has to answer the
+/// operation's own `400 Failed to ... record.` response, exactly like the write
+/// itself does when SQLite reports the lock. The driver text stays as the log
+/// `details` (`with_driver_error`), and a lock failure feeds the same
+/// contention flag the retry loop consults.
+fn scoped_write_error(message: &'static str, error: ferrobase_db::Error) -> ApiError {
+    if error.is_lock_error() {
+        note_lock_contention();
+    }
+    crate::hook_errors::with_driver_error(ApiError::bad_request(message), &error)
+}
+
+/// Fires PocketBase's record then model after-error slots for a failed write.
+///
+/// The app view decides where the events land: the record pipelines call this
+/// **inside** [`App::transaction_scoped`] with the transaction-bound view, so
+/// `event.app()` reports [`App::is_transactional`] and a handler can inspect
+/// (or compensate for) the uncommitted state before the rollback decision
+/// (`core/db.go:337-372`). Failures that happen before the transaction opens
+/// (before/validate/rule stages) call the same helper with the pooled app.
+///
+/// Handler errors on either slot are logged only by
+/// [`record_hooks::trigger_model_error`]/[`record_hooks::trigger_error`], so
+/// the original failure is never replaced by a hook error.
+async fn fire_write_error_hooks(
+    app: &App,
+    action: RecordAction,
+    collection: &Collection,
+    record: Option<Record>,
+    actor: Option<Actor>,
+    context: RequestContext,
+    error: &ApiError,
+) {
+    let Some(record) = record else {
+        return;
+    };
+    // PocketBase's `-99` record proxy is a handler *on the model error chain*
+    // (`core/record_model.go:130-142`): handlers at the default priority (0)
+    // therefore observe the record error slot before the model one. Fire the
+    // record slot first so the two domains keep that observable order.
+    record_hooks::trigger_error(
+        app,
+        action,
+        &collection.name,
+        record.clone(),
+        actor,
+        context,
+        error,
+    )
+    .await;
+    record_hooks::trigger_model_error(app, action, record, error).await;
+}
+
+/// The failure a deferred after-success slot reports when its transaction
+/// rolled back.
+///
+/// PocketBase hands `OnModelAfter*Error` the transaction error itself
+/// (`core/db.go:337-372`); [`App::transaction_scoped`] is generic over the
+/// caller's error type and cannot stringify it, so the deferred slot reports
+/// this rollback envelope instead of silently dropping the failure.
+fn transaction_rollback_failure() -> ApiError {
+    ApiError::bad_request(TRANSACTION_ROLLED_BACK)
+}
+
+/// Fires — or defers to the outermost transaction — the record and model
+/// after-success slots of one write.
+///
+/// PocketBase runs `OnModelAfter*Success` through `txInfo.OnComplete`
+/// (`core/db.go:337-372`): when the save is nested inside a surrounding
+/// transaction the success slots wait for the outermost commit, and the same
+/// deferred handler fires the after-error slots when that transaction rolls
+/// back. A standalone save (no surrounding transaction) fires them inline,
+/// exactly as before.
+async fn fire_write_success(
+    app: &App,
+    action: RecordAction,
+    collection: &Collection,
+    record: Record,
+    original: Option<Map<String, Value>>,
+    actor: Option<Actor>,
+    context: RequestContext,
+) {
+    let deferred_app = app.clone();
+    let deferred_collection = collection.clone();
+    let deferred_record = record.clone();
+    let deferred_original = original.clone();
+    let deferred_actor = actor.clone();
+    let deferred_context = context.clone();
+    let deferred = app.defer_transaction_completion(Box::new(move |outcome| {
+        Box::pin(async move {
+            match outcome {
+                TransactionOutcome::Committed => {
+                    // Record success first, then the model after-success slot:
+                    // the record proxy sits at priority `-99` on the model chain
+                    // (`core/record_model.go:184`, `tools/hook/hook.go:98-100`).
+                    record_hooks::trigger_success(
+                        &deferred_app,
+                        action,
+                        &deferred_collection,
+                        deferred_record.clone(),
+                        deferred_original.clone(),
+                        deferred_actor.clone(),
+                        deferred_context.clone(),
+                    )
+                    .await;
+                    record_hooks::trigger_model_success(&deferred_app, action, deferred_record)
+                        .await;
+                }
+                TransactionOutcome::RolledBack => {
+                    fire_write_error_hooks(
+                        &deferred_app,
+                        action,
+                        &deferred_collection,
+                        Some(deferred_record),
+                        deferred_actor,
+                        deferred_context,
+                        &transaction_rollback_failure(),
+                    )
+                    .await;
+                }
+            }
+        })
+    }));
+    if deferred {
+        return;
+    }
+    record_hooks::trigger_success(
+        app,
+        action,
+        collection,
+        record.clone(),
+        original,
+        actor.clone(),
+        context.clone(),
+    )
+    .await;
+    record_hooks::trigger_model_success(app, action, record).await;
 }
 
 /// Cleanup for a failed record create: removes the files the request managed
@@ -15404,6 +19042,326 @@ mod realtime_tests {
         assert_eq!(body["oldPassword"], json!("abc"), "{body:?}");
         assert_eq!(body["passwordConfirm"], json!("def"), "{body:?}");
     }
+    /// A public base collection (empty rules) used by the nested-transaction
+    /// realtime tests, so an anonymous subscription is eligible.
+    async fn realtime_collection(app: &App, name: &str, fields: Vec<Field>) -> Collection {
+        let mut collection = base_collection(name, fields);
+        collection.create_rule = Some(String::new());
+        collection.list_rule = Some(String::new());
+        collection.view_rule = Some(String::new());
+        collection.update_rule = Some(String::new());
+        collection.delete_rule = Some(String::new());
+        save_collection(app, collection).await
+    }
+
+    fn record_data(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().expect("object record data")
+    }
+
+    /// A subscriber handle the scoped future and the test body can both inspect.
+    ///
+    /// [`TestClient`] owns its outbox outright, so it cannot be borrowed across
+    /// a transaction closure; the tests therefore share the receiver instead.
+    fn shared_client(
+        app: &App,
+        subscriptions: &[&str],
+    ) -> (Arc<Client>, Arc<Mutex<mpsc::UnboundedReceiver<Message>>>) {
+        let client = Client::new().shared();
+        client.subscribe(subscriptions.iter().copied());
+        let receiver = Arc::new(Mutex::new(client.take_receiver().expect("receiver")));
+        app.realtime_broker().register(Arc::clone(&client));
+        (client, receiver)
+    }
+
+    fn drain_shared(receiver: &Mutex<mpsc::UnboundedReceiver<Message>>) -> Vec<(String, Value)> {
+        let mut messages = Vec::new();
+        let mut receiver = receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Ok(message) = receiver.try_recv() {
+            let data = serde_json::from_slice(&message.data).expect("record payload json");
+            messages.push((message.name.clone(), data));
+        }
+        messages
+    }
+
+    /// F2: a create nested in a surrounding transaction must not reach
+    /// subscribers before the outermost commit. PocketBase runs the realtime
+    /// broadcast from `OnModelAfterCreateSuccess`, which is deferred through
+    /// `txInfo.OnComplete` (`core/db.go:337-372`).
+    #[tokio::test]
+    async fn nested_transaction_create_broadcasts_once_after_the_outer_commit() {
+        let app = test_app().await;
+        let collection =
+            realtime_collection(&app, "nested_rt_create", vec![Field::text("title")]).await;
+        let (_client, receiver) = shared_client(&app, &["nested_rt_create/*"]);
+        let inside = Arc::clone(&receiver);
+
+        let (created, before_commit) = app
+            .transaction_scoped(
+                move |tx_app| async move {
+                    let created = Box::pin(create_record_internal(
+                        &tx_app,
+                        &collection,
+                        record_data(json!({"title": "nested"})),
+                        None,
+                        None,
+                    ))
+                    .await
+                    .expect("nested create");
+                    Ok::<_, ApiError>((created, drain_shared(&inside)))
+                },
+                |error| ApiError::internal(error.to_string()),
+            )
+            .await
+            .expect("the outer transaction commits");
+
+        assert!(
+            before_commit.is_empty(),
+            "the broadcast must wait for the outer commit: {before_commit:?}"
+        );
+        let events = drain_shared(&receiver);
+        assert_eq!(
+            events.len(),
+            1,
+            "a committed nested create broadcasts exactly once: {events:?}"
+        );
+        assert_eq!(events[0].0, "nested_rt_create/*");
+        assert_eq!(events[0].1["action"], json!("create"));
+        assert_eq!(events[0].1["record"]["id"], created["id"]);
+        assert_eq!(events[0].1["record"]["title"], json!("nested"));
+    }
+
+    /// F2: a create nested in a transaction that rolls back reaches nobody.
+    #[tokio::test]
+    async fn nested_transaction_rollback_discards_the_broadcast() {
+        let app = test_app().await;
+        let collection =
+            realtime_collection(&app, "nested_rt_rollback", vec![Field::text("title")]).await;
+        let (_client, receiver) = shared_client(&app, &["nested_rt_rollback/*"]);
+
+        let result = app
+            .transaction_scoped(
+                move |tx_app| async move {
+                    Box::pin(create_record_internal(
+                        &tx_app,
+                        &collection,
+                        record_data(json!({"title": "rolled back"})),
+                        None,
+                        None,
+                    ))
+                    .await
+                    .expect("nested create");
+                    Err::<(), ApiError>(ApiError::bad_request("forced rollback"))
+                },
+                |error| ApiError::internal(error.to_string()),
+            )
+            .await;
+        assert!(result.is_err(), "the outer transaction rolls back");
+
+        assert!(
+            drain_shared(&receiver).is_empty(),
+            "a rolled-back create must not broadcast"
+        );
+        assert_eq!(count_rows(&app, "nested_rt_rollback").await, 0);
+    }
+
+    /// F2: two nested scopes still produce a single broadcast, on the only
+    /// commit that owns the write (the outermost one).
+    #[tokio::test]
+    async fn only_the_outermost_nested_transaction_broadcasts() {
+        let app = test_app().await;
+        let collection =
+            realtime_collection(&app, "nested_rt_two", vec![Field::text("title")]).await;
+        let (_client, receiver) = shared_client(&app, &["nested_rt_two/*"]);
+        let inside = Arc::clone(&receiver);
+
+        let before_outer_commit = app
+            .transaction_scoped(
+                move |outer| async move {
+                    let before_outer_commit = outer
+                        .transaction_scoped(
+                            move |middle| async move {
+                                Box::pin(create_record_internal(
+                                    &middle,
+                                    &collection,
+                                    record_data(json!({"title": "two levels"})),
+                                    None,
+                                    None,
+                                ))
+                                .await
+                                .expect("nested create");
+                                assert!(
+                                    middle.is_transactional(),
+                                    "the middle scope joins the outer transaction"
+                                );
+                                Ok::<_, ApiError>(drain_shared(&inside))
+                            },
+                            |error| ApiError::internal(error.to_string()),
+                        )
+                        .await
+                        .expect("the middle scope reuses the outer transaction");
+                    Ok::<_, ApiError>(before_outer_commit)
+                },
+                |error| ApiError::internal(error.to_string()),
+            )
+            .await
+            .expect("the outer transaction commits");
+
+        assert!(
+            before_outer_commit.is_empty(),
+            "the middle scope must not broadcast: {before_outer_commit:?}"
+        );
+        let events = drain_shared(&receiver);
+        assert_eq!(
+            events.len(),
+            1,
+            "only the outermost commit broadcasts: {events:?}"
+        );
+        assert_eq!(events[0].1["record"]["title"], json!("two levels"));
+    }
+
+    /// F2: queued effects keep their registration order (create then update,
+    /// both nested in one transaction), all delivered after the commit.
+    #[tokio::test]
+    async fn nested_transaction_broadcasts_keep_their_registration_order() {
+        let app = test_app().await;
+        let collection =
+            realtime_collection(&app, "nested_rt_order", vec![Field::text("title")]).await;
+        let existing = insert_record(
+            &app,
+            &collection,
+            json!({"id": "nrtord000000001", "title": "before"}),
+        )
+        .await;
+        let existing_id = existing["id"].as_str().expect("record id").to_owned();
+        let (_client, receiver) = shared_client(&app, &["nested_rt_order/*"]);
+        let inside = Arc::clone(&receiver);
+
+        app.transaction_scoped(
+            move |tx_app| async move {
+                Box::pin(create_record_internal(
+                    &tx_app,
+                    &collection,
+                    record_data(json!({"id": "nrtord000000002", "title": "first"})),
+                    None,
+                    None,
+                ))
+                .await
+                .expect("nested create");
+                Box::pin(update_record_internal(
+                    &tx_app,
+                    &collection,
+                    &existing_id,
+                    record_data(json!({"title": "after"})),
+                ))
+                .await
+                .expect("nested update");
+                assert!(
+                    drain_shared(&inside).is_empty(),
+                    "neither effect may run before the outer commit"
+                );
+                Ok::<(), ApiError>(())
+            },
+            |error| ApiError::internal(error.to_string()),
+        )
+        .await
+        .expect("the outer transaction commits");
+
+        let events = drain_shared(&receiver);
+        assert_eq!(
+            events.len(),
+            2,
+            "both queued effects dispatch once on commit: {events:?}"
+        );
+        assert_eq!(events[0].1["action"], json!("create"));
+        assert_eq!(events[0].1["record"]["title"], json!("first"));
+        assert_eq!(events[1].1["action"], json!("update"));
+        assert_eq!(events[1].1["record"]["title"], json!("after"));
+    }
+
+    /// F2: a standalone create (no surrounding transaction) still broadcasts
+    /// exactly once, immediately.
+    #[tokio::test]
+    async fn standalone_create_still_broadcasts_once() {
+        let app = test_app().await;
+        let collection =
+            realtime_collection(&app, "nested_rt_single", vec![Field::text("title")]).await;
+        let (_client, receiver) = shared_client(&app, &["nested_rt_single/*"]);
+
+        let created = Box::pin(create_record_internal(
+            &app,
+            &collection,
+            record_data(json!({"title": "single"})),
+            None,
+            None,
+        ))
+        .await
+        .expect("standalone create");
+
+        let events = drain_shared(&receiver);
+        assert_eq!(
+            events.len(),
+            1,
+            "a standalone create broadcasts exactly once: {events:?}"
+        );
+        assert_eq!(events[0].1["action"], json!("create"));
+        assert_eq!(events[0].1["record"]["id"], created["id"]);
+    }
+
+    /// F2: deleting an auth record nested in a transaction defers both the
+    /// client detach and the delete broadcast to the outermost commit.
+    #[tokio::test]
+    async fn nested_transaction_delete_defers_detach_and_broadcast() {
+        let app = test_app().await;
+        let mut members = Collection::new_auth("nested_rt_members");
+        members.list_rule = Some(String::new());
+        members.view_rule = Some(String::new());
+        members.delete_rule = Some(String::new());
+        let members = save_collection(&app, members).await;
+        let user_id = "nestedrtuser0001";
+        seed_auth_record(&app, &members, user_id, "nested@example.com", false).await;
+
+        let (client, receiver) = shared_client(&app, &["nested_rt_members/*"]);
+        authenticate(&client, &members.id, user_id);
+        let inside = Arc::clone(&receiver);
+        let inside_client = Arc::clone(&client);
+
+        app.transaction_scoped(
+            move |tx_app| async move {
+                Box::pin(delete_record_with_rules(
+                    &tx_app, &members, user_id, None, None,
+                ))
+                .await
+                .expect("nested delete");
+                assert!(
+                    inside_client.auth_identity().is_some(),
+                    "the client detach must wait for the commit"
+                );
+                assert!(
+                    drain_shared(&inside).is_empty(),
+                    "the delete broadcast must wait for the commit"
+                );
+                Ok::<(), ApiError>(())
+            },
+            |error| ApiError::internal(error.to_string()),
+        )
+        .await
+        .expect("the outer transaction commits");
+
+        assert!(
+            client.auth_identity().is_none(),
+            "the committed delete detaches the live client"
+        );
+        let events = drain_shared(&receiver);
+        assert_eq!(
+            events.len(),
+            1,
+            "the committed delete broadcasts exactly once: {events:?}"
+        );
+        assert_eq!(events[0].1["action"], json!("delete"));
+        assert_eq!(events[0].1["record"]["id"], json!(user_id));
+    }
 }
 
 #[cfg(test)]
@@ -16891,8 +20849,11 @@ mod internal_update_hooks_tests {
                 let entry = format!("{}:{}", $phase, model_title(event));
                 let log = Arc::clone(&log);
                 Box::pin(async move {
+                    use ferrobase_core::ChainEvent as _;
                     log.lock().unwrap().push(entry);
-                    Ok(())
+                    // Every lifecycle slot is a PocketBase chain: the observer
+                    // must continue it or the save body is skipped.
+                    event.next().await
                 })
             });
         }};
@@ -16934,6 +20895,10 @@ mod internal_update_hooks_tests {
 
         // The before record is the existing row + patch (original snapshot
         // kept); the execute/success stages see the values that are written.
+        // PocketBase binds the record success proxy at `-99` on the model
+        // after-success chain (`core/record_model.go:184`), and
+        // `tools/hook/hook.go:98-100` runs handlers by ascending priority, so
+        // the record success slot lands before the model one.
         assert_eq!(
             *log.lock().unwrap(),
             vec![
@@ -16941,8 +20906,8 @@ mod internal_update_hooks_tests {
                 "model-before:patched".to_owned(),
                 "model-validate:patched".to_owned(),
                 "model-execute:patched".to_owned(),
-                "model-success:patched".to_owned(),
                 "record-success:patched".to_owned(),
+                "model-success:patched".to_owned(),
             ]
         );
         assert_eq!(updated["title"], json!("patched"));
@@ -16973,8 +20938,8 @@ mod internal_update_hooks_tests {
             .await
             .expect_err("before hook rejects the update");
 
-        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(error.message, record_hooks::GENERIC_INTERNAL_ERROR);
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.message, "Failed to update record.");
         // Only the record error slot fires: no model stage and no write.
         assert_eq!(
             *log.lock().unwrap(),
@@ -17009,8 +20974,8 @@ mod internal_update_hooks_tests {
             .await
             .expect_err("execute hook rejects the update");
 
-        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(error.message, record_hooks::GENERIC_INTERNAL_ERROR);
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.message, "Failed to update record.");
         assert_eq!(
             *log.lock().unwrap(),
             vec![
@@ -17018,8 +20983,8 @@ mod internal_update_hooks_tests {
                 "model-before:patched".to_owned(),
                 "model-validate:patched".to_owned(),
                 "model-execute:patched".to_owned(),
-                "model-error:patched".to_owned(),
                 "record-error:patched".to_owned(),
+                "model-error:patched".to_owned(),
             ]
         );
         assert_eq!(
@@ -17079,8 +21044,9 @@ mod internal_update_hooks_tests {
                 .unwrap_or_default();
             let captured = Arc::clone(&captured);
             Box::pin(async move {
+                use ferrobase_core::ChainEvent as _;
                 captured.lock().unwrap().push((password, token_key));
-                Ok(())
+                event.next().await
             })
         });
 
@@ -17426,8 +21392,9 @@ mod internal_auth_merge_tests {
                     );
                     let log = Arc::clone(&log);
                     Box::pin(async move {
+                        use ferrobase_core::ChainEvent as _;
                         log.lock().unwrap().push(entry);
-                        Ok(())
+                        event.next().await
                     })
                 });
             }};
@@ -18293,10 +22260,11 @@ mod http_update_auth_merge_tests {
             let entry = seen_entry("validate", event);
             let seen = Arc::clone(&validate_seen);
             Box::pin(async move {
+                use ferrobase_core::ChainEvent as _;
                 if let Some(entry) = entry {
                     seen.lock().unwrap().push(entry);
                 }
-                Ok(())
+                event.next().await
             })
         });
         let execute_seen = Arc::clone(&seen);
@@ -18304,10 +22272,11 @@ mod http_update_auth_merge_tests {
             let entry = seen_entry("execute", event);
             let seen = Arc::clone(&execute_seen);
             Box::pin(async move {
+                use ferrobase_core::ChainEvent as _;
                 if let Some(entry) = entry {
                     seen.lock().unwrap().push(entry);
                 }
-                Ok(())
+                event.next().await
             })
         });
 

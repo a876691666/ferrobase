@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ferrobase_core::app::{AppMigration, AppMigrationFuture, AppMigrations};
 use ferrobase_core::{App, Config};
 use ferrobase_db::{Database, Migration, MigrationsRunner};
 use rusqlite::Connection;
@@ -42,12 +43,19 @@ fn unique_dir(label: &str) -> std::path::PathBuf {
 
 /// Bootstraps an app in a unique temp directory (bootstrap seeds the eight
 /// PocketBase system history rows, exactly like `serve` before migrations).
-async fn test_app(label: &str) -> (std::path::PathBuf, App) {
+async fn test_app(label: &str) -> (std::path::PathBuf, Arc<App>) {
     let dir = unique_dir(label);
     let config = Config::new(dir.clone(), "127.0.0.1:0".parse().expect("addr"), true);
     let mut app = App::new(config);
     app.bootstrap().await.expect("bootstrap app");
+    let app = Arc::new(app);
+    app.install_self_handle(&app);
     (dir, app)
+}
+
+/// The empty app-aware registry for tests that only exercise SQL migrations.
+fn no_app_migrations() -> AppMigrations {
+    AppMigrations::new()
 }
 
 /// History rows written by this test suite (system rows are filtered out).
@@ -138,7 +146,7 @@ async fn pending_migrations_are_applied_once_and_the_second_call_is_a_noop() {
     let (dir, app) = test_app("apply-once").await;
     let runner = standard_runner();
 
-    let applied = migrations_startup::apply_on_start(&app, &runner)
+    let applied = migrations_startup::apply_on_start(&app, &runner, &no_app_migrations())
         .await
         .expect("apply pending migrations");
     assert_eq!(
@@ -154,7 +162,7 @@ async fn pending_migrations_are_applied_once_and_the_second_call_is_a_noop() {
     assert!(table_exists(app.db(), "mig_beta").await);
 
     // A second startup (e.g. restarting `serve`) is a silent no-op.
-    let applied = migrations_startup::apply_on_start(&app, &runner)
+    let applied = migrations_startup::apply_on_start(&app, &runner, &no_app_migrations())
         .await
         .expect("second apply");
     assert!(applied.is_empty());
@@ -173,7 +181,7 @@ async fn failing_migration_rolls_back_its_ddl_and_names_the_file() {
     let (dir, app) = test_app("failure").await;
     let runner = failing_runner();
 
-    let error = migrations_startup::apply_on_start(&app, &runner)
+    let error = migrations_startup::apply_on_start(&app, &runner, &no_app_migrations())
         .await
         .expect_err("the failing migration must fail startup");
 
@@ -205,7 +213,7 @@ async fn failing_migration_rolls_back_its_ddl_and_names_the_file() {
     );
 
     // A later startup retries only the migration that failed.
-    let retried = migrations_startup::apply_on_start(&app, &failing_runner())
+    let retried = migrations_startup::apply_on_start(&app, &failing_runner(), &no_app_migrations())
         .await
         .expect_err("still failing");
     assert!(format!("{retried:#}").contains("test_0003_gamma.rs"));
@@ -226,7 +234,7 @@ async fn migrate_up_then_startup_is_a_noop() {
         vec!["test_0001_alpha.rs", "test_0002_beta.rs"]
     );
 
-    let applied = migrations_startup::apply_on_start(&app, &runner)
+    let applied = migrations_startup::apply_on_start(&app, &runner, &no_app_migrations())
         .await
         .expect("startup after migrate up");
     assert!(
@@ -387,5 +395,129 @@ async fn two_concurrent_runners_apply_each_migration_once() {
         "one history row per migration"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// App-aware migrations (PocketBase's `core.AppMigrations`)
+// ---------------------------------------------------------------------------
+
+fn create_app_marker(app: Arc<App>) -> AppMigrationFuture {
+    Box::pin(async move {
+        app.db()
+            .with_write(|conn| {
+                conn.execute_batch("CREATE TABLE IF NOT EXISTS mig_app_marker (id TEXT)")
+            })
+            .await?;
+        Ok(())
+    })
+}
+
+fn create_aux_marker(app: Arc<App>) -> AppMigrationFuture {
+    Box::pin(async move {
+        app.aux_db()
+            .with_write(|conn| {
+                conn.execute_batch("CREATE TABLE IF NOT EXISTS mig_aux_marker (id TEXT)")
+            })
+            .await?;
+        Ok(())
+    })
+}
+
+fn drop_app_marker(app: Arc<App>) -> AppMigrationFuture {
+    Box::pin(async move {
+        app.db()
+            .with_write(|conn| conn.execute_batch("DROP TABLE IF EXISTS mig_app_marker"))
+            .await?;
+        Ok(())
+    })
+}
+
+fn drop_aux_marker(app: Arc<App>) -> AppMigrationFuture {
+    Box::pin(async move {
+        app.aux_db()
+            .with_write(|conn| conn.execute_batch("DROP TABLE IF EXISTS mig_aux_marker"))
+            .await?;
+        Ok(())
+    })
+}
+
+fn app_aware_registry() -> AppMigrations {
+    let mut registry = AppMigrations::new();
+    registry.register(AppMigration {
+        file: "test_0004_app_aware.rs",
+        up: |app| {
+            Box::pin(async move {
+                create_app_marker(Arc::clone(&app)).await?;
+                create_aux_marker(app).await
+            })
+        },
+        down: |app| {
+            Box::pin(async move {
+                drop_app_marker(Arc::clone(&app)).await?;
+                drop_aux_marker(app).await
+            })
+        },
+    });
+    registry
+}
+
+#[tokio::test]
+async fn startup_applies_app_aware_migrations_after_the_sql_registry() {
+    let (dir, app) = test_app("app-aware").await;
+    let sql = standard_runner();
+    let registry = app_aware_registry();
+
+    let applied = migrations_startup::apply_on_start(&app, &sql, &registry)
+        .await
+        .expect("apply both registries");
+    assert_eq!(
+        applied,
+        vec![
+            "test_0001_alpha.rs".to_owned(),
+            "test_0002_beta.rs".to_owned(),
+            "test_0004_app_aware.rs".to_owned(),
+        ],
+        "SQL migrations run first, then the app-aware ones"
+    );
+
+    // The step really wrote to both databases and recorded one history row in
+    // `data.db` (PocketBase keeps `_migrations` there even for a step wrapped
+    // in an auxiliary transaction).
+    assert!(table_exists(app.db(), "mig_app_marker").await);
+    assert!(
+        app.aux_table_exists("mig_aux_marker")
+            .await
+            .expect("aux table check"),
+        "the app-aware step must be able to create auxiliary tables"
+    );
+    assert_eq!(
+        test_history(app.db()).await,
+        vec![
+            "test_0001_alpha.rs".to_owned(),
+            "test_0002_beta.rs".to_owned(),
+            "test_0004_app_aware.rs".to_owned(),
+        ]
+    );
+
+    // A second startup is a no-op: the app-aware step is skipped from history.
+    let applied = migrations_startup::apply_on_start(&app, &sql, &app_aware_registry())
+        .await
+        .expect("second startup");
+    assert!(applied.is_empty());
+
+    // Reverting goes through the same app-aware transaction wrapper.
+    let reverted = migrate::down_app(&app, &registry, 1)
+        .await
+        .expect("revert app-aware migration");
+    assert_eq!(reverted, vec!["test_0004_app_aware.rs".to_owned()]);
+    assert!(!table_exists(app.db(), "mig_app_marker").await);
+    assert!(
+        !app.aux_table_exists("mig_aux_marker")
+            .await
+            .expect("aux table check")
+    );
+
+    drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }

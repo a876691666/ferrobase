@@ -604,3 +604,243 @@ map boundary + post-processing residual);
 internal SQL → W24.
 Router/lifecycle → RFC 0002; templates/CLI/migrations/data semantics →
 RFC 0004. The product boundaries and accepted residuals are listed at the top.
+## Hook DX wave 4 — the last 1:1 gaps closed (2026-12-03)
+
+Seven residuals from wave 3 are closed against PocketBase v0.42.3:
+
+1. **`set_file`** now serves through `http.ServeContent` semantics: a directory
+   falls back to `index.html`, `Range` answers `206` + `Content-Range` (and
+   `multipart/byteranges` for multiple ranges), `If-*` preconditions answer
+   `304`/`412`, `HEAD` has no body, and `Content-Type` is sniffed when the
+   extension is unknown (`tools/router/event.go:249-282`).
+2. **`set_stream`** is one entry over `StreamBody`: an `AsyncRead` goes through
+   `ReaderBody` (`tokio_util::io::ReaderStream`, Go's `io.Copy`) and a
+   `Stream<Item = Result<Bytes, E>>` passes straight through. `set_file(path)`
+   always answers `200` like `e.FileFS`; `set_file_with_status` is documented as
+   a Ferrobase extension.
+3. **`set_xml(status, root, &value)`** encodes like Go's `encoding/xml`:
+   `xml.Header`, `@`-prefixed keys as attributes, `None` omitted (Go's
+   `omitempty`), repeated elements for sequences, sorted map keys, Go's
+   `EscapeText` and `'g'` float formatting. The explicit `root` is the single
+   documented difference: Rust has no type-name reflection for Go's implicit
+   root element.
+4. **Request identity** is split the way PocketBase splits it:
+   `request().remote_ip()` is the connection address (IPv6 rendered expanded,
+   `netip.Addr.StringExpanded`) and never a forwarded header;
+   `request().real_ip(&settings.trusted_proxy)` (plus `event.real_ip()`) reads
+   the configured trusted-proxy headers with `use_leftmost_ip`
+   (`tools/router/event.go:94-98`, `core/event_request.go:31-60`).
+5. **`find_uploaded_files(field)`** matches the multipart field name
+   (`UploadDescriptor::field`), and batch rewrites preserve it
+   (`tools/router/event.go:100-120`). A missing field answers an empty list
+   where PocketBase returns `http.ErrMissingFile`.
+6. **after-error inside the transaction**: record and collection write failures
+   fire the after-error slots inside `transaction_scoped`, before the rollback
+   decision, so the handler sees the transaction-bound app and the uncommitted
+   row; its error never masks the original failure (`core/db.go:337-372`).
+7. **`skip_default` is gone**: `event.next()` is the only switch and
+   `HookOutcome::skip_default` is a derived value. `skip_send` stays
+   (PocketBase has `SkipSend`).
+
+Also closed in this wave: the last eleven `#[allow(clippy::too_many_arguments)]`
+sites (including `ferrobase-template`'s renderer) were replaced by parameter
+objects — `grep -rn "too_many_arguments" crates/` is empty — and the hook test
+suites share one bootstrap module instead of twenty copies.
+
+## Hook parity — 88/88 closed (2026-12-02)
+
+PocketBase v0.42.3 exposes **88** runtime hooks. All 88 are now wired: 87
+`AppHooks` slots plus `OnServe` on `ServerBuilder`. The 45 hooks that were
+missing (collection validate/execute/after-success/after-error and collection
+request families; record validate/execute/enrich/query; the five record mailer
+flows; the twelve auth hooks; settings list/update; batch request) were added
+with the same tag/priority/error semantics as the existing ones. The
+`ferrobase-plugin-api::HookKind` enum grew **additively** from 36 to 89 kinds
+(88 `AppHooks` slots plus the host-only `Serve`); `ABI_VERSION` stays 3 and
+`AppHooks::is_bound`/`bound_kinds` report the taken slots.
+
+Evidence (shared working tree, 2026-12-02):
+
+- `cargo test --workspace`: **2,267 passed / 0 failed / 10 ignored** (+81 tests
+  over the 2,186 baseline, all hook suites included).
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `cargo fmt --all -- --check`: clean.
+- `npm run compat:oracle`: **537/537 exact** (0 xfail, 0 skipped).
+
+New suites: `tests/collection_lifecycle_hooks` (in `app.rs`),
+`collection_request_hooks`, `auth_hooks`, `auth_email_hooks`,
+`mailer_record_hooks`, `settings_hooks`, `batch_hooks`, `record_query_hooks`,
+`record_enrich_hooks`, plus the extended `record_hooks`.
+
+Accepted residuals (updated 2026-12-02; `.scratch/hook-parity/SPEC.md` §3.3 and
+`.scratch/hook-dx/SPEC.md` remain the detailed sources):
+
+1. **Hook-error HTTP envelope — aligned.** PocketBase's `firstApiError`/`ToApiError`
+   render plain handler errors as `400`; Ferrobase now does the same: record
+   before/validate/execute aborts use `Failed to create/update/delete record.`,
+   collection write aborts use `Failed to … collection. Raw error: \n…`,
+   request/auth/batch/settings/file/realtime aborts use the generic
+   `Something went wrong while processing your request.`, enrich stays `500`
+   and single-record query hooks stay `404`.
+2. **Collection write order — aligned on the HTTP path.** PocketBase runs
+   `OnModelCreate` → `OnCollectionCreate` → validation → execute
+   (`core/db.go:252-310`). The `POST/PATCH /api/collections` handlers now call
+   `App::prepare_collection_save` (before hooks) → the existing schema/rule
+   validation → `App::finish_collection_save` (validate → execute → SQL), and a
+   validation failure fires the after-error slots once before returning the
+   unchanged `Failed to create/update collection.` envelope. The public
+   `App::save_collection` (and `save_collection_with_validation`) now runs the
+   same `create → validate → execute` order, so a Go hook that calls
+   `app.Save(collection)` directly sees the HTTP order too.
+3. **`BatchItem.uploads` — aligned.** `Vec<UploadDescriptor>` keeps
+   `name`/`size`/`mime`/`temp_path` and now exposes `set_bytes()`: a hook writes
+   replacement bytes to a temp file, points the descriptor at it (updating
+   `size`), and `apply_batch_items` matches the descriptor by name and persists
+   the new content. Delete/reorder still drops/reorders, as in Go.
+4. **Query hooks — aligned, with a documented superset.** The list/record query
+   events carry the built `ferrobase_dbx::SelectQuery` and expose PocketBase's
+   builder names (`and_where`, `or_where`, `set_sort`, `set_page`,
+   `set_per_page`, `set_skip_total`, each returning `&mut Self`); `query_mut()`
+   hands out `Option<&mut SelectQuery>` directly, and `resolver()` returns
+   `ResolveResult { identifier, params, joins }` with `field()` registration.
+   Paging follows `search.Provider` exactly: providers seed the event with the
+   raw request values, `Exec`-time normalization applies `page<=0→1`,
+   `per_page<=0→30`, `>1000→1000`, `LIMIT=perPage`, `OFFSET=perPage*(page-1)`
+   and `totalPages=ceil(total/perPage)`, `skipTotal` keeps `-1/-1`. Exposing the
+   raw SQL builder is a Ferrobase extension (PocketBase hides its
+   `*dbx.SelectQuery`); the rule clause stays baked into the handle for
+   view/update/delete, and the pipeline re-checks it as defense in depth.
+5. **`e.Written()` — aligned.** Request/auth/import events expose a response
+   slot plus the full `router.Event` helper set: `set_json` (now returning
+   `Result`), `set_text`, `set_html`, `set_xml`, `set_blob`, `set_stream`,
+   `set_file`, `set_no_content` and `set_redirect`. The API downcasts the slot
+   and short-circuits the default handler; a slot value wins over a later chain
+   error, like Go's already-written response. The slot stays type-erased
+   (`HookResponse`) because core does not depend on axum.
+6. **`e.App = txApp` — aligned.** `App` now carries an optional transaction
+   scope: `App::scoped(scope)` shallow-clones the app (same hooks/settings/
+   collections/store/storage/mailer/realtime) with a transaction-bound database
+   view, and `App::transaction_scoped` runs a closure inside such a view.
+   Record create/update execute hooks, collection save/delete and batch run in
+   the scoped app, so `event.app()` inside those hooks reads and writes the
+   same transaction. `App::transaction` keeps its contract. The after-error
+   slots of a rolled-back record/collection write fire inside that transaction,
+   before the rollback decision (record slot first, then model), so they see the
+   uncommitted state; a hook error there never masks the original failure.
+   PocketBase's `forms.RecordUpsert` also wraps create/update in
+   `RunInTransaction` (`forms/record_upsert.go:232`), so a post-`next()` error
+   rolls the write back there too; its after-success fires after commit with
+   `txInfo.parent`.
+7. **`e.Next()` — aligned.** Handlers now form a real chain: registered
+   handlers run first and the default logic is the terminal element
+   (`AsyncHook::trigger_chain*`, mirroring `tools/hook/hook.go:153-174`), and
+   every request/model/query/mailer/file/realtime event exposes
+   `event.next().await`. Calling it runs the default and the rest of the chain;
+   not calling it skips the default (`200` empty body, no write/send), which is
+   Go's behaviour for a handler that returns without writing. `next()` executes
+   once. Mutations made before `next()` reach the default; mutations after it do
+   not, matching Go's order. Model/collection stages whose default body borrows
+   the caller snapshot the event at `next()` and execute the snapshot afterwards
+   (same observable order). A written response no longer suppresses the
+   default body: like Go's `net/http`, the first `WriteHeader` wins and later
+   `Write` calls append the bytes, so `set_json(200)` followed by `next()`
+   returns the hook JSON plus the default body. A streaming first response
+   (`set_stream`/`set_file`) keeps the stream and drops the appended bytes.
+8. **Model/DB error payloads — aligned.** Error events expose `error` (the
+   pipeline message, e.g. `Failed to create record.`) **and** `raw` (the driver
+   text, e.g. `UNIQUE constraint failed: …`), and the request log keeps the raw
+   text in `details`. Hook aborts without a driver error keep `raw = None` and
+   encode the hook text in the envelope, so the two never mix.
+9. **Collection list `Result`**: page/per_page/total_items/total_pages
+   (i64; `-1` when `skipTotal`).
+10. **WithPassword identity mutation — aligned.** The identity is resolved once
+    before the hook and never re-resolved afterwards, so a hook that rewrites
+    `identity` cannot switch accounts (`apis/record_auth_with_password.go:37-93`).
+11. **Enrich is not fired for auth/OAuth2 responses** — PocketBase does not fire
+    `OnRecordEnrich` there either (only `apis.EnrichRecord(s)` in record CRUD).
+12. **JS runtime hooks** (`pb_hooks/*.js`, goja) are a product boundary, not a
+    missing capability: see `docs/adr/0007-runtime-hook-scripting.md`.
+
+## Developer-experience round (DX, 2026-12-03)
+
+### Landed
+- **Declarative hooks**: `ferrobase-hook-derive` attributes
+  (`#[on_record_create]`, `#[on_record_update]`, `#[on_record_delete]`,
+  `#[on_records_list_query]`, `#[on_record_view_query]`, `#[on_mailer_send]`)
+  expand to `inventory` registrations installed by
+  `ferrobase_api::decl::install_all`; the runtime stays the normal `AsyncHook`
+  chain. `EventExt` adds `request_result()`/`json_reply()`.
+- **`e.Written()` readable**: `ResponseSlot::written()` / `response()` and
+  `HookResponseRead::{status,headers,body_bytes,view}` (import the trait from
+  `ferrobase_api::hook_response`; `status()` is `Option` because the slot is
+  `Any`).
+- **PB-style registration**: `Handler{id,priority,func}` + `bind_handler`,
+  `tagged(tag).bind()`, `trigger_oneoff`.
+- **`record_service` facade**: `find_first_by_filter`, `find_many`, `count`,
+  `trusted_save`, `trusted_delete` (superuser channel, PB `app.Save`/`Delete`),
+  plus `From<ValidationError>/<serde_json::Error>/<RecordError>/<ApiError>`.
+- **testkit**: `Fixture` builder (collection/auth_collection/user/superuser/run),
+  `SseClient`, `Multipart` (byte-identical to Go's `mime/multipart.Writer`),
+  `superuser_token`/`login_token`.
+- **Stack budget**: record-stage futures are boxed at every boundary
+  (`records.rs`) so a nested transaction with sequential saves fits the 2 MiB
+  test-thread stack (save future 40,096 -> 7,600 B).
+
+### Known residuals (unchanged semantics, documented)
+1. **Closed 2026-12-03 (F1).** `on_model_validate`'s `event.model` is now
+   synced with the final record after the validate default body
+   (`record_hooks::sync_model_event_record` in the four write paths), so a
+   handler with priority > -99 that calls `next()` sees an `OnRecordValidate`
+   repair, like PocketBase's `syncModelEventWithRecordEvent`
+   (`core/record_model.go:60-73`). Before `next()` the event still carries the
+   submitted snapshot, and a handler that does not call `next()` never runs the
+   default body. Evidence: `model_hooks` 35 + `record_hooks` 58.
+2. **Closed 2026-12-03 (F2).** Realtime effects (broadcast, client detach and
+   the cascade effect vector) are deferred to the outermost commit when the
+   write runs inside an app-owned transaction: `Committed` dispatches them once
+   in registration order, `RolledBack` drops them. Single-level writes and the
+   batch endpoint (which owns its effect queue) are unchanged, so effects are
+   never queued twice. Evidence: six `records::realtime_tests` cases (nested
+   commit/rollback, two-level nesting, create+update order, single-level,
+   delete detach).
+3. A deferred rollback fires the after-error slots with a fixed rollback marker
+   instead of the real `txErr` (the scoped error type is generic and cannot be
+   stringified losslessly).
+4. **Closed 2026-12-03 (F3 + F4).** A generic `OnMailerSend` handler that
+   rewrites `To` is reflected in an OTP row's `sentTo`: PocketBase's mailer
+   client wraps every send in `OnMailerSend` (`core/base.go:684-700`) and reads
+   `e.Message.To[0]` after `Send` returns (`mails/record.go:85-118`), so
+   take-over and `skip_send` still write `sentTo` while the transport does not
+   run. `App::send_mail_returning` returns that final message; the verified
+   upgrade still requires `sentTo == record.email`
+   (`apis/record_auth_with_otp.go:73-76`), so an external redirect moves
+   `sentTo` without verifying.
+5. Declarative attributes currently cover six slots (with or without a
+   `collection`, and the priority is honoured through `bind_handler`); the
+   remaining `AppHooks` slots use the raw `bind`/`bind_tagged` API.
+7. **Streaming first response cannot be appended to.** When a handler writes a
+   streaming response (`set_file`/`set_stream`/a hand-written stream) and then
+   calls `next()`, the default body is dropped: a stream cannot be concatenated.
+   Go's `net/http` would append at the byte level. Status and headers still come
+   from the written response; every non-streaming write follows the append
+   order, and `1xx/204/304` drop bodies like `bodyAllowedForStatus`.
+8. **Record-auth side effects still run after a written response.** The
+   record-auth terminal returns the written response instead of the token JSON
+   (`apis/record_helpers.go:72`), but the non-response work the default performs
+   (MFA check, enrich, login alert) still runs, whereas Go returns `nil` early.
+   The response bytes match PB.
+9. **`on_filesystem_create` is a Ferrobase extension**, not a PocketBase
+   v0.42.3 slot: the hook and `FilesystemKind`/`FilesystemCreateEvent` come from
+   the pocketone fork's `createFilesystem`. It fires at the settings publication
+   points (`bootstrap`/`reload_settings`/`save_settings`) because `App::storage`
+   is synchronous.
+10. **OAuth2 provider names are validated at the API save/import boundary**
+    (`validation_missing_provider`, PB `core/collection_model_auth_options.go`).
+    Core `App::save_collection` (plugins and in-process migrations) has no
+    validation stage, so a direct core write can still store an unregistered
+    name; the run-time behaviour is unchanged (`auth-methods` skips it,
+    `auth-with-oauth2` answers `validation_invalid_provider`).
+6. Seven corpus rows are `product-boundary` (MCP x2, in-process restart, ACME,
+   ghupdate/update, pprof): PocketBase plugin/ops features, not core hooks. Its
+   serving layer (process supervisor, TLS terminator, tracing/metrics) replaces
+   them; see `docs/parity-corpus.md`.

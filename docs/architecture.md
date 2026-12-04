@@ -172,22 +172,22 @@ pub trait Plugin: Send + Sync {
 
 Settings-reload, backup, collection, record, request-level record, mailer, file
 and realtime hooks are
-`AsyncHook<E>` and follow the same priority/tag/error rules. The current plugin
-ABI is **v3**: `HookKind` lists exactly the 36 kinds core actually triggers —
-`Bootstrap`, `BootstrapClear`, `Terminate`, `SettingsReload`, `BackupCreate`,
-`BackupRestore`, `CollectionCreate`/`Update`/`Delete`,
-`ModelValidate`, `ModelCreate`/`CreateExecute`/`AfterCreateSuccess`/`AfterCreateError`,
-`ModelUpdate`/`UpdateExecute`/`AfterUpdateSuccess`/`AfterUpdateError`,
-`ModelDelete`/`DeleteExecute`/`AfterDeleteSuccess`/`AfterDeleteError`,
-`RecordCreate`/`Update`/`Delete`,
-`RecordCreateRequest`/`UpdateRequest`/`DeleteRequest`/`RecordsListRequest`/`RecordViewRequest`,
-`MailerSend`, `FileDownload`, `FileToken`,
-`RealtimeConnect`, `RealtimeSubscribe` and `RealtimeMessageSend`. Pipeline
-record hooks
-fire from the shared record pipeline (`crates/ferrobase-api/src/record_hooks.rs`)
-for both HTTP and `RecordService`; the request-level hooks fire at the start of
-the HTTP REST handlers, before body/query/row work, and a handler error maps to
-the generic `500`. Mailer/file/realtime hooks are fired by
+`AsyncHook<E>` and follow the same priority/tag/error rules. The current plugin ABI is **v3**: `HookKind` covers **all 89**
+kinds — PocketBase's 88 runtime hooks plus the host-only `Serve`, which has no
+`AppHooks` slot (`HookKind::ALL`, plus `name`/`pb_name`/`is_tagged`) — and
+`AppHooks` exposes one slot per hook (88 slots; `OnServe` stays on
+`ServerBuilder`, which is why `HookKind` is one larger than `Slot`). The enum grew **additively** from the original 36 kinds, so
+`ABI_VERSION` stays 3; `AppHooks::is_bound`/`bound_kinds` report which slots a
+plugin has taken. The 45 hooks added for full parity cover the collection
+validate/execute/after-success/after-error and collection request families, the
+record validate/execute/enrich/query families, the record mailer flows, the 12
+auth hooks, settings list/update and the batch request.
+Pipeline record hooks fire from the shared record pipeline (`crates/ferrobase-api/src/record_hooks.rs`)
+for both HTTP and `RecordService`; the request-level hooks fire where PocketBase
+fires them (before the write for create/update/delete, after the lookup for
+view/delete, after query parsing for list/import), and a handler error maps to
+PocketBase's generic `400` envelope (`Failed to create record.` for the record
+model slots, `Failed to … collection. Raw error: …` for collection writes). Mailer/file/realtime hooks are fired by
 `App::send_mail`, the file endpoints and the SSE stream, and the automatic
 backup cron fires `on_backup_create` through a `Weak<App>` bridge. Model hooks
 are exposed for records and collection writes (collection create/update/delete
@@ -198,6 +198,25 @@ through `App::write_other_model(table, value, action, write)`, which wraps a
 caller-owned SQL write with the action's before/validate/execute and
 after-success/error slots. `_logs` is one consumer of those slots, not the only
 table with a pipeline.
+
+Writing a hook is meant to feel like PocketBase's. Every event carries
+`app: Option<AppHandle>` (a `Weak<App>`, PocketBase's `e.App`) and an
+`app() -> Option<Arc<App>>` one-call upgrade for settings/collections/db access,
+including `App::transaction` for atomic writes. `bind`/`bind_tagged` return a
+`HandlerId`, and `unbind`/`clear`/`PRIORITY_SYSTEM`/`PRIORITY_DEFAULT` mirror
+`Handler.Id` + `Hook.Unbind`/`UnbindAll`. Auth has 12 typed events instead of a
+union. Hooks are chains: the default logic is the terminal element and
+`event.next().await?` runs it inline (PocketBase's `e.Next()`), so a handler can
+work before and after the write and sees its error; returning without it skips
+the default (empty `200`, response slot wins). Hook errors can be typed with
+`Error::api(status, message, data)` (`e.ForbiddenError`-style). Request hooks
+answer with the full `router.Event` helper set (`set_json`, `set_html`,
+`set_blob`, `set_stream`, `set_file`, `set_redirect`, …) and carry
+`event.request()` (headers, cookies, remote IP, body, uploads). Query hooks hold
+the built `SelectQuery` and a PocketBase-shaped resolver, so a handler narrows,
+orders and pages the real query. Writes inside a transaction expose the
+transaction-bound app (`App::scoped`/`transaction_scoped`, PB's `txApp`). The JS
+runtime boundary is recorded in `docs/adr/0007-runtime-hook-scripting.md`.
 
 There is no JS engine and no dynamic loading. `ferrobase-plugin-api` defines the
 versioned boundary (`ABI_VERSION`, `HookKind`, `Expr`) so a future WASM host can

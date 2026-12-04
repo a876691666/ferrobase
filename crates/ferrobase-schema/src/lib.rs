@@ -93,7 +93,8 @@ pub use field::{
 };
 pub use field_type::{FieldType, UnknownFieldType};
 pub use filter::{
-    CompiledFilter, CompiledSortField, FilterAuth, FilterCompiler, RecordFilterResolver,
+    CompiledFilter, CompiledSortField, FilterAuth, FilterCompiler, OwnedRecordFilterResolver,
+    RecordFilterResolver, ResolveResult,
 };
 pub use geo::GeoPoint;
 pub use index::{IndexColumn, IndexExpr, find_single_column_unique_index};

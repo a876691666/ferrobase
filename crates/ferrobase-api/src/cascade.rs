@@ -132,6 +132,36 @@ struct Reference {
     fields: Vec<Field>,
 }
 
+/// The cascade-wide inputs every recursive step shares: the app snapshot and
+/// the reference map built once per root delete.
+///
+/// Bundled so the recursive helpers stay within clippy's argument budget
+/// without an allow.
+struct CascadePlan<'a> {
+    app: &'a App,
+    reference_map: &'a HashMap<String, Vec<Reference>>,
+}
+
+/// One referencing record a cascade step must handle.
+///
+/// Bundled with [`CascadePlan`] for the same reason:
+/// [`delete_or_unset_reference`] used to take these six values as separate
+/// arguments.
+struct ReferenceTarget<'a> {
+    /// Collection that holds the referencing record.
+    collection: &'a Collection,
+    /// Relation field pointing back at the deleted record.
+    field: &'a Field,
+    /// Whether the relation holds multiple ids.
+    multiple: bool,
+    /// PocketBase's `cascadeDelete` option for this relation.
+    cascade_delete: bool,
+    /// Id of the referencing record.
+    reference_id: &'a str,
+    /// Id of the record being deleted.
+    deleted_id: &'a str,
+}
+
 /// Deletes `record` from `collection` and recursively applies every relation
 /// `cascadeDelete`/unset rule.
 ///
@@ -150,16 +180,12 @@ pub(crate) async fn delete_record(
     let mut effects = Vec::new();
     let mut visited = HashSet::new();
 
-    delete_tree(
+    let plan = CascadePlan {
         app,
-        &collections,
-        &references,
-        collection,
-        record,
-        &mut effects,
-        &mut visited,
-    )
-    .await?;
+        reference_map: &references,
+    };
+
+    delete_tree(&plan, collection, record, &mut effects, &mut visited).await?;
 
     Ok(effects)
 }
@@ -317,16 +343,14 @@ async fn select_truncate_page(
 /// reset and storage cleanup) are appended *after* the effects of its
 /// dependents, matching Go's `txInfo.OnComplete` registration order: the
 /// after-success hook of a record runs once its whole cascade has completed.
-#[allow(clippy::too_many_arguments)]
 fn delete_tree<'a>(
-    app: &'a App,
-    collections: &'a [Collection],
-    reference_map: &'a HashMap<String, Vec<Reference>>,
+    plan: &'a CascadePlan<'a>,
     collection: &'a Collection,
     record: &'a Map<String, Value>,
     effects: &'a mut Vec<RealtimeEffect>,
     visited: &'a mut HashSet<(String, String)>,
 ) -> Pin<Box<dyn Future<Output = Result<(), CascadeError>> + Send + 'a>> {
+    let CascadePlan { app, reference_map } = *plan;
     Box::pin(async move {
         let id = record
             .get("id")
@@ -399,15 +423,15 @@ fn delete_tree<'a>(
                     let total = ids.len();
                     for reference_id in ids {
                         delete_or_unset_reference(
-                            app,
-                            collections,
-                            reference_map,
-                            &reference.collection,
-                            field,
-                            multiple,
-                            options.cascade_delete,
-                            &reference_id,
-                            &id,
+                            plan,
+                            ReferenceTarget {
+                                collection: &reference.collection,
+                                field,
+                                multiple,
+                                cascade_delete: options.cascade_delete,
+                                reference_id: reference_id.as_str(),
+                                deleted_id: id.as_str(),
+                            },
                             effects,
                             visited,
                         )
@@ -440,20 +464,21 @@ fn delete_tree<'a>(
 
 /// Handles one referencing record: cascade-delete it, fail on a required
 /// reference, or unset the deleted id from its relation value.
-#[allow(clippy::too_many_arguments)]
 async fn delete_or_unset_reference(
-    app: &App,
-    collections: &[Collection],
-    reference_map: &HashMap<String, Vec<Reference>>,
-    ref_collection: &Collection,
-    field: &Field,
-    multiple: bool,
-    cascade_delete: bool,
-    reference_id: &str,
-    deleted_id: &str,
+    plan: &CascadePlan<'_>,
+    target: ReferenceTarget<'_>,
     effects: &mut Vec<RealtimeEffect>,
     visited: &mut HashSet<(String, String)>,
 ) -> Result<(), CascadeError> {
+    let CascadePlan { app, .. } = *plan;
+    let ReferenceTarget {
+        collection: ref_collection,
+        field,
+        multiple,
+        cascade_delete,
+        reference_id,
+        deleted_id,
+    } = target;
     // Go re-fetches the record right before acting so the field value is
     // fresh; a previously cascaded record is simply skipped.
     let Some(mut reference) = load_record(app, ref_collection, reference_id).await? else {
@@ -470,16 +495,7 @@ async fn delete_or_unset_reference(
     // multi-value record that still points to another record is kept, even
     // when another field of the same record still references the deleted row.
     if cascade_delete && ids.is_empty() {
-        return delete_tree(
-            app,
-            collections,
-            reference_map,
-            ref_collection,
-            &reference,
-            effects,
-            visited,
-        )
-        .await;
+        return delete_tree(plan, ref_collection, &reference, effects, visited).await;
     }
 
     if field.required == Some(true) && ids.is_empty() {

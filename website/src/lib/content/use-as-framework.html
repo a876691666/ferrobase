@@ -101,7 +101,7 @@ the same priority/tag/error rules.</p>
 <p><code>ferrobase-plugin-api</code> owns the stable boundary:
 <code>ABI_VERSION</code> is <code>3</code> and is bumped for breaking changes
 to the expression type or hook payloads. Its non-exhaustive
-<code>HookKind</code> enum declares 36 kinds: <code>Bootstrap</code>,
+<code>HookKind</code> enum declares all 88 PocketBase hooks (additive; ABI stays 3): <code>Bootstrap</code>,
 <code>BootstrapClear</code>, <code>Terminate</code>, <code>SettingsReload</code>,
 <code>BackupCreate</code>, <code>BackupRestore</code>, the three
 <code>Collection*</code> kinds, the 13 model kinds
@@ -157,8 +157,13 @@ a handler can hold an <code>Arc</code> without locking the request path.
       and the host <code>on_serve</code> hook. <code>RoutePlugin</code> is a
       compile-time Rust trait; see
       <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002</a>.</li>
-  <li>The ABI-v3 hook kinds are lifecycle, settings-reload, backup,
-      collection, model, record, request-level record, mailer, file and realtime.
+  <li>The ABI-v3 hook kinds cover <strong>all 88 PocketBase runtime hooks</strong>
+      (36 original + 45 added for full parity, additive so
+      <code>ABI_VERSION</code> stays 3): lifecycle, settings (reload +
+      list/update request), backups, the full collection lifecycle and request
+      families, model, record (pipeline, validate/execute/enrich/query),
+      request-level record, the twelve auth hooks, the five record mailer flows,
+      batch request, mailer, file and realtime.
       Record hooks fire from the shared pipeline for both HTTP and
       <code>RecordService</code>, and the mailer/file/realtime/auto-backup hooks
       are wired. The five request-level <code>OnRecord*Request</code> hooks fire

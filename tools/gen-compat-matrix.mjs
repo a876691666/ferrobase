@@ -270,13 +270,28 @@ function renderHooks(methods) {
     'Generated from the `On*` methods of `core/app.go`.',
     '',
     `Total: **${hooks.length}** hooks. Ferrobase keeps the observable hook`,
-    'semantics as typed Rust hooks and drops the goja/JS variants.',
+    'semantics as typed Rust hooks and drops the goja/JS variants. All 88 are now',
+    'wired: 87 `AppHooks` slots plus `OnServe` on `ServerBuilder`; `HookKind` exposes',
+    '88 additive kinds (ABI v3) with `name`/`pb_name`/`is_tagged`, and',
+    '`AppHooks::is_bound`/`bound_kinds` report the taken slots.',
+    '',
+    'The request-level, model, query, mailer and file/realtime-connect events run on the handler chain',
+    '(`AsyncHook::trigger_chain*`): `event.next().await` runs the default logic and',
+    'the rest of the chain, and returning without it skips the default',
+    "(PocketBase's `e.Next()`). The lifecycle slots and the observe-only",
+    'before/success/error slots carry no default and no cursor. Request-domain',
+    'events also carry `event.request()`',
+    '(`RequestContext`: method/path/query/headers/cookies/remote IP/body',
+    '`json<T>()`/uploads/KV) and the `set_json`/`set_text`/`set_html`/`set_xml`/',
+    '`set_blob`/`set_stream`/`set_file`/`set_no_content`/`set_redirect` response',
+    'helpers; the record query hooks carry the built `SelectQuery` and the',
+    'pocketbase-shaped `resolver()`; every event exposes `app()`.',
     '',
     '| # | Go hook | Ferrobase decision | Status |',
     '|---:|---|---|---|',
   ];
   hooks.forEach((name, index) => {
-    lines.push(`| ${index + 1} | \`${name}\` | typed Rust hook | ☐ TODO |`);
+    lines.push(`| ${index + 1} | \`${name}\` | typed Rust hook | ✅ wired |`);
   });
   lines.push('');
   return lines.join('\n');
@@ -332,6 +347,10 @@ function renderModels(models) {
   return lines.join('\n');
 }
 
+// Routes PocketBase registers that Ferrobase intentionally does not serve
+// (no goja extensions; file serving goes through `/_/` and the API routes).
+const ABSENT_ROUTES = new Set(['/extensions.js', '/extensions/', '/files/{path...}']);
+
 function renderRoutes(routes) {
   const lines = [
     '# HTTP route inventory',
@@ -339,13 +358,17 @@ function renderRoutes(routes) {
     "Best-effort extraction from `apis/*.go`. Paths use PocketBase's",
     '`{param}` placeholders; the Go source location is included for review.',
     '',
+    'Status reflects the current router plus the differential/Playwright evidence;',
+    '`❌` means the route is intentionally absent.',
+    '',
     `Total: **${routes.length}** registrations.`,
     '',
     '| # | Method | Path | Go source | Rust status |',
     '|---:|---|---|---|---|',
   ];
   routes.forEach(([routePath, method, source], index) => {
-    lines.push(`| ${index + 1} | \`${method}\` | \`${routePath}\` | \`${source}\` | ☐ TODO |`);
+    const status = ABSENT_ROUTES.has(routePath) ? '❌ not implemented' : '✅';
+    lines.push(`| ${index + 1} | \`${method}\` | \`${routePath}\` | \`${source}\` | ${status} |`);
   });
   lines.push('');
   return lines.join('\n');

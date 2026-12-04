@@ -2,6 +2,97 @@
 
 Short, evidence-based entries. The chat brief mirrors the latest entry.
 
+## 2026-12-02 — Hook DX wave 3 (uncommitted working tree, base `05d5112`)
+
+Third ergonomics pass (`.scratch/hook-dx3/SPEC.md`, tickets 01–17): the eleven
+remaining approximations were taken to PocketBase's shape instead of documented
+as differences.
+
+- **Chain + `e.Next()`**: `AsyncHook::trigger_chain*` appends the default logic as
+  the chain's terminal element (`tools/hook/hook.go:153-174`); every
+  request/model/query/mailer/file/realtime event exposes `event.next().await`,
+  which runs the default and the remainder exactly once. Not calling it skips
+  the default (`200` empty, no write/send). Pre-`next()` mutations reach the
+  default; post-`next()` mutations do not. Model/collection stages that borrow
+  the caller snapshot the event at `next()` and execute the snapshot.
+- **Typed hook errors**: `Error::Api { status, message, data }` renders
+  `e.ForbiddenError`-style responses (`403`/`404` + `data`) at every hook site;
+  other errors keep the stage envelope. Error events now carry `raw` (driver
+  text) next to the pipeline message.
+- **Response helpers**: `set_json` (returning `Result`), `set_text`, `set_html`,
+  `set_xml`, `set_blob`, `set_stream`, `set_file`, `set_no_content`,
+  `set_redirect` cover `router.Event`.
+- **Request context**: `RequestContext` (method/path/query/headers/cookies/
+  remote IP/body/`json<T>()`/uploads/KV) is attached to the 21 request-domain
+  events and exposed through `event.request()`.
+- **txApp**: `App` carries an optional transaction scope (`App::scoped`,
+  `App::transaction_scoped`); record create/update execute hooks, collection
+  save/delete and batch run with a transaction-bound `event.app()`.
+- **Paging**: `search.Provider` semantics — raw values visible to handlers,
+  `Exec`-time normalization (`1`/`30`/`1000`), `LIMIT`/`OFFSET` derivation,
+  `totalPages=ceil(total/perPage)`, `skipTotal` sentinels.
+- **Resolver**: `resolve("author.name")` returns
+  `ResolveResult { identifier, params, joins }`; `field()` registers custom
+  columns; `query_mut()` is a plain `&mut SelectQuery` and `and_where`/`or_where`
+  return `&mut Self` (PocketBase's builder names).
+- **Uploads / import / order**: `UploadDescriptor::set_bytes` replaces staged
+  bytes; the collection import event gained the response slot; the public
+  `App::save_collection` runs `create → validate → execute`.
+- **WithPassword**: the identity is never re-resolved after the hook
+  (`apis/record_auth_with_password.go:37-93`).
+- Evidence: `cargo test --workspace` **2,493 passed / 0 failed / 10 ignored**;
+  `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo fmt --all
+  -- --check` clean; oracle **537/537**; site build 40 pages.
+
+## 2026-12-02 — Hook DX wave 2 (uncommitted working tree, base `05d5112`)
+
+Second ergonomics pass (`.scratch/hook-dx2/SPEC.md`, tickets 01–08):
+
+- `event.app()` upgrades `AppHandle` in one call on every event (36 structs,
+  auth via the macro).
+- `set_json`/`set_text` (api extension trait) build override responses the way
+  `e.JSON`/`e.String` do.
+- `skip_default` on record/collection/list/settings/batch and the 12 auth hooks:
+  response slot wins, otherwise the endpoint answers `200` with an empty body and
+  skips the default work (Go's "returned without `e.Next()`" behaviour).
+- The record query hooks now carry the built `SelectQuery` and the endpoint
+  resolver (`query_mut()`/`resolver_mut()`); mutating the handle changes the
+  page, the `totalItems` and the row view/update/delete select. `SelectQuery`
+  grew joins/distinct/count and `ListQuery` became a thin wrapper.
+- Evidence: `cargo test --workspace` **2,3xx passed / 0 failed / 10 ignored**
+  (final numbers in the gate run below); oracle **537/537** after each query-path
+  change; `site:build` 40 pages.
+
+## 2026-12-02 — Hook DX parity (uncommitted working tree, base `05d5112`)
+
+PocketBase's 88 runtime hooks were already wired; this wave aligned the *writing*
+experience (`.scratch/hook-dx/SPEC.md`, tickets 01–18):
+
+- **Aligned**: `HandlerId` + `unbind`/`clear` + `PRIORITY_*` (PB `Handler.Id` +
+  `Hook.Unbind`); every event carries `Option<AppHandle>` = PB `e.App`
+  (`App::install_self_handle`/`clear_self_handle`, installed by the router and
+  `ServerBuilder`); PB's `400` hook-error envelopes with the original messages;
+  12 typed auth events (the union `AuthRequestEvent` is gone); batch uploads as
+  `Vec<UploadDescriptor>` (delete/reorder); `request-verification` read-back of
+  `event.record`; raw hook errors in the record/model error payloads;
+  file/realtime envelopes moved from `500` to PB's `400`.
+- **Collection write order**: the HTTP create/update handlers now run the
+  before hooks → validation → execute → SQL (PocketBase's order), firing the
+  after-error slots once when validation fails; the public `App::save_collection`
+  keeps its historical order (documented residual).
+- **Approximated**: `skip_send` for `e.Next()`; `set_response`/`ResponseSlot` for
+  `e.Written()`; `App::transaction` for `e.App = txApp`; query hooks gained a
+  `sort` override instead of exposing `dbx.SelectQuery`.
+- **Alternative recorded**: [ADR 0007](adr/0007-runtime-hook-scripting.md) — the
+  JS-runtime boundary (wasmtime/embedded-script options evaluated, compile-time
+  stays the supported path).
+- Evidence: `cargo test --workspace` **2,329 passed / 0 failed / 10 ignored**
+  (+63 over 2,266); `clippy --workspace --all-targets -D warnings` clean;
+  `fmt --all -- --check` clean; oracle **537/537**; `site:build` 40 pages OK.
+- Residuals (collection write order, raw `SelectQuery`/`Resolver()`, the three
+  approximations' limits, DB/validation text) are listed in
+  [REMAINING_ALIGNMENT.md](REMAINING_ALIGNMENT.md).
+
 ## 2026-12-02 — Final combined gate on merged tree `c5be33f`
 
 - **Final combined gate (merged tree `c5be33f`, 2026-12-02) — all gates pass:**
@@ -148,7 +239,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 
 - **Verification (then-current tree `3c92f9b`, historical):** `cargo test --workspace` **2,083 passed / 0
   failed / 10 ignored**; `SKIP_BUILD=1
-  PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run
+  PB_ROOT=../pocketbase npm run
   compat:oracle` **537/537 passed, 0 failed, 0 xfail** (run on the W23 branch;
   same source; the first combined oracle run was 536/537 on the known
   `import.unknown_field_type` wording flake — "unable to unmarshal" vs "cannot
@@ -210,7 +301,7 @@ Short, evidence-based entries. The chat brief mirrors the latest entry.
 - **Verification (then-current tree `034215a`, superseded by the entry above):**
   `cargo test --workspace` **2,075 passed / 0
   failed / 10 ignored**, 96 suites; `SKIP_BUILD=1
-  PB_ROOT=/Users/zhangjingshi/Documents/projects/pocketbase npm run
+  PB_ROOT=../pocketbase npm run
   compat:oracle` **537/537 passed, 0 failed, 0 xfail, 0 skipped**; clippy
   (`--all-targets -- -D warnings`) and `cargo fmt --all -- --check` clean;
   `npm run site:build` 40 HTML pages, PASS (re-run after the docs edits).
@@ -2828,3 +2919,39 @@ report (`REPORT_CURATED.md` R1–R10); the fresh 6 × 750 run (seed 20261130) is
   security/soak/restore drills, Rust dependency license bundle and SDK package
   name; P1 compatibility edges; P2 intentional exclusions.
 - README, the audit index and the static docs sidebar now link to it.
+
+## 2026-12-02 — full runtime-hook parity (88/88)
+
+- Added the **45 missing PocketBase v0.42.3 runtime hooks**: collection
+  validate/create-execute/update-execute/delete-execute/after-*-success/error and
+  the six collection request hooks; record validate/create/update/delete execute,
+  enrich and the four query hooks; the five record mailer flows; the twelve auth
+  hooks; settings list/update; batch request.
+- `ferrobase-plugin-api::HookKind` grew **36 → 89** additively (`ABI_VERSION`
+  stays 3) with `HookKind::ALL`, `name()`, `pb_name()`, `is_tagged()`;
+  `AppHooks` has 88 slots plus `OnServe` [更正 2026-12-04：原文写「36 → 88」与
+  「87 slots」，与 `Slot::ALL.len() == 88` / `HookKind::ALL.len() == 89` 矛盾。
+  正解：88 个 slot + 无 slot 的 `OnServe` = 89 个 `HookKind`];
+  `AppHooks::is_bound`/`bound_kinds`
+  report the taken slots, and a `hook_kind_wiring` test binds every slot and
+  asserts the kind round-trips.
+- 13 new event structs + 2 enums (`RecordEnrichEvent`, `RecordQueryEvent`,
+  `RecordsListQueryEvent`, `MailerRecordEvent`, `BatchRequestEvent`,
+  `Settings{List,Update}RequestEvent`, `CollectionErrorEvent`,
+  `CollectionRequestEvent`, `Collections{List,Import}RequestEvent`,
+  `AuthRequestEvent`, later replaced by 12 typed events in the hook-DX wave); `Hook`/`AsyncHook` gained `trigger_tagged_any` for the
+  two-tag record/collection semantics.
+- Collection create/update/delete hooks moved from the post-commit point to the
+  model stage; the post-commit slots are now the `After*Success` hooks (errors
+  propagate) and `After*Error` preserves the original failure.
+- Evidence: `cargo test --workspace` **2,267 passed / 0 failed / 10 ignored**;
+  `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo fmt --
+  --check` clean; `npm run compat:oracle` **537/537 exact**; `npm run
+  site:build` 40 pages OK.
+- Accepted residuals at the time (hook-error 400-vs-500 envelope, collection
+  write order, RequestOTP dummy timing, request-verification surface, batch
+  upload count, collection list `Result` fields, WithPassword identity
+  re-resolution) are recorded in [REMAINING_ALIGNMENT.md](REMAINING_ALIGNMENT.md)
+  and `.scratch/hook-parity/SPEC.md` §3.3. Most were closed by the hook-DX wave
+  (see the entry above); collection write order and the JS-runtime boundary
+  remain.

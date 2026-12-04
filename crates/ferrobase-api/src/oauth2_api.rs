@@ -108,9 +108,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ferrobase_auth::oauth2::{
     OAuth2Provider, OAuth2User, ProviderInfo, TokenResponse, build_provider_info, generate_state,
-    get, parse_form_token_response,
+    parse_form_token_response,
 };
-use ferrobase_core::App;
+use ferrobase_core::{App, RecordAuthRequestEvent, RecordAuthWithOAuth2RequestEvent};
 use ferrobase_realtime::{
     CLIENT_IP_METADATA_KEY, OAUTH2_SUBSCRIPTION_IP_METADATA_KEY, OAUTH2_TOPIC,
 };
@@ -223,12 +223,16 @@ fn provider_logo(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Materializes an upstream provider from the collection configuration
-/// (`OAuth2ProviderConfig.InitProvider`): unknown names are rejected and empty
-/// override values are ignored.
+/// Materializes a provider from the collection configuration
+/// (`OAuth2ProviderConfig.InitProvider`): the provider kind is resolved by name
+/// through PocketBase's `auth.Providers` equivalent
+/// ([`ferrobase_auth::providers::AuthProviders`]) with the built-in table as the
+/// fallback, unknown names are rejected and empty override values are ignored.
 fn provider_from_config(config: &OAuth2ProviderConfig) -> Result<OAuth2Provider, ()> {
-    let defaults = get(&config.name).ok_or(())?;
-    let mut provider = OAuth2Provider::from_defaults(defaults);
+    let mut provider = ferrobase_auth::providers::resolve(&config.name).ok_or(())?;
+    // The config entry's name is authoritative (a runtime-registered factory
+    // may return a template with a placeholder name).
+    provider.name.clone_from(&config.name);
 
     if !config.client_id.is_empty() {
         provider.client_id.clone_from(&config.client_id);
@@ -2382,156 +2386,324 @@ pub(crate) async fn with_oauth2(
         return error.into_response();
     }
 
-    let mut is_new = false;
-    if record_id.is_empty() {
-        match create_oauth2_record(
-            &app,
-            &collection,
-            &create_data,
-            &user,
-            &avatar_options,
-            internal_auth.as_ref(),
-            &request_info,
-        )
-        .await
-        {
-            Ok(id) => {
-                record_id = id;
-                is_new = true;
-            }
-            Err(error) => return error.into_response(),
-        }
-    } else if let Err(error) = update_oauth2_record(
+    // PocketBase fires `OnRecordAuthWithOAuth2Request` after the provider user
+    // info was fetched and the existing record resolved, and before its
+    // `oauth2Submit` creates/updates the record and inserts the external-auth
+    // link. `is_new_record` is the pre-hook `Record == nil` value; a handler may
+    // replace it (response `meta.isNew`) and `record` (switch create -> update).
+    //
+    // The create/update, the link, the token and the response are the chain's
+    // default: a handler that returns without `next()` persists nothing and
+    // answers `200 OK` with an empty body.
+    let hook_is_new = record_id.is_empty();
+    let oauth2_hook = &app.hooks().on_record_auth_with_oauth2_request;
+    let hook_record = crate::auth_hooks::load_for_hook(
         &app,
+        oauth2_hook,
         &collection,
-        &record_id,
-        &mut related,
-        fallback_record_id.as_deref(),
-        &user,
+        (!record_id.is_empty()).then_some(record_id.as_str()),
     )
-    .await
-    {
-        return error.into_response();
-    }
-
-    if related.is_none()
-        && let Err(error) =
-            insert_external_auth(&app, &collection, &record_id, &provider_name, &user.id).await
-    {
-        return error.into_response();
-    }
-
-    // Go's `recordAuthResponse` enforces the collection `authRule` for OAuth2
-    // logins as well (before the MFA step).
-    if let Err(error) = crate::auth_api::ensure_auth_rule(
+    .await;
+    // `meta` starts as the provider user info (PocketBase's
+    // `RecordAuthWithOAuth2RequestEvent.Meta`); the response meta is only
+    // replaced when a handler changes it.
+    let provider_meta = serde_json::to_value(&user).unwrap_or_else(|_| json!({}));
+    let default_provider_meta = provider_meta.clone();
+    let default_app = Arc::clone(&app);
+    let default_collection = Arc::clone(&collection);
+    let default_provider_name = provider_name.clone();
+    let default_internal_auth = internal_auth.clone();
+    let default_request_info = request_info.clone();
+    let default_body_object = body_object.clone();
+    let default_query_mfa_id = query_mfa_id.clone();
+    let default_client_ip = client_ip.clone();
+    let default_user_agent = user_agent.clone();
+    let default_expand_spec = expand_spec.clone();
+    let response = crate::auth_hooks::trigger(
         &app,
+        oauth2_hook,
         &collection,
-        &record_id,
-        internal_auth.as_ref(),
-        Some(&request_info),
+        || {
+            RecordAuthWithOAuth2RequestEvent::new(
+                (*collection).clone(),
+                crate::auth_hooks::actor_from_auth(internal_auth.as_ref()),
+                crate::auth_hooks::request_context(internal_auth.as_ref(), Some(&request_info)),
+            )
+            .with_record(hook_record)
+            .with_oauth2(provider_name.clone(), hook_is_new)
+            .with_meta(provider_meta)
+            .with_request(crate::auth_hooks::hook_request(Some(&request_info)))
+        },
+        move |event| {
+            let app = Arc::clone(&default_app);
+            let collection = Arc::clone(&default_collection);
+            let provider_name = default_provider_name.clone();
+            let internal_auth = default_internal_auth.clone();
+            let request_info = default_request_info.clone();
+            let body_object = default_body_object.clone();
+            let query_mfa_id = default_query_mfa_id.clone();
+            let client_ip = default_client_ip.clone();
+            let user_agent = default_user_agent.clone();
+            let expand_spec = default_expand_spec.clone();
+            Box::pin(async move {
+                let meta_is_new = event.is_new_record;
+                // Only a meta the handler actually changed replaces the
+                // computed `{...user, isNew, expiry}` response meta.
+                let hook_meta = (event.meta != default_provider_meta).then(|| event.meta.clone());
+                if let Some(record) = event.record.as_ref()
+                    && !record.id().is_empty()
+                    && record.id() != record_id
+                {
+                    // A handler-supplied record skips the create/update split of
+                    // PocketBase's `oauth2Submit` and reuses the row instead.
+                    record_id = record.id().to_owned();
+                }
+
+                if record_id.is_empty() {
+                    match create_oauth2_record(
+                        &app,
+                        &collection,
+                        &create_data,
+                        &user,
+                        &avatar_options,
+                        internal_auth.as_ref(),
+                        &request_info,
+                    )
+                    .await
+                    {
+                        Ok(id) => {
+                            record_id = id;
+                        }
+                        Err(error) => return Ok(error.into_response()),
+                    }
+                } else if let Err(error) = update_oauth2_record(
+                    &app,
+                    &collection,
+                    &record_id,
+                    &mut related,
+                    fallback_record_id.as_deref(),
+                    &user,
+                )
+                .await
+                {
+                    return Ok(error.into_response());
+                }
+
+                if related.is_none()
+                    && let Err(error) = insert_external_auth(
+                        &app,
+                        &collection,
+                        &record_id,
+                        &provider_name,
+                        &user.id,
+                    )
+                    .await
+                {
+                    return Ok(error.into_response());
+                }
+
+                // Go's `recordAuthResponse` enforces the collection `authRule`
+                // for OAuth2 logins as well (before the MFA step).
+                if let Err(error) = crate::auth_api::ensure_auth_rule(
+                    &app,
+                    &collection,
+                    &record_id,
+                    internal_auth.as_ref(),
+                    Some(&request_info),
+                )
+                .await
+                {
+                    return Ok(error.into_response());
+                }
+
+                // PocketBase's `recordAuthResponse` signs the token, computes
+                // the OAuth2 `meta` and fires `OnRecordAuthRequest` before its
+                // MFA decision, so all three are prepared here (the token is
+                // only returned after MFA passes).
+                let token = match issue_token(&app, &collection, &record_id).await {
+                    Ok(token) => token,
+                    Err(error) => return Ok(error.into_response()),
+                };
+                let mut record = match load_record(&app, &collection, &record_id).await {
+                    Ok(record) => record,
+                    Err(error) => return Ok(error.into_response()),
+                };
+                let mut meta = serde_json::to_value(&user).unwrap_or_else(|_| json!({}));
+                if let Some(object) = meta.as_object_mut() {
+                    object.insert("isNew".to_owned(), json!(meta_is_new));
+                    // Go's `auth.AuthUser.Expiry` is a `types.DateTime` that
+                    // always marshals, and its zero value is an empty string. A
+                    // provider token response without `expires_in` therefore
+                    // still yields `"expiry": ""` in the meta envelope; keep that
+                    // key present instead of dropping it (the auth meta is part
+                    // of the response contract).
+                    object
+                        .entry("expiry".to_owned())
+                        .or_insert_with(|| json!(""));
+                }
+                if let Some(hook_meta) = hook_meta {
+                    meta = hook_meta;
+                }
+
+                let auth_request_hook = &app.hooks().on_record_auth_request;
+                let auth_hook_app = Arc::clone(&app);
+                let auth_hook_collection = Arc::clone(&collection);
+                let auth_hook_record = crate::auth_hooks::record_from_map(&collection, &record);
+                let auth_hook_internal_auth = internal_auth.clone();
+                let auth_hook_request_info = request_info.clone();
+                let auth_hook_body_object = body_object.clone();
+                let auth_hook_query_mfa_id = query_mfa_id.clone();
+                let auth_hook_client_ip = client_ip.clone();
+                let auth_hook_user_agent = user_agent.clone();
+                let auth_hook_expand_spec = expand_spec.clone();
+                let auth_hook_token = token.clone();
+                let auth_hook_meta = meta.clone();
+                let auth_hook_record_id = record_id.clone();
+                crate::auth_hooks::trigger(
+                    &app,
+                    auth_request_hook,
+                    &collection,
+                    || {
+                        RecordAuthRequestEvent::new(
+                            (*collection).clone(),
+                            crate::auth_hooks::actor_from_auth(internal_auth.as_ref()),
+                            crate::auth_hooks::request_context(
+                                internal_auth.as_ref(),
+                                Some(&request_info),
+                            ),
+                        )
+                        .with_record(auth_hook_record)
+                        .with_token(token)
+                        .with_meta(meta.clone())
+                        .with_request(crate::auth_hooks::hook_request(Some(&request_info)))
+                    },
+                    move |event| {
+                        let app = Arc::clone(&auth_hook_app);
+                        let collection = Arc::clone(&auth_hook_collection);
+                        let internal_auth = auth_hook_internal_auth.clone();
+                        let request_info = auth_hook_request_info.clone();
+                        let body_object = auth_hook_body_object.clone();
+                        let query_mfa_id = auth_hook_query_mfa_id.clone();
+                        let client_ip = auth_hook_client_ip.clone();
+                        let user_agent = auth_hook_user_agent.clone();
+                        let expand_spec = auth_hook_expand_spec.clone();
+                        let record_id = auth_hook_record_id.clone();
+                        Box::pin(async move {
+                            let token = event.token.clone().unwrap_or(auth_hook_token);
+                            let mut meta = auth_hook_meta;
+                            if !event.meta.is_null() {
+                                meta = event.meta.clone();
+                            }
+
+                            // MFA: Go's `recordAuthResponse` runs the same
+                            // `checkMFA` state machine for OAuth2
+                            // (`authMethod = oauth2`). The first factor creates
+                            // an `_mfas` session and answers `401 {"mfaId"}`;
+                            // the second factor must use a different method, and
+                            // reusing OAuth2 is rejected. This runs after the
+                            // auth hooks and before the login alert is tracked.
+                            let mfa_id = match crate::mfa_api::resolve_mfa_id(
+                                query_mfa_id.clone(),
+                                &body_object,
+                            ) {
+                                Ok(mfa_id) => mfa_id,
+                                Err(error) => return Ok(error.into_response()),
+                            };
+                            match crate::mfa_api::check_mfa(
+                                &app,
+                                &collection,
+                                &record_id,
+                                ferrobase_auth::mfa::MFA_METHOD_OAUTH2,
+                                mfa_id.as_deref(),
+                                internal_auth.as_ref(),
+                                // Go's `checkMFA` reads `e.RequestInfo()`: the
+                                // `oauth2` context and the request
+                                // body/headers/query must be visible to the MFA
+                                // rule.
+                                Some(&request_info),
+                            )
+                            .await
+                            {
+                                Ok(Some(mfa_id)) => {
+                                    // PocketBase writes the MFA response eagerly
+                                    // and aborts the auth response, so the body
+                                    // contains *only* the `mfaId` field.
+                                    return Ok((
+                                        StatusCode::UNAUTHORIZED,
+                                        Json(json!({ "mfaId": mfa_id })),
+                                    )
+                                        .into_response());
+                                }
+                                Ok(None) => {}
+                                Err(error) => return Ok(error.into_response()),
+                            }
+
+                            // Login alert for OAuth2 auth
+                            // (`authMethod = oauth2` in Go).
+                            if let Err(error) = crate::auth_origins::track_auth_alert(
+                                &app,
+                                &collection,
+                                &record_id,
+                                &client_ip,
+                                &user_agent,
+                            )
+                            .await
+                            {
+                                tracing::warn!(%error, "failed to track auth origin");
+                            }
+
+                            if let Some(spec) = expand_spec.as_deref() {
+                                // Go's `recordAuthResponse` expands with the
+                                // just-authenticated record as
+                                // `requestInfo.Auth`, so the target view rules
+                                // see that user.
+                                let auth = crate::auth::AuthContext {
+                                    record: crate::auth::AuthRecord {
+                                        id: record_id.clone(),
+                                        collection_id: collection.id.clone(),
+                                        collection_name: collection.name.clone(),
+                                    },
+                                    token: token.clone(),
+                                };
+                                crate::records::expand_record(
+                                    &app,
+                                    &collection,
+                                    &mut record,
+                                    spec,
+                                    Some(&auth),
+                                    None,
+                                )
+                                .await;
+                            }
+
+                            // The just-authenticated record is its own owner:
+                            // its email is always visible and hidden fields are
+                            // exported only to superusers
+                            // (`recordAuthResponse`).
+                            let record = crate::record_visibility::visible_record_for_owner(
+                                &collection,
+                                &record,
+                                collection.name == "_superusers",
+                            );
+
+                            Ok(axum::Json(json!({
+                                "meta": meta,
+                                "record": Value::Object(record),
+                                "token": token,
+                            }))
+                            .into_response())
+                        })
+                    },
+                )
+                .await
+            })
+        },
     )
-    .await
-    {
-        return error.into_response();
+    .await;
+    match response {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
     }
-
-    // MFA: Go's `recordAuthResponse` runs the same `checkMFA` state machine for
-    // OAuth2 (`authMethod = oauth2`). The first factor creates an `_mfas`
-    // session and answers `401 {"mfaId"}`; the second factor must use a
-    // different method, and reusing OAuth2 is rejected. This check must run
-    // before the token is issued and before the login alert is tracked.
-    let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, &body_object) {
-        Ok(mfa_id) => mfa_id,
-        Err(error) => return error.into_response(),
-    };
-    match crate::mfa_api::check_mfa(
-        &app,
-        &collection,
-        &record_id,
-        ferrobase_auth::mfa::MFA_METHOD_OAUTH2,
-        mfa_id.as_deref(),
-        internal_auth.as_ref(),
-        // Go's `checkMFA` reads `e.RequestInfo()`: the `oauth2` context and the
-        // request body/headers/query must be visible to the MFA rule.
-        Some(&request_info),
-    )
-    .await
-    {
-        Ok(Some(mfa_id)) => {
-            // PocketBase writes the MFA response eagerly and aborts the auth
-            // response, so the body contains *only* the `mfaId` field.
-            return (StatusCode::UNAUTHORIZED, Json(json!({ "mfaId": mfa_id }))).into_response();
-        }
-        Ok(None) => {}
-        Err(error) => return error.into_response(),
-    }
-
-    // Login alert for OAuth2 auth (`authMethod = oauth2` in Go).
-    if let Err(error) = crate::auth_origins::track_auth_alert(
-        &app,
-        &collection,
-        &record_id,
-        &client_ip,
-        &user_agent,
-    )
-    .await
-    {
-        tracing::warn!(%error, "failed to track auth origin");
-    }
-
-    let token = match issue_token(&app, &collection, &record_id).await {
-        Ok(token) => token,
-        Err(error) => return error.into_response(),
-    };
-    let record = match load_record(&app, &collection, &record_id).await {
-        Ok(record) => record,
-        Err(error) => return error.into_response(),
-    };
-
-    let mut record = record;
-    if let Some(spec) = expand_spec.as_deref() {
-        // Go's `recordAuthResponse` expands with the just-authenticated record
-        // as `requestInfo.Auth`, so the target view rules see that user.
-        let auth = crate::auth::AuthContext {
-            record: crate::auth::AuthRecord {
-                id: record_id.clone(),
-                collection_id: collection.id.clone(),
-                collection_name: collection.name.clone(),
-            },
-            token: token.clone(),
-        };
-        crate::records::expand_record(&app, &collection, &mut record, spec, Some(&auth), None)
-            .await;
-    }
-
-    let mut meta = serde_json::to_value(&user).unwrap_or_else(|_| json!({}));
-    if let Some(object) = meta.as_object_mut() {
-        object.insert("isNew".to_owned(), json!(is_new));
-        // Go's `auth.AuthUser.Expiry` is a `types.DateTime` that always
-        // marshals, and its zero value is an empty string. A provider token
-        // response without `expires_in` therefore still yields
-        // `"expiry": ""` in the meta envelope; keep that key present instead of
-        // dropping it (the auth meta is part of the response contract).
-        object
-            .entry("expiry".to_owned())
-            .or_insert_with(|| json!(""));
-    }
-
-    // The just-authenticated record is its own owner: its email is always
-    // visible and hidden fields are exported only to superusers
-    // (`recordAuthResponse`).
-    let record = crate::record_visibility::visible_record_for_owner(
-        &collection,
-        &record,
-        collection.name == "_superusers",
-    );
-
-    axum::Json(json!({
-        "meta": meta,
-        "record": Value::Object(record),
-        "token": token,
-    }))
-    .into_response()
 }
 
 fn validation_item(code: &str, message: &str) -> Value {
@@ -3231,7 +3403,7 @@ mod tests {
         client: Option<OAuth2ClientHandle>,
         avatar_options: Option<SafeFileOptions>,
     ) -> (StatusCode, Option<Value>, Option<String>) {
-        send_ext_headers(
+        send_ext_headers(ExtendedRequest {
             router,
             method,
             uri,
@@ -3239,24 +3411,42 @@ mod tests {
             body,
             client,
             avatar_options,
-            &[],
-        )
+            extra_headers: &[],
+        })
         .await
+    }
+
+    /// One HTTP request built by the OAuth2 test helpers, including the extra
+    /// headers only the `@request.headers` tests send.
+    ///
+    /// Bundled so [`send_ext_headers`] stays within clippy's argument budget
+    /// without an allow; the field order mirrors the former argument order.
+    struct ExtendedRequest<'a> {
+        router: &'a axum::Router,
+        method: Method,
+        uri: &'a str,
+        content_type: &'a str,
+        body: &'a str,
+        client: Option<OAuth2ClientHandle>,
+        avatar_options: Option<SafeFileOptions>,
+        extra_headers: &'a [(&'a str, &'a str)],
     }
 
     /// Like [`send_ext`], with additional request headers (for `@request.headers`
     /// MFA-rule tests).
-    #[allow(clippy::too_many_arguments)]
     async fn send_ext_headers(
-        router: &axum::Router,
-        method: Method,
-        uri: &str,
-        content_type: &str,
-        body: &str,
-        client: Option<OAuth2ClientHandle>,
-        avatar_options: Option<SafeFileOptions>,
-        extra_headers: &[(&str, &str)],
+        request: ExtendedRequest<'_>,
     ) -> (StatusCode, Option<Value>, Option<String>) {
+        let ExtendedRequest {
+            router,
+            method,
+            uri,
+            content_type,
+            body,
+            client,
+            avatar_options,
+            extra_headers,
+        } = request;
         let mut builder = HttpRequest::builder()
             .method(method)
             .uri(uri)
@@ -7002,30 +7192,30 @@ xBIxbnKQPneuNsgnbv68Jhc=
             json!({"identity": "hdr@example.com", "password": "secret1234"}).to_string();
 
         // No header -> rule false -> login succeeds without MFA.
-        let (status, body, _) = send_ext_headers(
-            &router,
-            Method::POST,
-            "/api/collections/users/auth-with-password",
-            "application/json",
-            &credentials,
-            None,
-            None,
-            &[],
-        )
+        let (status, body, _) = send_ext_headers(ExtendedRequest {
+            router: &router,
+            method: Method::POST,
+            uri: "/api/collections/users/auth-with-password",
+            content_type: "application/json",
+            body: &credentials,
+            client: None,
+            avatar_options: None,
+            extra_headers: &[],
+        })
         .await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
 
         // X-MFA header -> normalized to `x_mfa` -> rule true -> 401 mfaId.
-        let (status, body, _) = send_ext_headers(
-            &router,
-            Method::POST,
-            "/api/collections/users/auth-with-password",
-            "application/json",
-            &credentials,
-            None,
-            None,
-            &[("X-MFA", "required")],
-        )
+        let (status, body, _) = send_ext_headers(ExtendedRequest {
+            router: &router,
+            method: Method::POST,
+            uri: "/api/collections/users/auth-with-password",
+            content_type: "application/json",
+            body: &credentials,
+            client: None,
+            avatar_options: None,
+            extra_headers: &[("X-MFA", "required")],
+        })
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
         assert!(
@@ -7043,16 +7233,16 @@ xBIxbnKQPneuNsgnbv68Jhc=
             user: Some(oauth_user("provider-hdr", "hdr@example.com", "Hdr User")),
             ..MockState::default()
         });
-        let (status, body, _) = send_ext_headers(
-            &router,
-            Method::POST,
-            "/api/collections/users/auth-with-oauth2",
-            "application/json",
-            &auth_body("github", "code-hdr"),
-            Some(mock_client(&state)),
-            None,
-            &[("X-MFA", "required")],
-        )
+        let (status, body, _) = send_ext_headers(ExtendedRequest {
+            router: &router,
+            method: Method::POST,
+            uri: "/api/collections/users/auth-with-oauth2",
+            content_type: "application/json",
+            body: &auth_body("github", "code-hdr"),
+            client: Some(mock_client(&state)),
+            avatar_options: None,
+            extra_headers: &[("X-MFA", "required")],
+        })
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
         assert!(

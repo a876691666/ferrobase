@@ -65,6 +65,18 @@ struct Execution<'a> {
     template_depth: usize,
 }
 
+/// The loop-variable bindings of one `range` node.
+///
+/// Bundled so the text and escaped executors can share
+/// [`Execution::exec_range_body`] within clippy's argument budget without an
+/// allow; the field order mirrors the former argument order.
+struct RangeBindings<'a> {
+    index_var: &'a Option<String>,
+    value_var: &'a Option<String>,
+    assign: bool,
+    line: usize,
+}
+
 impl Execution<'_> {
     fn tick(&mut self) -> Result<(), TemplateError> {
         self.steps += 1;
@@ -149,13 +161,15 @@ impl Execution<'_> {
                         env.bind(&decl.name, value.clone(), decl.assign, *line)?;
                     }
                     let iterated = match self.exec_range_body(
-                        index_var,
-                        value_var,
-                        *assign,
+                        RangeBindings {
+                            index_var,
+                            value_var,
+                            assign: *assign,
+                            line: *line,
+                        },
                         &value,
                         body.as_slice(),
                         env,
-                        *line,
                     ) {
                         Ok(iterated) => iterated,
                         Err(error) => {
@@ -286,13 +300,15 @@ impl Execution<'_> {
                         env.bind(&decl.name, value.clone(), decl.assign, *line)?;
                     }
                     let iterated = match self.exec_range_body(
-                        index_var,
-                        value_var,
-                        *assign,
+                        RangeBindings {
+                            index_var,
+                            value_var,
+                            assign: *assign,
+                            line: *line,
+                        },
                         &value,
                         body.as_slice(),
                         env,
-                        *line,
                     ) {
                         Ok(iterated) => iterated,
                         Err(error) => {
@@ -345,17 +361,19 @@ impl Execution<'_> {
     ///
     /// The body type is generic so the text executor and the escaped executor
     /// share the loop semantics instead of drifting apart.
-    #[allow(clippy::too_many_arguments)]
     fn exec_range_body<B: NodeList + ?Sized>(
         &mut self,
-        index_var: &Option<String>,
-        value_var: &Option<String>,
-        assign: bool,
+        bindings: RangeBindings<'_>,
         value: &Value,
         body: &B,
         env: &mut Env,
-        line: usize,
     ) -> Result<bool, TemplateError> {
+        let RangeBindings {
+            index_var,
+            value_var,
+            assign,
+            line,
+        } = bindings;
         let mut iterated = false;
         match value {
             Value::List(items) => {

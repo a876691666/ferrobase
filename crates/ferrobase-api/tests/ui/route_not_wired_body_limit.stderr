@@ -1,0 +1,5 @@
+error: `body_limit` is not wired yet; only module, name, method and path are supported
+  --> tests/ui/route_not_wired_body_limit.rs:11:65
+   |
+11 | #[ferrobase_hook_derive::route(module = "api", POST, "/upload", body_limit = 1024)]
+   |                                                                 ^^^^^^^^^^

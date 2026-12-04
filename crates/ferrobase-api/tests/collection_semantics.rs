@@ -7,6 +7,10 @@
 //! record). The tests drive the real router without a socket and assert both
 //! the HTTP envelope and the database/filesystem/real-time side effects.
 
+mod common;
+
+use common::unique_dir;
+
 use std::sync::Arc;
 
 use axum::Router;
@@ -25,19 +29,6 @@ use tower::ServiceExt;
 /// Exact PocketBase `ApiError` envelope for `truncate` failures.
 const TRUNCATE_FAILED: &str =
     "Failed to truncate collection (most likely due to required cascade delete record references).";
-
-fn unique_dir(label: &str) -> std::path::PathBuf {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ferrobase-collection-semantics-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ))
-}
 
 /// Boots an app and returns its router, app handle and a superuser token.
 async fn test_router() -> (Router, Arc<App>, String) {

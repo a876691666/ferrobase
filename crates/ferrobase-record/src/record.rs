@@ -1,5 +1,6 @@
 //! The authoritative, Rust-native record model.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ferrobase_schema::{Collection, FieldType};
@@ -74,11 +75,65 @@ impl StagedFile {
     }
 }
 
+/// A programmatic (non-HTTP-form) auth password staged on a [`Record`].
+///
+/// PocketBase's `core.PasswordFieldValue` keeps the plain value next to the
+/// bcrypt hash (`core/field_password.go`): `record.SetPassword(pwd)` hashes
+/// immediately, the `password` column stores the hash and the plain value only
+/// lives in memory for the field validators. This is the same pair, minus the
+/// hashing: `ferrobase-record` deliberately has no bcrypt dependency, so the
+/// hash is computed one layer up by
+/// `ferrobase_api::record_service::RecordAuthExt::set_password` and both halves
+/// are staged here.
+#[derive(Clone)]
+struct StagedPassword {
+    /// Plain value pending the write-time bcrypt pass. `None` once a save has
+    /// persisted the password: PocketBase's save interceptor unsets the plain
+    /// value after a successful create/update (`core/field_password.go`,
+    /// `Intercept`), while the hash stays on the model for
+    /// `ValidatePassword`.
+    plain: Option<String>,
+    /// bcrypt hash the record verifies against.
+    hash: String,
+}
+
+impl std::fmt::Debug for StagedPassword {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the plain value through `Record`'s derived `Debug`.
+        let plain = if self.plain.is_some() {
+            "<redacted>"
+        } else {
+            "<consumed>"
+        };
+        formatter
+            .debug_struct("StagedPassword")
+            .field("plain", &plain)
+            .field("hash", &self.hash)
+            .finish()
+    }
+}
+
 /// A single PocketBase record.
 ///
 /// The record owns a read-only [`Collection`] (shared through `Arc`), its
 /// primary key, the schema-backed field values, custom (unknown) field values,
 /// expand data, an original snapshot and the staged-file placeholders.
+///
+/// # Serialization flags
+///
+/// `Record` owns PocketBase's per-instance serialization state
+/// (`core/record_model.go`, `PublicExport`):
+///
+/// - [`Record::hide`] / [`Record::unhide`] toggle the record's own visibility map
+///   (`customVisibility`), which wins over the collection field's global
+///   `hidden` flag **for this instance only**; the schema is untouched and
+///   [`Record::get`]/[`Record::get_str`] keep returning the stored value.
+/// - [`Record::with_custom_data`] toggles exporting the custom (unknown) data
+///   map (`exportCustomData`, `false` by default).
+///
+/// [`Record::json`] applies both flags like Go's `PublicExport`.
+/// [`Record::to_api_map`] applies the visibility map and keeps Ferrobase's
+/// documented API behaviour of always hydrating unknown columns.
 ///
 /// # W23 semantics
 ///
@@ -109,6 +164,14 @@ pub struct Record {
     original: RecordData,
     original_id: String,
     staged_files: Vec<StagedFile>,
+    staged_password: Option<StagedPassword>,
+    /// PocketBase's `customVisibility` store: field name -> visible.
+    ///
+    /// Only fields whose visibility was explicitly set are present; a missing
+    /// entry falls back to the collection field's global `hidden` flag.
+    custom_visibility: BTreeMap<String, bool>,
+    /// PocketBase's `exportCustomData` flag (default `false`).
+    export_custom_data: bool,
 }
 
 impl Record {
@@ -127,6 +190,9 @@ impl Record {
             original: RecordData::new(),
             original_id: String::new(),
             staged_files: Vec::new(),
+            staged_password: None,
+            custom_visibility: BTreeMap::new(),
+            export_custom_data: false,
         }
     }
 
@@ -343,6 +409,12 @@ impl Record {
             return;
         }
 
+        if field == "password" {
+            // A direct write replaces the programmatic password: the staged
+            // plain value would no longer describe this field.
+            self.staged_password = None;
+        }
+
         if let Some(definition) = self.collection.field(&field).cloned() {
             let prepared = normalize_value(&definition, &value);
             self.data.as_map_mut().insert(field, prepared);
@@ -373,6 +445,12 @@ impl Record {
             return Ok(());
         }
 
+        if field == "password" {
+            // See [`Record::set`]: a direct write invalidates the staged
+            // programmatic password.
+            self.staged_password = None;
+        }
+
         let definition = self.require_field(&field)?;
         let prepared = normalize_value(&definition, &value);
         self.data.as_map_mut().insert(field, prepared);
@@ -400,6 +478,59 @@ impl Record {
         self.expand.insert(field.into(), value.into())
     }
 
+    /// Hides `field` from this record's serialization (PocketBase `Record.Hide`).
+    ///
+    /// The flag is per record instance: it never touches the collection schema,
+    /// is not persisted, and does not change what [`Record::get`] /
+    /// [`Record::get_str`] return. It applies to [`Record::json`] and
+    /// [`Record::to_api_map`]. Returns `self` so several fields can be hidden in
+    /// a chain, mirroring Go's variadic `Hide(fieldNames...)`.
+    pub fn hide(&mut self, field: impl Into<String>) -> &mut Self {
+        self.custom_visibility.insert(field.into(), false);
+        self
+    }
+
+    /// Forces `field` visible on this record instance (PocketBase `Record.Unhide`).
+    ///
+    /// An explicit `true` overrides a collection field marked as `hidden` for
+    /// this record only; the schema is untouched.
+    pub fn unhide(&mut self, field: impl Into<String>) -> &mut Self {
+        self.custom_visibility.insert(field.into(), true);
+        self
+    }
+
+    /// Whether `field` was explicitly hidden on this record instance.
+    ///
+    /// A `false` answer means "no per-record override", not "the collection
+    /// field is visible": the schema-level `hidden` flag is applied by the API
+    /// visibility pass, not here.
+    pub fn is_hidden(&self, field: &str) -> bool {
+        self.custom_visibility.get(field) == Some(&false)
+    }
+
+    /// Iterates over the fields explicitly hidden on this record instance.
+    pub fn hidden_fields(&self) -> impl Iterator<Item = &str> {
+        self.custom_visibility
+            .iter()
+            .filter(|(_, visible)| !**visible)
+            .map(|(field, _)| field.as_str())
+    }
+
+    /// Toggles exporting the custom (unknown) data map
+    /// (PocketBase `Record.WithCustomData`, `false` by default).
+    ///
+    /// PocketBase requires an explicit `WithCustomData(true)` before a record's
+    /// custom fields are serialized; the enrich hook uses it to attach computed
+    /// values that must not be persisted.
+    pub fn with_custom_data(&mut self, state: bool) {
+        self.export_custom_data = state;
+    }
+
+    /// Whether [`Record::json`] exports the custom (unknown) data map.
+    pub fn exports_custom_data(&self) -> bool {
+        self.export_custom_data
+    }
+
     /// Sets a `text`/`email`/`url`/`editor`/`password` field (or the id).
     ///
     /// A single-value `select`/`file`/`relation` field and a `date`/`autodate`
@@ -418,6 +549,12 @@ impl Record {
         if field == "id" {
             self.id = value;
             return Ok(());
+        }
+
+        if field == "password" {
+            // See [`Record::set`]: a direct write invalidates the staged
+            // programmatic password.
+            self.staged_password = None;
         }
 
         let definition = self.require_field(field)?;
@@ -584,6 +721,96 @@ impl Record {
         Ok(())
     }
 
+    /// Stages a programmatic (non-HTTP-form) password on the record.
+    ///
+    /// PocketBase's `Record.SetPassword` (`core/record_model_auth.go:51`) hashes
+    /// the plain value with bcrypt, stores the hash in the `password` field and
+    /// keeps the plain value only in the in-memory raw field value
+    /// (`core/field_password.go`, `PasswordFieldValue.Plain`). The reason it
+    /// matters is the save path: `app.Save(record)` writes the hash directly and
+    /// never applies `forms.RecordUpsert`, so it does **not** require the virtual
+    /// `passwordConfirm` field that the HTTP record form demands.
+    ///
+    /// `ferrobase-record` deliberately has no bcrypt dependency, so the hash is
+    /// computed one layer up: call
+    /// `ferrobase_api::record_service::RecordAuthExt::set_password` for the
+    /// PocketBase-compatible entry point (bcrypt cost 10, `$2a$` prefix). This
+    /// method is the staged half it uses:
+    ///
+    /// - `hash` becomes the `password` field value, so [`Record::json`] and the
+    ///   hook payloads only ever carry the hash, never the plain value;
+    /// - `plain` is kept aside for
+    ///   `ferrobase_api::record_service::RecordService::save`, which feeds it to
+    ///   the shared write pipeline so the password is bcrypt-hashed exactly once
+    ///   (at write time) and the form-level `passwordConfirm` requirement is
+    ///   satisfied internally.
+    ///
+    /// The staged value is dropped when the `password` field is written directly
+    /// ([`Record::set`], [`Record::try_set`], [`Record::set_str`]).
+    ///
+    /// # PocketBase mapping
+    ///
+    /// | PocketBase (`core/record_model_auth.go`, `core/field_password.go`) | here |
+    /// |---|---|
+    /// | `record.SetPassword(pwd)` | `RecordAuthExt::set_password(pwd)` (this crate cannot bcrypt) |
+    /// | `record.GetString("password")` (the plain value until saved) | [`Record::staged_password`] |
+    /// | `record.GetString("password:hash")` | [`Record::staged_password_hash`] |
+    /// | `record.ValidatePassword(pwd)` | `RecordAuthExt::validate_password(pwd)` |
+    ///
+    /// The one deliberate difference: [`Record::get_str`]`("password")` returns
+    /// the hash, not the plain value, because the plain value is never written
+    /// into the record data map (so [`Record::json`] cannot leak it).
+    pub fn set_password_hash(&mut self, plain: &str, hash: &str) {
+        self.set("password", hash);
+        self.staged_password = Some(StagedPassword {
+            plain: Some(plain.to_owned()),
+            hash: hash.to_owned(),
+        });
+    }
+
+    /// Keeps only the bcrypt hash of a programmatic password, dropping the plain
+    /// value that is no longer needed.
+    ///
+    /// `ferrobase_api::record_service::RecordService::save` calls this after a
+    /// successful write: PocketBase's record save interceptor unsets
+    /// `PasswordFieldValue.Plain` on create/update success while the hash stays
+    /// on the model, so `Record.ValidatePassword` keeps working afterwards
+    /// (`core/field_password.go`, `Intercept`). The hash is verification-only —
+    /// a later save does not re-write the password.
+    pub fn retain_password_hash(&mut self, hash: &str) {
+        self.staged_password = Some(StagedPassword {
+            plain: None,
+            hash: hash.to_owned(),
+        });
+    }
+
+    /// Returns the plain value staged by [`Record::set_password_hash`].
+    ///
+    /// Returns `None` after [`Record::retain_password_hash`]: the password was
+    /// persisted and only the hash is kept for verification.
+    pub fn staged_password(&self) -> Option<&str> {
+        self.staged_password
+            .as_ref()
+            .and_then(|staged| staged.plain.as_deref())
+    }
+
+    /// Returns the bcrypt hash of the staged programmatic password.
+    ///
+    /// The hash stays available after a successful save (see
+    /// [`Record::retain_password_hash`]) so a record can be verified with
+    /// `ferrobase_api::record_service::RecordAuthExt::validate_password`.
+    pub fn staged_password_hash(&self) -> Option<&str> {
+        self.staged_password
+            .as_ref()
+            .map(|staged| staged.hash.as_str())
+    }
+
+    /// Drops the staged programmatic password, leaving the `password` field as
+    /// it is.
+    pub fn clear_staged_password(&mut self) {
+        self.staged_password = None;
+    }
+
     /// Returns the original snapshot of the schema-backed field data.
     ///
     /// The snapshot is captured by [`Record::from_data`] /
@@ -635,13 +862,28 @@ impl Record {
     /// Serializes the record to PocketBase's record JSON shape.
     ///
     /// The object contains `id`, the schema-backed values and, when present,
-    /// `expand`. Custom data is intentionally excluded, matching PocketBase's
-    /// default `WithCustomData(false)`; use [`Record::custom`] to inspect it.
+    /// `expand`. Custom data is exported only after
+    /// [`Record::with_custom_data`]`(true)`, matching PocketBase's default
+    /// `WithCustomData(false)`; use [`Record::custom`] to inspect it.
+    ///
+    /// Fields hidden with [`Record::hide`] are omitted from this instance's
+    /// payload; [`Record::unhide`] forces one back in.
     pub fn json(&self) -> Value {
         let mut map = Map::new();
-        map.insert("id".to_owned(), Value::String(self.id.clone()));
+        if !self.is_hidden("id") {
+            map.insert("id".to_owned(), Value::String(self.id.clone()));
+        }
+        if self.export_custom_data {
+            for (field, value) in self.custom.as_map() {
+                if !self.is_hidden(field) {
+                    map.insert(field.clone(), value.clone());
+                }
+            }
+        }
         for (field, value) in self.data.as_map() {
-            map.insert(field.clone(), value.clone());
+            if !self.is_hidden(field) {
+                map.insert(field.clone(), value.clone());
+            }
         }
         if !self.expand.is_empty() {
             map.insert("expand".to_owned(), Value::Object(self.expand.clone()));
@@ -658,6 +900,10 @@ impl Record {
     /// because PocketBase's `SELECT *` row loader keeps them even when the
     /// collection does not define them.
     ///
+    /// Fields hidden with [`Record::hide`] are omitted from this instance's
+    /// payload, so an enrich handler can redact a field from one response
+    /// without touching the stored row or the schema.
+    ///
     /// The API crate calls this at the HTTP boundary after hydrating a stored
     /// row through [`Record::from_data`]; read paths keep returning the same
     /// JSON object they returned before the record model owned hydration.
@@ -666,11 +912,17 @@ impl Record {
         // Unknown columns first so the model-owned values win if a key ever
         // exists in both maps (the custom map is the fallback for `get`).
         for (field, value) in self.custom.as_map() {
-            map.insert(field.clone(), value.clone());
+            if !self.is_hidden(field) {
+                map.insert(field.clone(), value.clone());
+            }
         }
-        map.insert("id".to_owned(), Value::String(self.id.clone()));
+        if !self.is_hidden("id") {
+            map.insert("id".to_owned(), Value::String(self.id.clone()));
+        }
         for (field, value) in self.data.as_map() {
-            map.insert(field.clone(), value.clone());
+            if !self.is_hidden(field) {
+                map.insert(field.clone(), value.clone());
+            }
         }
         if !self.expand.is_empty() {
             map.insert("expand".to_owned(), Value::Object(self.expand.clone()));
@@ -770,5 +1022,172 @@ mod tests {
             datetime_value(&Value::String("2024-06-01 12:34:56Z".to_owned())),
             "2024-06-01 12:34:56.000Z"
         );
+    }
+
+    fn auth_record() -> Record {
+        Record::new(Arc::new(Collection::new_auth("members")))
+    }
+
+    #[test]
+    fn set_password_hash_stores_the_hash_and_keeps_the_plain_value_private() {
+        let mut record = auth_record();
+        record.set_password_hash("secret123", "$2a$10$stagedhash");
+
+        // The `password` field carries the hash, exactly like PocketBase's
+        // `PasswordFieldValue.Hash` / the persisted column.
+        assert_eq!(record.get_str("password"), "$2a$10$stagedhash");
+        assert_eq!(
+            record.json()["password"],
+            serde_json::json!("$2a$10$stagedhash")
+        );
+        // The plain value is only staged; it never reaches the record payload.
+        assert!(
+            !record.json().to_string().contains("secret123"),
+            "the plain password must not be serialized: {}",
+            record.json()
+        );
+        assert_eq!(record.staged_password(), Some("secret123"));
+        assert_eq!(record.staged_password_hash(), Some("$2a$10$stagedhash"));
+        // ... and it is redacted from `Debug` as well.
+        assert!(
+            !format!("{record:?}").contains("secret123"),
+            "the plain password must not be printed by Debug"
+        );
+
+        record.clear_staged_password();
+        assert_eq!(record.staged_password(), None);
+        assert_eq!(record.staged_password_hash(), None);
+        assert_eq!(record.get_str("password"), "$2a$10$stagedhash");
+    }
+
+    #[test]
+    fn writing_the_password_field_directly_drops_the_staged_password() {
+        let mut record = auth_record();
+        record.set_password_hash("secret123", "$2a$10$stagedhash");
+        record.set("password", "plain-from-a-form");
+        assert_eq!(record.staged_password(), None);
+        assert_eq!(record.staged_password_hash(), None);
+        assert_eq!(record.get_str("password"), "plain-from-a-form");
+
+        record.set_password_hash("secret123", "$2a$10$stagedhash");
+        record.set_str("password", "another-form-value").unwrap();
+        assert_eq!(record.staged_password(), None);
+
+        record.set_password_hash("secret123", "$2a$10$stagedhash");
+        record.try_set("password", "typed-setter-value").unwrap();
+        assert_eq!(record.staged_password(), None);
+    }
+
+    #[test]
+    fn cloning_a_record_keeps_the_staged_password() {
+        let mut record = auth_record();
+        record.set_password_hash("secret123", "$2a$10$stagedhash");
+        let mut clone = record.clone();
+        assert_eq!(clone.staged_password(), Some("secret123"));
+        clone.clear_staged_password();
+        assert_eq!(record.staged_password(), Some("secret123"));
+    }
+
+    #[test]
+    fn retain_password_hash_keeps_the_hash_for_verification_only() {
+        let mut record = auth_record();
+        record.set_password_hash("secret123", "$2a$10$stagedhash");
+        record.retain_password_hash("$2a$10$persistedhash");
+
+        // The plain value is consumed, the hash stays ...
+        assert_eq!(record.staged_password(), None);
+        assert_eq!(record.staged_password_hash(), Some("$2a$10$persistedhash"));
+        // ... and it is never written to the `password` field: a later save must
+        // not re-hash or rotate the persisted password.
+        assert_eq!(record.get_str("password"), "$2a$10$stagedhash");
+        assert!(
+            !format!("{record:?}").contains("secret123"),
+            "the consumed plain value must not reappear in Debug"
+        );
+    }
+
+    fn posts_record() -> Record {
+        let mut collection = Collection::new_base("posts");
+        collection.add_field(ferrobase_schema::Field::text("title"));
+        collection.add_field(ferrobase_schema::Field::text("role"));
+        let mut record = Record::with_id(Arc::new(collection), "post1");
+        record.set("title", "hello");
+        record.set("role", "admin");
+        record
+    }
+
+    #[test]
+    fn hide_removes_a_field_from_json_but_keeps_the_stored_value() {
+        let mut record = posts_record();
+        assert_eq!(record.json()["role"], serde_json::json!("admin"));
+
+        record.hide("role");
+        // Serialization is redacted for this instance ...
+        assert!(record.json().get("role").is_none(), "{}", record.json());
+        // ... while the model still resolves the stored value (so the field is
+        // not lost from the DB row, and rules/hooks can still read it).
+        assert_eq!(record.get_str("role"), "admin");
+        assert_eq!(record.get_raw("role"), serde_json::json!("admin"));
+        assert!(record.is_hidden("role"));
+        assert_eq!(record.hidden_fields().collect::<Vec<_>>(), vec!["role"]);
+
+        record.unhide("role");
+        assert!(!record.is_hidden("role"));
+        assert_eq!(record.json()["role"], serde_json::json!("admin"));
+    }
+
+    #[test]
+    fn hide_is_per_record_instance_and_copied_by_clone() {
+        let mut hidden = posts_record();
+        hidden.hide("role");
+        let visible = posts_record();
+
+        assert!(hidden.json().get("role").is_none());
+        assert_eq!(visible.json()["role"], serde_json::json!("admin"));
+
+        // A clone carries the visibility map, like Go's `Record.Clone`.
+        let clone = hidden.clone();
+        assert!(clone.is_hidden("role"));
+        assert!(clone.json().get("role").is_none());
+    }
+
+    #[test]
+    fn custom_data_is_exported_only_with_with_custom_data() {
+        let mut record = posts_record();
+        record.set_custom("computedScore", serde_json::json!(42));
+        record.set("note", serde_json::json!("custom-note"));
+
+        // PocketBase's default `WithCustomData(false)`: custom fields stay out of
+        // the serialized record, exactly like `Record.json` did before.
+        assert!(record.json().get("computedScore").is_none());
+        assert!(record.json().get("note").is_none());
+        assert!(!record.exports_custom_data());
+
+        record.with_custom_data(true);
+        assert!(record.exports_custom_data());
+        assert_eq!(record.json()["computedScore"], serde_json::json!(42));
+        assert_eq!(record.json()["note"], serde_json::json!("custom-note"));
+
+        // Hiding a custom field also works.
+        record.hide("computedScore");
+        assert!(record.json().get("computedScore").is_none());
+        assert_eq!(record.json()["note"], serde_json::json!("custom-note"));
+    }
+
+    #[test]
+    fn to_api_map_omits_hidden_fields_and_keeps_hydrated_unknown_columns() {
+        let mut record = posts_record();
+        record.set_custom("legacy_column", serde_json::json!("kept"));
+        record.hide("role");
+
+        let map = record.to_api_map();
+        assert!(map.get("role").is_none(), "{map:?}");
+        assert_eq!(map.get("title"), Some(&serde_json::json!("hello")));
+        // Ferrobase's API boundary keeps hydrated unknown columns, so the
+        // custom value is present even without `with_custom_data`.
+        assert_eq!(map.get("legacy_column"), Some(&serde_json::json!("kept")));
+
+        record.hide("legacy_column");
+        assert!(record.to_api_map().get("legacy_column").is_none());
     }
 }

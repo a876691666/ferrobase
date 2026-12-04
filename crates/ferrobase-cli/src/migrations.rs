@@ -25,6 +25,7 @@
 //!
 //! [`MigrationsRunner::up`]: ferrobase_db::MigrationsRunner::up
 
+use ferrobase_core::app::AppMigrations;
 use ferrobase_db::MigrationsRunner;
 
 /// Returns Ferrobase's registered migrations, in apply order.
@@ -56,6 +57,39 @@ pub fn system_migrations() -> MigrationsRunner {
     runner
 }
 
+/// Returns Ferrobase's **app-aware** migrations, in apply order.
+///
+/// PocketBase's `core.AppMigrations`: unlike [`system_migrations`], whose `up`
+/// and `down` only receive a `rusqlite::Connection`, these steps run inside a
+/// data transaction wrapped by an auxiliary one and receive the
+/// transaction-bound [`ferrobase_core::App`]. That is what lets a migration use
+/// the collection/record API and the auxiliary database, mirroring
+/// `m.register(func(app core.App) error, ...)`.
+///
+/// Register migrations here, for example:
+///
+/// ```ignore
+/// registry.register(ferrobase_core::app::AppMigration {
+///     file: "1796034486_add_widgets.go",
+///     up: add_widgets::up,     // fn(Arc<App>) -> AppMigrationFuture
+///     down: add_widgets::down,
+/// });
+/// ```
+///
+/// The two registries share the `_migrations` table, so a file name must be
+/// unique across both.
+#[must_use]
+pub fn app_migrations() -> AppMigrations {
+    #[allow(unused_mut)] // becomes `mut` as soon as a migration is registered below
+    let mut registry = AppMigrations::new();
+
+    // `ferrobase_core::app::AppMigration` needs a function per direction with
+    // the signature `fn(Arc<App>) -> AppMigrationFuture`; see
+    // `ferrobase_core::app::AppMigrationFuture`.
+
+    registry
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,5 +102,27 @@ mod tests {
         files.sort_unstable();
         files.dedup();
         assert_eq!(files.len(), total, "migration file names must be unique");
+    }
+
+    #[test]
+    fn app_registry_is_well_formed_and_shares_no_file_with_the_sql_registry() {
+        let registry = app_migrations();
+        let mut files: Vec<&str> = registry.migrations().iter().map(|m| m.file).collect();
+        let total = files.len();
+        files.sort_unstable();
+        files.dedup();
+        assert_eq!(files.len(), total, "migration file names must be unique");
+
+        // Both registries record into `_migrations`, so a file name registered
+        // in one form must not appear in the other.
+        for file in files {
+            assert!(
+                !system_migrations()
+                    .migrations()
+                    .iter()
+                    .any(|sql| sql.file == file),
+                "{file} is registered as both a SQL and an app-aware migration"
+            );
+        }
     }
 }

@@ -21,12 +21,50 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 tokio::task_local! {
-    /// Connection override installed by [`TransactionScope::run`].
+    /// Connection overrides installed by [`TransactionScope::run`].
     ///
     /// While set, every [`Database::with_conn`]/[`Database::with_write`] call in
-    /// the current task is routed through this connection so that a sequence of
-    /// handler calls shares one SQLite transaction (PocketBase's `txApp`).
-    static SCOPED_CONNECTION: Arc<StdMutex<Connection>>;
+    /// the current task that belongs to a scoped database is routed through that
+    /// database's connection so that a sequence of handler calls shares one
+    /// SQLite transaction (PocketBase's `txApp`). The entries are keyed by the
+    /// database path because PocketBase can have two transactions open at the
+    /// same time (`AuxRunInTransaction` wrapping `RunInTransaction`), and a
+    /// write through `app.aux_db()` must not land on the data connection.
+    static SCOPED_CONNECTION: ScopedConnections;
+}
+
+/// Per-task map of database path → transaction connection.
+///
+/// Cloned when a nested [`TransactionScope::run`] installs its own entry, so the
+/// outer scope's routing is restored when the inner future completes.
+#[derive(Clone, Default)]
+struct ScopedConnections {
+    entries: Arc<Vec<(PathBuf, Arc<StdMutex<Connection>>)>>,
+}
+
+impl ScopedConnections {
+    fn with(path: &Path, connection: Arc<StdMutex<Connection>>) -> Self {
+        let mut entries = (*Self::current().entries).clone();
+        // A nested scope on the same database replaces the outer entry for the
+        // lifetime of the inner future; the task-local scope restores the outer
+        // map when it is dropped.
+        entries.retain(|(scoped_path, _)| scoped_path != path);
+        entries.push((path.to_path_buf(), connection));
+        Self {
+            entries: Arc::new(entries),
+        }
+    }
+
+    fn current() -> Self {
+        SCOPED_CONNECTION.try_with(Clone::clone).unwrap_or_default()
+    }
+
+    fn get(&self, path: &Path) -> Option<Arc<StdMutex<Connection>>> {
+        self.entries
+            .iter()
+            .find(|(scoped_path, _)| scoped_path == path)
+            .map(|(_, connection)| Arc::clone(connection))
+    }
 }
 
 /// Name of PocketBase's migration history table.
@@ -1042,7 +1080,7 @@ impl Database {
         cancellation: Option<CancellationToken>,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        if let Ok(conn) = SCOPED_CONNECTION.try_with(Arc::clone) {
+        if let Some(conn) = self.scoped_connection() {
             let mut conn = conn
                 .lock()
                 .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
@@ -1120,7 +1158,7 @@ impl Database {
         deadline: Option<Instant>,
         f: &mut impl FnMut(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        if let Ok(conn) = SCOPED_CONNECTION.try_with(Arc::clone) {
+        if let Some(conn) = self.scoped_connection() {
             let mut conn = conn
                 .lock()
                 .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
@@ -1160,7 +1198,7 @@ impl Database {
         {
             return Err(Error::Cancelled);
         }
-        if let Ok(conn) = SCOPED_CONNECTION.try_with(Arc::clone) {
+        if let Some(conn) = self.scoped_connection() {
             let mut conn = conn
                 .lock()
                 .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
@@ -1274,15 +1312,25 @@ impl Database {
     }
 
     /// Reports whether the current task already runs inside a
-    /// [`TransactionScope`].
+    /// [`TransactionScope`] **for this database**.
     ///
     /// Callers that need a transaction for a multi-statement operation (e.g.
     /// the record delete cascade) must not open a nested `BEGIN IMMEDIATE`
     /// while a batch transaction is active: they should reuse the surrounding
-    /// scope instead.
+    /// scope instead. The check is per database, because PocketBase can keep a
+    /// data transaction and an auxiliary transaction open at the same time
+    /// (`AuxRunInTransaction` wrapping `RunInTransaction`).
     #[must_use]
     pub fn in_transaction_scope(&self) -> bool {
-        SCOPED_CONNECTION.try_with(|_| ()).is_ok()
+        self.scoped_connection().is_some()
+    }
+
+    /// Returns the connection of the current task's scope for this database.
+    fn scoped_connection(&self) -> Option<Arc<StdMutex<Connection>>> {
+        SCOPED_CONNECTION
+            .try_with(|scoped| scoped.get(&self.path))
+            .ok()
+            .flatten()
     }
 
     /// Starts a dedicated `BEGIN IMMEDIATE` transaction.
@@ -1315,6 +1363,7 @@ impl Database {
         }
         let connection = self.begin_immediate_connection(!nested)?;
         Ok(TransactionScope {
+            path: self.path.clone(),
             connection: StdMutex::new(Some(Arc::new(StdMutex::new(connection)))),
             gate: StdMutex::new(gate),
             transactions: Arc::clone(&self.transactions),
@@ -1406,9 +1455,9 @@ impl Database {
         mut f: impl FnMut(&Connection) -> Result<T>,
     ) -> Result<T> {
         if self.in_transaction_scope() {
-            let connection = SCOPED_CONNECTION
-                .try_with(Arc::clone)
-                .map_err(|_| Error::Transaction("transaction scope disappeared".to_owned()))?;
+            let connection = self
+                .scoped_connection()
+                .ok_or_else(|| Error::Transaction("transaction scope disappeared".to_owned()))?;
             let mut connection = connection
                 .lock()
                 .map_err(|_| Error::Transaction("scoped connection poisoned".to_owned()))?;
@@ -1481,6 +1530,11 @@ impl Database {
 /// [`TransactionScope::run`] and the transaction can then be committed or
 /// rolled back explicitly.
 pub struct TransactionScope {
+    /// Database the scope belongs to. [`TransactionScope::run`] only routes the
+    /// operations of this database through the transaction connection, so a
+    /// data transaction and an auxiliary transaction can be open at the same
+    /// time (PocketBase's `RunInTransaction` inside `AuxRunInTransaction`).
+    path: PathBuf,
     /// `None` once the scope finished; [`TransactionScope::run`] then no longer
     /// routes the current task through it. Holding the slot in an `Option` is
     /// what lets commit/rollback/drop hand the connection back to the warm pool
@@ -1501,8 +1555,13 @@ impl std::fmt::Debug for TransactionScope {
 }
 
 impl TransactionScope {
-    /// Runs `future` with all [`Database`] operations of the current task
-    /// routed through this scope's connection.
+    /// Runs `future` with all [`Database`] operations of the current task on
+    /// this scope's database routed through the scope's connection.
+    ///
+    /// Scopes of other databases stay routable while this one is active: the
+    /// routing table is keyed by database path, so nesting an auxiliary
+    /// transaction around a data transaction keeps `app.db()` on the data
+    /// connection and `app.aux_db()` on the auxiliary one.
     ///
     /// After the scope committed or rolled back there is nothing to route
     /// through and the future simply runs unscoped.
@@ -1512,7 +1571,10 @@ impl TransactionScope {
             Err(poisoned) => poisoned.into_inner().as_ref().map(Arc::clone),
         };
         match connection {
-            Some(connection) => SCOPED_CONNECTION.scope(connection, future).await,
+            Some(connection) => {
+                let scoped = ScopedConnections::with(&self.path, connection);
+                SCOPED_CONNECTION.scope(scoped, future).await
+            }
             None => future.await,
         }
     }
@@ -2037,6 +2099,88 @@ mod tests {
             .await
             .expect("post commit read");
         assert_eq!(after, 1);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Two transaction scopes on different databases can be open at the same
+    /// time and each routes only its own database.
+    ///
+    /// PocketBase's migration runner does exactly this: it wraps the whole run
+    /// in an auxiliary transaction (`AuxRunInTransaction`) and each migration
+    /// body in a data transaction (`RunInTransaction`). Before the routing table
+    /// was keyed by database path, the inner data scope hijacked every
+    /// `aux_db()` call, so an aux write landed on `data.db`.
+    #[tokio::test]
+    async fn transaction_scopes_are_keyed_by_database() {
+        let dir = temp_dir("scope-per-db");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let data = Database::open(dir.join("data.db"))
+            .await
+            .expect("open data");
+        let aux = Database::open(dir.join("auxiliary.db"))
+            .await
+            .expect("open aux");
+        data.with_write(|conn| conn.execute_batch("CREATE TABLE data_t (id TEXT PRIMARY KEY)"))
+            .await
+            .expect("create data table");
+        aux.with_write(|conn| conn.execute_batch("CREATE TABLE aux_t (id TEXT PRIMARY KEY)"))
+            .await
+            .expect("create aux table");
+
+        let aux_scope = aux.begin_transaction_scope().await.expect("aux scope");
+        let result = aux_scope
+            .run(async {
+                let data_scope = data.begin_transaction_scope().await.expect("data scope");
+                let routed = data_scope
+                    .run(async {
+                        // Each write must reach its own database inside the
+                        // nested scopes, and each must be visible to the other
+                        // scope's connection (same SQLite file per database).
+                        data.with_write(|conn| {
+                            conn.execute("INSERT INTO data_t (id) VALUES ('data')", [])
+                        })
+                        .await
+                        .expect("data insert");
+                        aux.with_write(|conn| {
+                            conn.execute("INSERT INTO aux_t (id) VALUES ('aux')", [])
+                        })
+                        .await
+                        .expect("aux insert");
+                        (data.in_transaction_scope(), aux.in_transaction_scope())
+                    })
+                    .await;
+                (data_scope, routed)
+            })
+            .await;
+
+        let (data_scope, (data_scoped, aux_scoped)) = result;
+        assert!(data_scoped, "data scope must be active for data.db");
+        assert!(aux_scoped, "aux scope must stay active for auxiliary.db");
+
+        // The data write is uncommitted and invisible through the read pool,
+        // while the aux write is equally uncommitted in its own transaction.
+        let data_outside: i64 = data
+            .with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM data_t", [], |row| row.get(0)))
+            .await
+            .expect("data read");
+        let aux_outside: i64 = aux
+            .with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM aux_t", [], |row| row.get(0)))
+            .await
+            .expect("aux read");
+        assert_eq!((data_outside, aux_outside), (0, 0));
+
+        data_scope.commit().expect("commit data");
+        aux_scope.commit().expect("commit aux");
+        let data_outside: i64 = data
+            .with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM data_t", [], |row| row.get(0)))
+            .await
+            .expect("data read after commit");
+        let aux_outside: i64 = aux
+            .with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM aux_t", [], |row| row.get(0)))
+            .await
+            .expect("aux read after commit");
+        assert_eq!((data_outside, aux_outside), (1, 1));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

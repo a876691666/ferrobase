@@ -479,22 +479,107 @@ fn option_keys_of_other_field_types_are_dropped() {
     assert!(base.to_api_value().get("viewQuery").is_none());
 }
 
+/// The 32 provider factories registered by PocketBase v0.42.3's `tools/auth`
+/// (`auth.Providers`). The schema must keep accepting all of them without
+/// hardcoding the list as an allow-list.
+const BUILTIN_PROVIDER_NAMES: [&str; 32] = [
+    "apple",
+    "bitbucket",
+    "box",
+    "discord",
+    "facebook",
+    "gitea",
+    "gitee",
+    "github",
+    "gitlab",
+    "google",
+    "instagram2",
+    "kakao",
+    "lark",
+    "linear",
+    "livechat",
+    "mailcow",
+    "microsoft",
+    "monday",
+    "notion",
+    "oidc",
+    "oidc2",
+    "oidc3",
+    "patreon",
+    "planningcenter",
+    "spotify",
+    "strava",
+    "trakt",
+    "twitch",
+    "twitter",
+    "vk",
+    "wakatime",
+    "yandex",
+];
+
+fn provider_config(name: &str) -> ferrobase_schema::OAuth2ProviderConfig {
+    ferrobase_schema::OAuth2ProviderConfig {
+        name: name.to_owned(),
+        client_id: "client-id".to_owned(),
+        client_secret: "client-secret".to_owned(),
+        ..Default::default()
+    }
+}
+
 #[test]
-fn oauth2_providers_are_validated_like_go() {
+fn oauth2_provider_names_are_format_checked_not_allow_listed() {
+    // The provider kind is resolved at runtime through `auth.Providers`, so a
+    // custom name (`telegram` here, registered by a plugin in real apps) must
+    // be a valid collection entry even though no built-in factory matches.
+    let mut collection = Collection::new_auth("oauth2_custom_provider");
+    let auth = collection.auth_options_mut().expect("auth");
+    auth.oauth2.enabled = true;
+    auth.oauth2.providers = Some(vec![provider_config("telegram")]);
+    collection.validate().expect("custom provider name");
+
+    // Every built-in provider name still validates, and so does the hyphen
+    // form that used to be rejected by the allow-list.
+    for name in BUILTIN_PROVIDER_NAMES.into_iter().chain(["bogus-provider"]) {
+        let mut collection = Collection::new_auth("oauth2_builtin_provider");
+        let auth = collection.auth_options_mut().expect("auth");
+        auth.oauth2.enabled = true;
+        auth.oauth2.providers = Some(vec![provider_config(name)]);
+        collection
+            .validate()
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+    }
+
+    // Malformed identifiers keep PocketBase's missing-provider envelope.
+    for name in ["Telegram", "telegram bot", "telegram!", "télegram"] {
+        let mut collection = Collection::new_auth("oauth2_bad_name");
+        let auth = collection.auth_options_mut().expect("auth");
+        auth.oauth2.enabled = true;
+        auth.oauth2.providers = Some(vec![provider_config(name)]);
+        let errors = collection.validate().unwrap_err().validation_errors();
+        let error = error_of(
+            &errors,
+            "options.oauth2.providers.0.name",
+            "validation_missing_provider",
+        );
+        assert_eq!(error.params.get("name"), Some(&json!(name)));
+    }
+}
+
+#[test]
+fn oauth2_provider_fields_are_still_required() {
     let mut collection = Collection::new_auth("oauth2_bad_provider");
     let auth = collection.auth_options_mut().expect("auth");
     auth.oauth2.enabled = true;
     auth.oauth2.providers = Some(vec![ferrobase_schema::OAuth2ProviderConfig {
-        name: "bogus-provider".to_owned(),
+        name: "Bogus Provider".to_owned(),
         ..Default::default()
     }]);
     let errors = collection.validate().unwrap_err().validation_errors();
-    let name = error_of(
+    error_of(
         &errors,
         "options.oauth2.providers.0.name",
         "validation_missing_provider",
     );
-    assert_eq!(name.params.get("name"), Some(&json!("bogus-provider")));
     error_of(
         &errors,
         "options.oauth2.providers.0.clientId",
@@ -503,6 +588,22 @@ fn oauth2_providers_are_validated_like_go() {
     error_of(
         &errors,
         "options.oauth2.providers.0.clientSecret",
+        "validation_required",
+    );
+
+    // An empty name is required, not merely malformed.
+    let mut collection = Collection::new_auth("oauth2_empty_provider");
+    let auth = collection.auth_options_mut().expect("auth");
+    auth.oauth2.enabled = true;
+    auth.oauth2.providers = Some(vec![ferrobase_schema::OAuth2ProviderConfig {
+        client_id: "client-id".to_owned(),
+        client_secret: "client-secret".to_owned(),
+        ..Default::default()
+    }]);
+    let errors = collection.validate().unwrap_err().validation_errors();
+    error_of(
+        &errors,
+        "options.oauth2.providers.0.name",
         "validation_required",
     );
 }

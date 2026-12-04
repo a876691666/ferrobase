@@ -22,6 +22,10 @@ ferrobase-testkit = { path = "../ferrobase-testkit" }
 | `request` / `request_raw` | Buffered HTTP client helper (`Reply { status, headers, body }`). |
 | `assert_envelope` / `assert_json_eq` / `json_pointer_diff` | PocketBase envelope and JSON-pointer diff assertions. |
 | `assert_no_open_write_txn` | Fails if a `TransactionScope` or `BEGIN IMMEDIATE` leaked. |
+| `Fixture` / `FieldSet` / `FixtureContext` | Declares public collections, seeds users/superusers over real HTTP and runs the loopback server. |
+| `superuser_token` / `login_token` / `seed_superuser` | Real-HTTP auth helpers (`Fixture` uses the same ones). |
+| `SseClient` | `/api/realtime` client: consumes `PB_CONNECT`, subscribes, returns one `SseEvent` per frame (chunked transfer decoded). |
+| `Multipart` / `post_multipart` | Go `multipart.Writer`-compatible body builder and loopback uploader. |
 
 ## Example
 
@@ -40,12 +44,59 @@ async fn health_and_404() {
 
     let server = TestServer::start(&app).await.unwrap();
     let reply = server.request(Method::GET, "/api/nope", None, HeaderMap::new()).await;
-    assert_envelope(&reply, 404, "File not found.", 404);
+    assert_envelope(&reply, 404, "File not found.");
     server.shutdown().await;
 
     assert!(app.shutdown().await);
 }
 ```
+
+## Fixture, SSE and multipart
+
+The fixture packages the boot/collection/seed/login boilerplate every corpus
+scenario repeats. Collections are created through the real
+`POST /api/collections` endpoint with every access rule set to `""` (public), so
+a guest request cannot fail with an unexpected `403`:
+
+```rust
+use ferrobase_testkit::{Fixture, Multipart, SseClient};
+use std::time::Duration;
+use serde_json::json;
+
+#[tokio::test]
+async fn upload_and_broadcast() {
+    let context = Fixture::new()
+        .await
+        .unwrap()
+        .collection("posts", |fields| {
+            fields.text("title").required().bool("published");
+        })
+        .auth_collection("users")
+        .user("author@example.com", "corpus-password")
+        .await
+        .unwrap()
+        .run()
+        .await
+        .unwrap();
+
+    let mut sse = SseClient::connect(&context.server).await.unwrap();
+    sse.subscribe(&["posts/*"]).await.unwrap();
+    context
+        .post_json("/api/collections/posts/records", json!({"title": "live"}))
+        .await;
+    let event = sse.next_event(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(event.event_name(), "posts/*");
+    assert_eq!(event.json()["record"]["title"], "live");
+
+    let mut multipart = Multipart::new();
+    multipart.field("title", "hello");
+    context.shutdown().await;
+}
+```
+
+`Fixture::run` keeps the app in a temporary directory and starts one
+`TestServer`; the returned `FixtureContext` owns both (`shutdown()` stops them
+in order, dropping it is a best-effort teardown).
 
 ## Blocked on unmerged core APIs
 

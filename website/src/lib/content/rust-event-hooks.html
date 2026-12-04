@@ -1,32 +1,16 @@
 <h1>Rust Event hooks</h1>
 <p class="lede">Hooks are typed and ordered: handlers run by ascending priority,
-the first error stops the chain, and nothing hides behind a JavaScript-style
-<code>e.Next()</code>. Lifecycle hooks are synchronous <code>Hook&lt;E&gt;</code>
+the first error stops the chain, and the default logic is the chain's terminal
+element — call <code>event.next().await?</code> to run it (PocketBase's
+<code>e.Next()</code>), or return without calling it to skip it. Lifecycle
+hooks are synchronous <code>Hook&lt;E&gt;</code>
 values; settings, backup, collection, model, record, request-level record,
 mailer, file and realtime hooks
 are asynchronous <code>AsyncHook&lt;E&gt;</code> values. The plugin ABI is
 version 3.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: ABI v3 with 36 triggered hook kinds (RFC 0003).</strong>
-<code>ABI_VERSION</code> is <code>3</code> and <code>HookKind</code> lists
-exactly <code>Bootstrap</code>, <code>BootstrapClear</code>,
-<code>Terminate</code>, <code>SettingsReload</code>, <code>BackupCreate</code>,
-<code>BackupRestore</code>, <code>CollectionCreate</code>,
-<code>CollectionUpdate</code>, <code>CollectionDelete</code>,
-<code>ModelValidate</code>, <code>ModelCreate</code>,
-<code>ModelCreateExecute</code>, <code>ModelAfterCreateSuccess</code>,
-<code>ModelAfterCreateError</code>, <code>ModelUpdate</code>,
-<code>ModelUpdateExecute</code>, <code>ModelAfterUpdateSuccess</code>,
-<code>ModelAfterUpdateError</code>, <code>ModelDelete</code>,
-<code>ModelDeleteExecute</code>, <code>ModelAfterDeleteSuccess</code>,
-<code>ModelAfterDeleteError</code>, <code>RecordCreate</code>,
-<code>RecordUpdate</code>, <code>RecordDelete</code>,
-<code>RecordCreateRequest</code>, <code>RecordUpdateRequest</code>,
-<code>RecordDeleteRequest</code>, <code>RecordsListRequest</code>,
-<code>RecordViewRequest</code>, <code>MailerSend</code>,
-<code>FileDownload</code>, <code>FileToken</code>,
-<code>RealtimeConnect</code>, <code>RealtimeSubscribe</code> and
-<code>RealtimeMessageSend</code>. Record and model hooks fire from the shared
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: ABI v3 with 88 triggered hook kinds — every PocketBase runtime hook (RFC 0003).</strong>
+<code>ABI_VERSION</code> is <code>3</code> and <code>HookKind</code> exposes <strong>88</strong> additive kinds: the original 36 (lifecycle, settings, backups, collection, model, record, mailer, file and realtime) plus the 45 hooks added for full PocketBase parity — collection validate/execute/after-* and the collection request family, record validate/execute/enrich/query, the five record mailer flows, the twelve auth hooks, settings list/update and the batch request. <code>HookKind::ALL</code> enumerates them, with <code>name</code>/<code>pb_name</code>/<code>is_tagged</code>; <code>AppHooks</code> has one slot per hook (87) and <code>OnServe</code> stays on <code>ServerBuilder</code>. Record and model hooks fire from the shared
 record pipeline for <strong>both HTTP create/update/delete and
 <code>RecordService</code></strong>, and the five request-level
 <code>OnRecord*Request</code> hooks have landed: they fire at the start of the
@@ -146,6 +130,19 @@ place: a later handler observes every change an earlier one made.</p>
     pub on_realtime_subscribe: AsyncHook&lt;RealtimeSubscribeEvent&gt;,
     pub on_realtime_message: AsyncHook&lt;RealtimeMessageEvent&gt;,
 }</code></pre>
+<p>The block above shows the original slots; <code>AppHooks</code> now has
+<strong>87</strong> slots (the full list is <code>HookKind::ALL</code> and
+<code>docs/generated/hooks.md</code>). The families added for full PocketBase
+parity: <code>on_collection_validate</code>,
+<code>on_collection_{create,update,delete}_execute</code>,
+<code>on_collection_after_*</code>, the six
+<code>on_collection*_request</code> slots, <code>on_record_validate</code>,
+<code>on_record_{create,update,delete}_execute</code>,
+<code>on_record_enrich</code>, the four <code>*_query</code> slots, the twelve
+<code>on_record_auth*</code> / <code>on_record_{request,confirm}_*</code> slots,
+the five <code>on_mailer_record_*_send</code> slots,
+<code>on_settings_list_request</code>, <code>on_settings_update_request</code>
+and <code>on_batch_request</code>.</p>
 <div class="table-wrap"><table><thead><tr><th>Hook</th><th>Payload</th><th>Triggered by</th><th>When / what fires</th></tr></thead><tbody>
 <tr><td><code>on_bootstrap</code></td><td><code>BootstrapEvent</code></td><td><code>App::bootstrap</code></td><td>After schema, settings, cron jobs and plugin registration</td></tr>
 <tr><td><code>on_bootstrap_clear</code></td><td><code>BootstrapEvent</code></td><td><code>App::clear_bootstrap</code>, graceful shutdown, or re-bootstrap</td><td>When the current bootstrap state is released; not fired on an exit without a terminate sequence</td></tr>
@@ -153,13 +150,24 @@ place: a later handler observes every change an earlier one made.</p>
 <tr><td><code>on_settings_reload</code></td><td><code>SettingsEvent</code></td><td><code>App::reload_settings</code>, <code>App::save_settings</code>, initial bootstrap</td><td>After the new <code>Arc&lt;Settings&gt;</code> is published; <code>source</code> is <code>Bootstrap</code>, <code>Reload</code> or <code>Save</code></td></tr>
 <tr><td><code>on_backup_create</code></td><td><code>BackupEvent</code></td><td><code>POST /api/backups</code>, <code>App::trigger_backup_create</code> and the automatic-backup cron</td><td>After the archive is stored. The cron bridge fires it once per stored auto backup, before retention; the manual endpoint still fires it once</td></tr>
 <tr><td><code>on_backup_restore</code></td><td><code>BackupEvent</code></td><td>A live restore</td><td>After the archive is committed and before the process restarts; database pools are already closed, so inspect only data you hold. Failed restores do not fire it</td></tr>
-<tr><td><code>on_collection_create</code> / <code>_update</code></td><td><code>CollectionEvent</code></td><td><code>App::save_collection</code> with <code>old</code> = <code>None</code> / <code>Some</code></td><td>After the collection is persisted and the cache reloaded; handler errors are logged because the write already committed</td></tr>
-<tr><td><code>on_collection_delete</code></td><td><code>CollectionEvent</code></td><td><code>App::delete_collection</code></td><td>After the table and <code>_collections</code> row are gone and the cache reloaded; the event carries the removed collection</td></tr>
+<tr><td><code>on_collection_create</code> / <code>_update</code></td><td><code>CollectionEvent</code></td><td><code>App::save_collection</code> with <code>old</code> = <code>None</code> / <code>Some</code></td><td>At the collection model stage, before the row/table write; a handler may change the collection and the change is written; an error aborts the save</td></tr>
+<tr><td><code>on_collection_delete</code></td><td><code>CollectionEvent</code></td><td><code>App::delete_collection</code></td><td>At the delete model stage, before the reference check and the table/row drop; an error aborts the delete</td></tr>
+<tr><td><code>on_collection_validate</code> / <code>on_collection_{create,update,delete}_execute</code></td><td><code>CollectionEvent</code></td><td><code>App::save_collection</code> / <code>App::delete_collection</code></td><td>Validate before the model validate slot; execute after the model execute and before the row/table write (or the cascade delete); an error aborts the save/delete</td></tr>
+<tr><td><code>on_collection_after_{create,update,delete}_success</code></td><td><code>CollectionEvent</code></td><td>The same write paths</td><td>After the commit and cache reload; an error is returned even though the write committed</td></tr>
+<tr><td><code>on_collection_after_{create,update,delete}_error</code></td><td><code>CollectionErrorEvent</code></td><td>The same write paths</td><td>On failure; the original error is preserved and returned</td></tr>
+<tr><td><code>on_collection_{view,create,update,delete}_request</code>, <code>on_collections_list_request</code>, <code>on_collections_import_request</code></td><td><code>CollectionRequestEvent</code> / <code>CollectionsListRequestEvent</code> / <code>CollectionsImportRequestEvent</code></td><td><code>/api/collections*</code> handlers</td><td>After bind (create/update), the lookup (view/delete) or the query (list), before the write/response; untagged; the event is mutable and an error maps to the generic 400</td></tr>
+<tr><td><code>on_record_validate</code> / <code>on_record_{create,update,delete}_execute</code></td><td><code>RecordEvent</code></td><td>The shared record pipeline</td><td>Validate right after the model validate slot and before the schema pass (the hook sees the bcrypt hash); execute after validation and before the INSERT/UPDATE/DELETE; a handler may rewrite the record and the change is written</td></tr>
+<tr><td><code>on_record_enrich</code></td><td><code>RecordEnrichEvent</code></td><td>Record CRUD responses (list/view/create/update)</td><td>After expand/visibility/fields, before serialization; mutations reach the response JSON only; an error maps to <code>500 Failed to enrich record(s).</code></td></tr>
+<tr><td><code>on_records_list_query</code> / <code>on_record_{view,update,delete}_query</code></td><td><code>RecordsListQueryEvent</code> / <code>RecordQueryEvent</code></td><td>Rule-scoped reads in the record pipeline</td><td>Before the SQL runs; the event carries the built <code>SelectQuery</code> (<code>query_mut()</code> → <code>Option&lt;&amp;mut SelectQuery&gt;</code>) and a PocketBase-shaped resolver, so a handler may add conditions (<code>and_where</code>/<code>or_where</code>), re-order or change <code>LIMIT</code>/<code>OFFSET</code> — the page, the total and the selected row follow the mutated handle. <code>set_page</code>/<code>set_per_page</code>/<code>set_skip_total</code> follow <code>search.Provider</code> (raw request values are visible; normalization happens at execution); errors map to 400 (list) or 404 (single)</td></tr>
+<tr><td><code>on_record_auth_request</code>, the four method slots and the six request/confirm slots</td><td>12 typed structs (<code>RecordAuthRequestEvent</code>, <code>RecordAuthWithPasswordRequestEvent</code>, …)</td><td><code>/api/collections/{c}/auth-*</code></td><td>Per flow; <code>on_record_auth_request</code> fires for every successful auth before MFA/response; mutations to identity/password/OTP/new_email are read back; errors map to the generic 400</td></tr>
+<tr><td><code>on_mailer_record_password_reset_send</code>, <code>_verification_send</code>, <code>_email_change_send</code>, <code>_otp_send</code>, <code>_auth_alert_send</code></td><td><code>MailerRecordEvent</code></td><td>The record mail senders</td><td>After the message is rendered, before <code>on_mailer_send</code>/the transport; tagged by the record's collection; a handler may replace the message and an error aborts the send</td></tr>
+<tr><td><code>on_settings_list_request</code> / <code>on_settings_update_request</code></td><td><code>SettingsListRequestEvent</code> / <code>SettingsUpdateRequestEvent</code></td><td><code>GET/PATCH /api/settings</code></td><td>List after the snapshot clone; update after bind+merge and before validation/save; untagged; errors map to the generic 400</td></tr>
+<tr><td><code>on_batch_request</code></td><td><code>BatchRequestEvent</code></td><td><code>POST /api/batch</code></td><td>After the batch form validation, before the transaction loop (once per request, not per retry); untagged; errors map to the generic 400</td></tr>
 <tr><td><code>on_model_*</code></td><td><code>ModelEvent</code> / <code>ModelErrorEvent</code></td><td>Records through the shared pipeline (HTTP + <code>RecordService</code>), collection save/delete, <code>_logs</code> rows written by the request logger, and arbitrary tables through <code>App::write_other_model</code></td><td>Validate before validation, create/update/delete before the rule work, execute after validation and before the SQL/cascade, after-success after the commit, after-error on failure — see below</td></tr>
 <tr><td><code>on_record_*</code></td><td><code>RecordEvent</code> / <code>RecordErrorEvent</code></td><td>The shared record pipeline: HTTP create/update/delete and <code>RecordService::save</code>/<code>delete</code></td><td>Before the shared pipeline (rules/validation), after the write + realtime broadcast, or on failure — see below</td></tr>
-<tr><td><code>on_mailer_send</code></td><td><code>MailerEvent</code></td><td><code>App::send_mail</code> (all production mail paths)</td><td>Once per outgoing message, after rendering and before the transport; a handler may replace the message and an error aborts the send</td></tr>
-<tr><td><code>on_file_download</code></td><td><code>FileEvent</code></td><td><code>GET</code>/<code>HEAD /api/files/{collection}/{record}/{filename}</code></td><td>After the record/file field, protected-file authorization and thumbnail fallback resolved, before bytes stream; an error maps to the generic 500</td></tr>
-<tr><td><code>on_file_token</code></td><td><code>FileEvent</code></td><td><code>POST /api/files/token</code></td><td>After the short-lived token is signed, before the <code>{"token": ...}</code> response; a handler may replace the token and an error maps to the generic 500</td></tr>
+<tr><td><code>on_mailer_send</code></td><td><code>MailerEvent</code></td><td><code>App::send_mail</code> (all production mail paths)</td><td>Once per outgoing message, after rendering and before the transport; a handler may replace the message, set <code>skip_send</code> to take over the send, and an error aborts the send</td></tr>
+<tr><td><code>on_file_download</code></td><td><code>FileEvent</code></td><td><code>GET</code>/<code>HEAD /api/files/{collection}/{record}/{filename}</code></td><td>After the record/file field, protected-file authorization and thumbnail fallback resolved, before bytes stream; an error maps to the generic 400</td></tr>
+<tr><td><code>on_file_token</code></td><td><code>FileEvent</code></td><td><code>POST /api/files/token</code></td><td>After the short-lived token is signed, before the <code>{"token": ...}</code> response; a handler may replace the token and an error maps to the generic 400</td></tr>
 <tr><td><code>on_realtime_connect</code></td><td><code>RealtimeConnectEvent</code></td><td><code>GET /api/realtime</code></td><td>After the client is created, before it is registered and <code>PB_CONNECT</code> is queued; a handler may add subscriptions and an error maps to the generic 400</td></tr>
 <tr><td><code>on_realtime_subscribe</code></td><td><code>RealtimeSubscribeEvent</code></td><td><code>POST /api/realtime</code></td><td>After form/auth validation, before the new list replaces all subscriptions; a handler may replace the list and an error leaves the current subscriptions untouched</td></tr>
 <tr><td><code>on_realtime_message</code></td><td><code>RealtimeMessageEvent</code></td><td>The SSE stream (including <code>PB_CONNECT</code>)</td><td>Before each frame is written; a handler may replace the event name or data, and an error closes the connection without writing that frame</td></tr>
@@ -269,10 +277,111 @@ pub struct RealtimeMessageEvent {
     pub name: String,              // SSE event name
     pub message: String,           // SSE data payload
     pub at: DateTime&lt;Utc&gt;,
-}</code></pre>
-<p>None of the payloads carries an <code>App</code>, a database handle or an
-HTTP request. Capture what you need while registering, where the app is
-available and the schema is already loaded; <code>RecordEvent</code> carries the
+}
+
+// Added for full parity (all derive Debug + Clone, all carry `at`):
+pub struct RecordEnrichEvent {
+    pub record: Record, pub actor: Option&lt;Actor&gt;,
+    pub context: RequestContext, pub at: DateTime&lt;Utc&gt;,
+}
+pub struct RecordQueryEvent {
+    pub collection: Collection, pub record: Option&lt;Record&gt;,
+    pub actor: Option&lt;Actor&gt;, pub context: RequestContext,
+    pub extra: Map&lt;String, Value&gt;,       // and_where/or_where are methods
+    pub at: DateTime&lt;Utc&gt;,
+}
+pub struct RecordsListQueryEvent { /* RecordQueryEvent + page, per_page, skip_total */ }
+pub enum MailerRecordFlow { PasswordReset, Verification, EmailChange, Otp, AuthAlert }
+pub struct MailerRecordEvent {
+    pub flow: MailerRecordFlow, pub message: Message,
+    pub record: Record, pub meta: Map&lt;String, Value&gt;,
+    pub at: DateTime&lt;Utc&gt;,
+}
+pub struct CollectionErrorEvent {
+    pub collection: Collection, pub action: CollectionAction,
+    pub message: String, pub at: DateTime&lt;Utc&gt;,
+}
+pub struct CollectionRequestEvent {
+    pub collection: Option&lt;Collection&gt;, pub actor: Option&lt;Actor&gt;,
+    pub context: RequestContext, pub at: DateTime&lt;Utc&gt;,
+}
+pub struct CollectionsListRequestEvent {
+    pub collections: Vec&lt;Collection&gt;,
+    pub page: i64, pub per_page: i64,
+    pub total_items: i64, pub total_pages: i64,   // PB's Result
+    pub actor: Option&lt;Actor&gt;, pub context: RequestContext,
+    pub at: DateTime&lt;Utc&gt;,
+}
+pub struct CollectionsImportRequestEvent {
+    pub collections: Vec&lt;Collection&gt;, pub delete_missing: bool,
+    pub actor: Option&lt;Actor&gt;, pub context: RequestContext,
+    pub at: DateTime&lt;Utc&gt;,
+}
+pub struct SettingsListRequestEvent {
+    pub settings: SharedSettings, pub actor: Option&lt;Actor&gt;,
+    pub context: RequestContext, pub at: DateTime&lt;Utc&gt;,
+}
+pub struct SettingsUpdateRequestEvent {
+    pub old: SharedSettings, pub new: SharedSettings,
+    pub actor: Option&lt;Actor&gt;, pub context: RequestContext,
+    pub at: DateTime&lt;Utc&gt;,
+}
+pub struct BatchRequestEvent {
+    pub items: Vec&lt;BatchItem&gt;, pub actor: Option&lt;Actor&gt;,
+    pub context: RequestContext, pub at: DateTime&lt;Utc&gt;,
+}
+pub struct BatchItem {
+    pub method: String, pub url: String,
+    pub body: Option&lt;Map&lt;String, Value&gt;&gt;,
+    pub headers: BTreeMap&lt;String, String&gt;,
+    pub uploads: Vec&lt;UploadDescriptor&gt;, // name/size/mime/temp_path; set_bytes() replaces, delete/reorder drops
+}
+// One typed event per auth hook (macro-generated, shared field superset):
+pub struct RecordAuthRequestEvent { /* record, token, meta, actor, … */ }
+pub struct RecordAuthWithPasswordRequestEvent { /* identity, identity_field, password, … */ }
+pub struct RecordAuthWithOAuth2RequestEvent { /* provider, is_new_record, meta, … */ }
+pub struct RecordRequestVerificationRequestEvent { /* identity, record, … */ }
+// … 12 structs total; only the fields listed for the flow are honored
+// (see the AuthFlow matrix in the rustdoc and docs/generated/hooks.md)</code></pre>
+<p>Every payload carries <code>app: Option&lt;AppHandle&gt;</code> — PocketBase's
+<code>e.App</code>. Call <code>event.app()?</code> to upgrade it in one step and you
+have the live <code>Arc&lt;App&gt;</code> (settings, collections, db, mailer,
+transactions via <code>App::transaction</code>). The handle is installed by the
+router and the server lifecycle; an app bootstrapped directly in a unit test has
+<code>None</code> until something installs it.
+
+<p>Request hooks answer, run or skip the default in one call each:
+<code>event.set_json(StatusCode::OK, &amp;value)?</code>,
+<code>event.set_text(...)</code>, <code>set_html</code>, <code>set_xml</code>,
+<code>set_blob</code>, <code>set_stream</code>, <code>set_file</code>,
+<code>set_no_content</code> and <code>set_redirect</code> write the override
+response (PocketBase's <code>router.Event</code> helpers). <code>set_file</code>
+implements <code>http.ServeContent</code> semantics (Range/206, 304
+preconditions, directory <code>index.html</code>) and always answers
+<code>200</code> like <code>e.FileFS</code> (<code>set_file_with_status</code> is
+a documented extension); <code>set_stream</code> takes a <code>StreamBody</code>
+— an <code>AsyncRead</code> via <code>ReaderBody::new(..)</code> or a byte
+stream directly.<br><br>
+<code>request().remote_ip()</code> is the connection address (IPv6 expanded, no
+forwarded header); <code>request().real_ip(&amp;settings.trusted_proxy)</code> —
+also exposed as <code>event.real_ip()</code> — resolves the configured trusted-proxy
+headers, and <code>find_uploaded_files(field)</code> selects the uploads of one
+multipart field. Then
+<code>event.next().await?</code> runs the default logic and the rest of the
+chain; returning without it skips the default — the endpoint answers
+<code>200</code> with an empty body and no write, exactly like Go's handler that
+returns without calling <code>e.Next()</code>. The response slot wins over both.
+<code>event.request()</code> exposes the HTTP request snapshot (method, path,
+query, headers, cookies, remote IP, body, <code>json&lt;T&gt;()</code>, staged
+uploads, plus a shared key/value bag). Query hooks add
+<code>and_where</code>/<code>or_where</code>/<code>set_page</code>/<code>set_per_page</code>
+and <code>resolver()</code>, whose <code>resolve(&quot;author.name&quot;)</code>
+returns the identifier, the bind parameters and the joins it registered.</p>
+
+<p>Request-domain events also carry the HTTP request snapshot described above;
+payloads without one (lifecycle, settings model, backup) still expect you to
+capture what you need while registering, where the app is available and
+the schema is already loaded. <code>RecordEvent</code> carries the
 <code>Record</code> itself, and <code>SettingsEvent</code> carries both
 <code>Arc</code> snapshots:</p>
 <pre><code>fn register(&amp;self, app: &amp;mut App) -&gt; Result&lt;()&gt; {
@@ -305,7 +414,7 @@ available and the schema is already loaded; <code>RecordEvent</code> carries the
   create/update/delete handlers and
   <code>ferrobase_api::record_service::RecordService</code> fire each slot
   exactly once. A before-hook error becomes PocketBase's generic
-  <code>500 Something went wrong while processing your request.</code>;
+  <code>400 Something went wrong while processing your request.</code>;
   success/error-hook errors are logged only. Eight tests in
   <code>crates/ferrobase-api/tests/record_hooks.rs</code> cover ordering,
   validation/rule failures, service parity, tags and the error semantics.</li>
@@ -321,8 +430,11 @@ available and the schema is already loaded; <code>RecordEvent</code> carries the
   cascade, and the after-success/error slots around the commit. The full order
   is record-before → model-before → model-validate → validation → model-execute
   → SQL → model-after-success → record-success (on failure
-  model-after-error → record-error). A before/validate/execute error aborts
-  with the generic <code>500</code> and fires the error slots exactly once.
+  record-error → model-after-error). A before/validate/execute error aborts
+  with PocketBase's <code>400</code> envelope (<code>Failed to create
+  record.</code> / <code>Failed to update record.</code> / <code>Failed to
+  delete record. …</code>) and fires the error slots exactly once with the raw
+  hook error on the event.
   Collection writes run the same model slots (and keep their dedicated
   <code>on_collection_*</code> slots). The request logger calls
   <code>App::trigger_other_model_create("_logs", value)</code> for every queued
@@ -408,7 +520,10 @@ already known (<code>None</code> for create and list), the authenticated
 <code>actor</code>, the request <code>context</code> and the trigger
 <code>at</code>. Handlers are tagged by collection name like the pipeline
 hooks. A handler error aborts before any body/query/row work and maps to
-PocketBase's generic <code>500</code> envelope. The request hooks are
+PocketBase's generic <code>400</code> envelope. A handler may also take over
+the response entirely: <code>event.set_response(Response)</code> short-circuits
+the default handler (no row write, no token, no serialization) and returns that
+response — Go's <code>e.Written()</code> precedence. The request hooks are
 HTTP-only; <code>RecordService</code> calls fire the pipeline hooks, not the
 request hooks. Nine tests in
 <code>crates/ferrobase-api/tests/request_hooks.rs</code> cover ordering,
@@ -421,13 +536,16 @@ per-operation aborts, tags and the interaction with the pipeline hooks.</p>
   login-alert mails and for <code>/api/settings/test/email</code>. It fires
   <code>on_mailer_send</code> once with the fully rendered message, then sends
   whatever the last handler left in the event. An error aborts before transport
-  I/O, so a plugin can rewrite or veto a send without touching SMTP.</li>
+  I/O, and a handler that does not call <code>event.next().await?</code>
+  suppresses the default transport (the same effect as
+  <code>skip_send = true</code>), so a plugin can rewrite, veto or replace a
+  send without touching SMTP.</li>
   <li><strong>Files.</strong> <code>on_file_download</code> fires after the
   record/file field and protected-file authorization resolved, before any bytes
   are read; the storage abstraction has no filesystem path to replace, so the
   event is observe-and-veto rather than a path rewrite.
   <code>on_file_token</code> fires after signing and may replace the token. Both
-  map a handler error to the generic <code>500</code> envelope.</li>
+  map a handler error to the generic <code>400</code> envelope.</li>
   <li><strong>Realtime.</strong> <code>on_realtime_connect</code> can seed
   subscriptions before the client is registered; <code>on_realtime_subscribe</code>
   can replace the submitted list before it replaces all previous subscriptions;
@@ -448,7 +566,7 @@ per-operation aborts, tags and the interaction with the pipeline hooks.</p>
   <li>An <code>Err</code> from <code>on_bootstrap</code> stops the remaining handlers and fails <code>bootstrap</code>, so the server does not start.</li>
   <li>An <code>Err</code> from <code>on_terminate</code> stops the remaining handlers; <code>shutdown</code> logs a warning and continues closing the app.</li>
   <li>Record/model before, validate and execute hooks, mailer send, file download/token, realtime connect/subscribe/message and the collection/settings paths are the async places where an error changes the observable result; collection, backup, settings and record/model success/error hook errors are logged where the write already happened.</li>
-  <li>There is no <code>e.Next()</code> and no default handler to skip: returning <code>Ok(())</code> continues, returning <code>Err</code> stops.</li>
+  <li>Handlers form a chain: registered handlers first (by priority), then the default logic as the terminal element. <code>event.next().await?</code> runs the remainder once; returning <code>Ok(())</code> without it skips the default, returning <code>Err</code> stops the chain. Mutate before <code>next()</code> to affect the default write; after it, the write already happened.</li>
 </ul>
 <p>Concretely, handlers registered at priority <code>10</code>, then
 <code>-5</code>, then <code>0</code> through <code>bind</code> execute as
@@ -488,9 +606,9 @@ explicit <code>Err</code> values.</p>
   <code>RecordService</code>, <code>RecordAppExt</code>). A plugin that depends
   only on the frozen <code>ferrobase-plugin-api</code> crate can enumerate the
   kinds but cannot construct the payloads.</li>
-  <li><strong>Declared kinds:</strong> <code>HookKind</code> lists only the kinds
-  the core actually triggers; there is no cron hook kind and no generic
-  request/response-query kind.</li>
+  <li><strong>Declared kinds:</strong> <code>HookKind</code> lists every kind
+  the core actually triggers (88, additive; <code>ABI_VERSION</code> stays 3);
+  there is no cron hook kind and no generic response-query kind.</li>
   <li><strong>Registry operations:</strong> no unbind, no once-only binding, no
   named priority constants, no tag registry.</li>
 </ul>

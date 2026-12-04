@@ -22,6 +22,10 @@
 //! proves the read path stays live during external contention; the write half
 //! is what exercises the retry loop against a real `SQLITE_BUSY`.
 
+mod common;
+
+use common::unique_dir;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,19 +55,6 @@ const TRANSIENT_LOCK: Duration = Duration::from_millis(300);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const RECORDS_PATH: &str = "/api/collections/items/records";
-
-fn unique_dir(label: &str) -> PathBuf {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ferrobase-w26-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ))
-}
 
 /// Bootstraps an app with a public `items` base collection and an `accounts`
 /// auth collection, returning the router and the `data.db` path.

@@ -19,6 +19,8 @@ members = [
     "crates/ferrobase-testkit",
     "crates/ferrobase-ui",
     "crates/ferrobase-cli",
+    "crates/ferrobase-hook-derive",
+    "examples/pb-corpus",
 ]
 
 [workspace.package]
@@ -31,6 +33,9 @@ repository = "https://github.com/a876691666/ferrobase"
 description = "Ferrobase — a drop-in, PocketBase-compatible BaaS written in Rust, without JS hooks."
 
 [workspace.dependencies]
+inventory = "0.3"
+hmac = "0.12"
+sha2 = "0.10"
 ferrobase-api = { path = "crates/ferrobase-api" }
 ferrobase-auth = { path = "crates/ferrobase-auth" }
 ferrobase-core = { path = "crates/ferrobase-core" }
@@ -39,6 +44,7 @@ ferrobase-dbx = { path = "crates/ferrobase-dbx" }
 ferrobase-dbx-derive = { path = "crates/ferrobase-dbx-derive" }
 ferrobase-filter = { path = "crates/ferrobase-filter" }
 ferrobase-files = { path = "crates/ferrobase-files" }
+ferrobase-hook-derive = { path = "crates/ferrobase-hook-derive" }
 ferrobase-jobs = { path = "crates/ferrobase-jobs" }
 ferrobase-plugin-api = { path = "crates/ferrobase-plugin-api" }
 ferrobase-schema = { path = "crates/ferrobase-schema" }

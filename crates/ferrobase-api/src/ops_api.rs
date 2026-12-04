@@ -153,40 +153,16 @@ async fn create_backup(app: Arc<App>, request: Request) -> Response {
         }
     }
 
-    // PocketBase archives the live databases through `VACUUM INTO` on the
-    // *concurrent* (pooled) builders — `ConcurrentDB()` for data.db and
-    // `AuxConcurrentDB()` for auxiliary.db in `core/backup_create.go` — and
-    // then uploads the resulting zip. Both snapshots therefore borrow from the
-    // app's pooled handles; the auxiliary snapshot in particular must not open
-    // a private connection, because PocketBase takes it from the same
-    // 20-connection auxiliary pool the log writer uses (`App::aux_db`).
-    let aux = match app.aux_db().acquire_conn().await {
-        Ok(connection) => connection,
-        Err(error) => {
-            tracing::warn!(%error, "create backup failed: auxiliary database unavailable");
-            return ApiError::bad_request("Failed to create backup.").into_response();
-        }
-    };
-    let result = app
-        .db()
-        // Go's backup runs `VACUUM INTO` on `ConcurrentDB()` without a
-        // per-query context, so a large backup must not be cut off by
-        // `--queryTimeout`; the pooled auxiliary connection has no deadline for
-        // the same reason.
-        .with_conn_unbounded(move |conn| {
-            manager
-                .create_with_snapshot(name.as_deref(), conn, Some(&aux))
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-        })
-        .await;
-
-    match result {
-        Ok(info) => {
-            // `on_backup_create` fires after the archive is stored; the
-            // manager's active-operation slot is already released.
-            app.trigger_backup_create(&info.key).await;
-            StatusCode::NO_CONTENT.into_response()
-        }
+    // `App::create_backup` resolves `on_backup_create` **before** zipping (so a
+    // handler's `e.exclude` shapes the archive), snapshots both pooled
+    // databases with `VACUUM INTO` and stores the result. The endpoint keeps
+    // only the HTTP concerns: the unique-name check above and PocketBase's
+    // generic `400` envelope on failure.
+    match app.create_backup(name.as_deref()).await {
+        // `App::create_backup` fires `on_backup_create` once, before zipping,
+        // exactly like PocketBase's `core/backup_create.go:90`. The post-store
+        // slot is only used by the automatic-backup bridge.
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             tracing::warn!(%error, "create backup failed");
             ApiError::bad_request("Failed to create backup.").into_response()
@@ -2764,7 +2740,7 @@ mod tests {
         assert_eq!(body, Value::Null);
         wait_for_idle_backups(&app).await;
 
-        let (backup, action) = {
+        let (requested, action) = {
             let seen = seen.lock().unwrap();
             assert_eq!(
                 seen.len(),
@@ -2774,6 +2750,17 @@ mod tests {
             seen[0].clone()
         };
         assert_eq!(action, ferrobase_core::BackupAction::Create);
+        assert_eq!(
+            requested, "",
+            "the hook sees the requested name, not the generated key"
+        );
+        let backup_dir = app.config().data_dir.join("backups");
+        let backup = std::fs::read_dir(&backup_dir)
+            .expect("backups dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .find(|name| name.ends_with(".zip"))
+            .expect("a stored backup archive");
         assert!(
             app.config()
                 .data_dir

@@ -57,7 +57,9 @@ Each smell reads *what it is* → *how to fix*; match it against the diff:
 
 ### 4. Spawn both sub-agents in parallel
 
-Send a single message with two `Agent` tool calls. Use the `general-purpose` subagent for both.
+Send a single message with two `subagent` tool calls (DSH exposes `subagent`,
+not `general-purpose`). They run in parallel; neither may write outside its
+two report files.
 
 **Standards sub-agent prompt** — include:
 
@@ -73,9 +75,15 @@ Send a single message with two `Agent` tool calls. Use the `general-purpose` sub
 
 If the spec is missing, skip the Spec sub-agent and note this in the final report.
 
+In a wave, paste each ticket's `File boundary` and ask both sub-agents to list
+every diff file that falls outside its owner's boundary — that list is the
+"out of boundary is out of contract" check (AGENTS.md §3). Write the two
+reports to `.scratch/<slug>/agents/review-standards.md` and
+`review-spec.md`; the chat summary points at the files, it is not the artifact.
+
 ### 5. Aggregate
 
-Present the two reports under `## Standards` and `## Spec` headings, verbatim or lightly cleaned. Do **not** merge or rerank findings — the two axes are deliberately separate (see _Why two axes_).
+Write the two reports to the paths above, then present them under `## Standards` and `## Spec` headings, verbatim or lightly cleaned. Do **not** merge or rerank findings — the two axes are deliberately separate (see _Why two axes_).
 
 End with a one-line summary: total findings per axis, and the worst issue _within each axis_ (if any). Don't pick a single winner across axes — that's the reranking the separation exists to prevent.
 

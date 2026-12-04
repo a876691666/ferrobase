@@ -1,0 +1,5 @@
+error: `#[hook]` takes exactly one slot
+  --> tests/ui/two_slots.rs:14:70
+   |
+14 | #[ferrobase_hook_derive::hook(module = "audit", RecordCreateSuccess, RecordUpdateSuccess, default)]
+   |                                                                      ^^^^^^^^^^^^^^^^^^^

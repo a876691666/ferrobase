@@ -10,10 +10,12 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_auth::jwt;
 use ferrobase_auth::password::verify_password;
-use ferrobase_core::App;
+use ferrobase_core::{
+    App, RecordAuthRefreshRequestEvent, RecordAuthRequestEvent, RecordAuthWithPasswordRequestEvent,
+};
 use ferrobase_schema::{Collection, quote_identifier};
 use http_body::Body as _;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::auth::{AuthContext, load_token_key};
 use crate::error::ApiError;
@@ -70,6 +72,17 @@ pub(crate) async fn methods(
 }
 
 /// `POST /api/collections/{collection}/auth-with-password`
+///
+/// The identity is resolved once, **before**
+/// `on_record_auth_with_password_request` fires; the hook's default chain
+/// verifies the record found here. This is deliberate PocketBase parity:
+/// Go's `recordAuthWithPassword` calls `findRecordByIdentityField` once and
+/// its callback verifies `e.Record`/`e.Password`, never the (possibly
+/// rewritten) `Identity`/`IdentityField`. A handler that mutates those two
+/// fields therefore cannot switch which row is authenticated — they are
+/// informational — and Ferrobase does not re-run the lookup for them. Only
+/// `password` (what is compared) and a replaced `record` id (whose stored hash
+/// is read) change the outcome.
 pub(crate) async fn with_password(
     State(app): State<Arc<App>>,
     Path(name): Path<String>,
@@ -200,9 +213,256 @@ pub(crate) async fn with_password(
         identity_fields.sort_by_key(|field| if field == "email" { 0 } else { 1 });
     }
 
+    let found = find_password_auth_record(&app, &collection, identity, &identity_fields).await;
+
+    // PocketBase resolves the record first and then fires
+    // `OnRecordAuthWithPasswordRequest` with `Record` possibly nil, before the
+    // password comparison and the `authRule` check. The handler may normalize
+    // or replace the credentials; the chain's default reads them back and uses
+    // the replacement for the verification. A handler that returns without
+    // `next()` skips the default: no verification, no token, no write, and the
+    // request answers `200 OK` with an empty body.
+    let hook = &app.hooks().on_record_auth_with_password_request;
+    let hook_record = crate::auth_hooks::load_for_hook(
+        &app,
+        hook,
+        &collection,
+        found.as_ref().map(|(record_id, _)| record_id.as_str()),
+    )
+    .await;
+    let default_app = Arc::clone(&app);
+    let default_collection = Arc::clone(&collection);
+    let default_auth = auth.clone();
+    let default_request_info = request_info.clone();
+    let default_query_mfa_id = query_mfa_id.clone();
+    let default_body = body.clone();
+    let default_password = password.to_owned();
+    let response = crate::auth_hooks::trigger(
+        &app,
+        hook,
+        &collection,
+        || {
+            RecordAuthWithPasswordRequestEvent::new(
+                (*collection).clone(),
+                crate::auth_hooks::actor_from_auth(auth.as_ref()),
+                crate::auth_hooks::request_context(auth.as_ref(), Some(&request_info)),
+            )
+            .with_record(hook_record)
+            .with_identity(identity, identity_field)
+            .with_password(password)
+            .with_request(crate::auth_hooks::hook_request(Some(&request_info)))
+        },
+        move |event| {
+            let app = Arc::clone(&default_app);
+            let collection = Arc::clone(&default_collection);
+            let auth = default_auth.clone();
+            let request_info = default_request_info.clone();
+            let query_mfa_id = default_query_mfa_id.clone();
+            let body = default_body.clone();
+            let expand_spec = expand_spec.clone();
+            Box::pin(async move {
+                let mut found = found;
+                let submitted_password = event
+                    .password
+                    .clone()
+                    .unwrap_or_else(|| default_password.clone());
+                // PocketBase's documented use of the event is replacing the
+                // found record (custom record lookups). Ferrobase stores only
+                // the id + hash of the found row, so a replaced record
+                // re-resolves the hash from the row the handler points at.
+                let replaced_record_id = event
+                    .record
+                    .as_ref()
+                    .map(|record| record.id().to_owned())
+                    .filter(|id| !id.is_empty())
+                    .filter(|id| found.as_ref().is_none_or(|(found_id, _)| found_id != id));
+                if let Some(record_id) = replaced_record_id {
+                    found = password_hash_by_id(&app, &collection, &record_id)
+                        .await
+                        .map(|hash| (record_id, hash));
+                }
+                // Deliberate PocketBase parity: the identity lookup ran before
+                // the hook fired and the callback verifies `e.Record`, so a
+                // handler that rewrites `identity`/`identity_field` does not
+                // re-resolve the row (see the `with_password` rustdoc).
+
+                let Some((record_id, hash)) = found else {
+                    return Ok(invalid_login_credentials());
+                };
+                if !verify_password(&submitted_password, &hash) {
+                    return Ok(invalid_login_credentials());
+                }
+
+                if collection.name == "_superusers" && !superuser_ip_ok {
+                    return Ok(ApiError::forbidden("")
+                        .with_raw_data(json!("superuser IP is not whitelisted"))
+                        .into_response());
+                }
+
+                // Go's `recordAuthResponse` enforces `authRule` before MFA/login
+                // alerts.
+                if let Err(error) = ensure_auth_rule(
+                    &app,
+                    &collection,
+                    &record_id,
+                    auth.as_ref(),
+                    Some(&request_info),
+                )
+                .await
+                {
+                    return Ok(error.into_response());
+                }
+
+                // PocketBase's `recordAuthResponse` signs the token first and
+                // then fires `OnRecordAuthRequest`, whose default handler runs
+                // the MFA decision. The token is therefore issued here so the
+                // hook observes the same signed token *before* the MFA step.
+                let token = match issue_token(&app, &collection, &record_id).await {
+                    Ok(token) => token,
+                    Err(error) => return Ok(error.into_response()),
+                };
+                let hook = &app.hooks().on_record_auth_request;
+                let hook_record =
+                    crate::auth_hooks::load_for_hook(&app, hook, &collection, Some(&record_id))
+                        .await;
+                let auth_hook_app = Arc::clone(&app);
+                let auth_hook_collection = Arc::clone(&collection);
+                let auth_hook_auth = auth.clone();
+                let auth_hook_request_info = request_info.clone();
+                let auth_hook_query_mfa_id = query_mfa_id.clone();
+                let auth_hook_body = body.clone();
+                let auth_hook_expand_spec = expand_spec.clone();
+                let auth_hook_token = token.clone();
+                crate::auth_hooks::trigger(
+                    &app,
+                    hook,
+                    &collection,
+                    || {
+                        RecordAuthRequestEvent::new(
+                            (*collection).clone(),
+                            crate::auth_hooks::actor_from_auth(auth.as_ref()),
+                            crate::auth_hooks::request_context(auth.as_ref(), Some(&request_info)),
+                        )
+                        .with_record(hook_record)
+                        .with_token(token)
+                        .with_request(crate::auth_hooks::hook_request(Some(&request_info)))
+                    },
+                    move |event| {
+                        let app = Arc::clone(&auth_hook_app);
+                        let collection = Arc::clone(&auth_hook_collection);
+                        let auth = auth_hook_auth.clone();
+                        let request_info = auth_hook_request_info.clone();
+                        let query_mfa_id = auth_hook_query_mfa_id.clone();
+                        let body = auth_hook_body.clone();
+                        let expand_spec = auth_hook_expand_spec.clone();
+                        let client_ip = client_ip.clone();
+                        let user_agent = user_agent.clone();
+                        Box::pin(async move {
+                            let token = event.token.clone().unwrap_or(auth_hook_token);
+                            // MFA: the OTP is the second factor when a matching
+                            // `mfaId` is supplied; otherwise PocketBase starts
+                            // a new MFA session and answers `401 {mfaId}`.
+                            let mfa_id =
+                                match crate::mfa_api::resolve_mfa_id(query_mfa_id.clone(), &body) {
+                                    Ok(mfa_id) => mfa_id,
+                                    Err(error) => return Ok(error.into_response()),
+                                };
+                            match crate::mfa_api::check_mfa(
+                                &app,
+                                &collection,
+                                &record_id,
+                                ferrobase_auth::mfa::MFA_METHOD_PASSWORD,
+                                mfa_id.as_deref(),
+                                auth.as_ref(),
+                                // Go's `checkMFA` evaluates the rule through
+                                // `e.RequestInfo()`, so the `password` context
+                                // plus the real headers/query/body are visible.
+                                Some(&request_info),
+                            )
+                            .await
+                            {
+                                Ok(Some(mfa_id)) => {
+                                    // PocketBase writes this response eagerly and
+                                    // aborts the auth response, so the body
+                                    // contains *only* the `mfaId` field.
+                                    return Ok((
+                                        StatusCode::UNAUTHORIZED,
+                                        Json(json!({ "mfaId": mfa_id })),
+                                    )
+                                        .into_response());
+                                }
+                                Ok(None) => {}
+                                Err(error) => return Ok(error.into_response()),
+                            }
+
+                            // Go's `recordAuthResponse` tracks the origin and
+                            // sends the new-location alert after the MFA step and
+                            // before writing the response.
+                            if let Err(error) = crate::auth_origins::track_auth_alert(
+                                &app,
+                                &collection,
+                                &record_id,
+                                &client_ip,
+                                &user_agent,
+                            )
+                            .await
+                            {
+                                tracing::warn!(%error, "failed to track auth origin");
+                            }
+
+                            match record_response(
+                                Arc::clone(&app),
+                                &collection,
+                                &record_id,
+                                token,
+                                expand_spec.as_deref(),
+                                AuthResponseContext {
+                                    auth: auth.as_ref(),
+                                    request: Some(&request_info),
+                                    auth_hook_fired: true,
+                                },
+                            )
+                            .await
+                            {
+                                Ok(response) => Ok(response),
+                                Err(error) => Ok(error.into_response()),
+                            }
+                        })
+                    },
+                )
+                .await
+            })
+        },
+    )
+    .await;
+    match response {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// The `400` PocketBase returns when the identity/password pair is rejected.
+///
+/// `data` keeps Go's `"invalid login credentials"` raw payload.
+fn invalid_login_credentials() -> Response {
+    ApiError::bad_request("Failed to authenticate.")
+        .with_raw_data(json!("invalid login credentials"))
+        .into_response()
+}
+
+/// Resolves the auth record + password hash for a submitted identity.
+///
+/// Mirrors Go's `findRecordByIdentityField` loop over the collection's identity
+/// fields, including the "email first" ordering the caller already applied. A
+/// query failure is logged and treated as a miss, like the inline lookup did.
+async fn find_password_auth_record(
+    app: &App,
+    collection: &Collection,
+    identity: &str,
+    identity_fields: &[String],
+) -> Option<(String, String)> {
     let table = quote_identifier(&collection.name);
-    let mut found: Option<(String, String)> = None;
-    for field in &identity_fields {
+    for field in identity_fields {
         let sql = format!("SELECT id, password FROM {table} WHERE {field} = ?1 LIMIT 1");
         let value = identity.to_owned();
         let row = app
@@ -219,93 +479,45 @@ pub(crate) async fn with_password(
             })
             .await;
         match row {
-            Ok(Some(found_row)) => {
-                found = Some(found_row);
-                break;
-            }
+            Ok(Some(found)) => return Some(found),
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%error, "auth lookup failed");
             }
         }
     }
+    None
+}
 
-    let Some((record_id, hash)) = found else {
-        return ApiError::bad_request("Failed to authenticate.")
-            .with_raw_data(json!("invalid login credentials"))
-            .into_response();
-    };
-    if !verify_password(password, &hash) {
-        return ApiError::bad_request("Failed to authenticate.")
-            .with_raw_data(json!("invalid login credentials"))
-            .into_response();
-    }
-
-    if collection.name == "_superusers" && !superuser_ip_ok {
-        return ApiError::forbidden("")
-            .with_raw_data(json!("superuser IP is not whitelisted"))
-            .into_response();
-    }
-
-    // Go's `recordAuthResponse` enforces `authRule` before MFA/login alerts.
-    if let Err(error) = ensure_auth_rule(
-        &app,
-        &collection,
-        &record_id,
-        auth.as_ref(),
-        Some(&request_info),
-    )
-    .await
-    {
-        return error.into_response();
-    }
-
-    // MFA: the OTP is the second factor when a matching `mfaId` is supplied;
-    // otherwise PocketBase starts a new MFA session and answers `401 {mfaId}`.
-    let mfa_id = match crate::mfa_api::resolve_mfa_id(query_mfa_id, &body) {
-        Ok(mfa_id) => mfa_id,
-        Err(error) => return error.into_response(),
-    };
-    match crate::mfa_api::check_mfa(
-        &app,
-        &collection,
-        &record_id,
-        ferrobase_auth::mfa::MFA_METHOD_PASSWORD,
-        mfa_id.as_deref(),
-        auth.as_ref(),
-        // Go's `checkMFA` evaluates the rule through `e.RequestInfo()`, so the
-        // `password` context plus the real headers/query/body are visible.
-        Some(&request_info),
-    )
-    .await
-    {
-        Ok(Some(mfa_id)) => {
-            // PocketBase writes this response eagerly and aborts the auth
-            // response, so the body contains *only* the `mfaId` field.
-            return (StatusCode::UNAUTHORIZED, Json(json!({ "mfaId": mfa_id }))).into_response();
-        }
-        Ok(None) => {}
-        Err(error) => return error.into_response(),
-    }
-
-    // Go's `recordAuthResponse` tracks the origin and sends the new-location
-    // alert after the MFA step and before writing the response.
-    if let Err(error) = crate::auth_origins::track_auth_alert(
-        &app,
-        &collection,
-        &record_id,
-        &client_ip,
-        &user_agent,
-    )
-    .await
-    {
-        tracing::warn!(%error, "failed to track auth origin");
-    }
-
-    match issue_response(&app, &collection, &record_id, expand_spec.as_deref()).await {
-        Ok(response) => response,
-        Err(error) => error.into_response(),
-    }
+/// Loads the stored password hash of a record id.
+///
+/// Used when an `OnRecordAuthWithPasswordRequest` handler replaces `record`
+/// with another row: PocketBase verifies against that record's in-memory
+/// password, Ferrobase against the hash the row stores.
+async fn password_hash_by_id(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+) -> Option<String> {
+    let sql = format!(
+        "SELECT password FROM {} WHERE id = ?1 LIMIT 1",
+        quote_identifier(&collection.name)
+    );
+    let id = record_id.to_owned();
+    app.db()
+        .with_conn_retry(move |conn| {
+            conn.query_row(&sql, rusqlite::params![id], |row| row.get::<_, String>(0))
+                .map(Some)
+                .or_else(|err| match err {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "auth record hash lookup failed");
+            None
+        })
 }
 
 /// `POST /api/collections/{collection}/auth-refresh`
@@ -365,30 +577,87 @@ pub(crate) async fn refresh(
         return error.into_response();
     }
 
-    let token = auth.token.clone();
-    let refreshable = jwt::verify_unverified(&token, ferrobase_auth::now_unix())
-        .ok()
-        .and_then(|claims| claims.refreshable)
-        .unwrap_or(false);
-
-    let token = if refreshable {
-        match issue_token(&app, &collection, &auth.record.id).await {
-            Ok(token) => token,
-            Err(error) => return error.into_response(),
-        }
-    } else {
-        token
-    };
-
-    match record_response(
+    // PocketBase fires `OnRecordAuthRefreshRequest` with the current token
+    // before it renews it; a handler error aborts the refresh. The renewal and
+    // the response are the chain's default: a handler that returns without
+    // `next()` renews nothing and answers `200 OK` with an empty body.
+    let hook = &app.hooks().on_record_auth_refresh_request;
+    let record_for_hook =
+        crate::auth_hooks::load_for_hook(&app, hook, &collection, Some(&auth.record.id)).await;
+    let default_app = Arc::clone(&app);
+    let default_collection = Arc::clone(&collection);
+    let default_auth = auth.clone();
+    let default_request_info = request_info.clone();
+    let default_expand_spec = expand_spec.clone();
+    let response = crate::auth_hooks::trigger(
         &app,
+        hook,
         &collection,
-        &auth.record.id,
-        token,
-        expand_spec.as_deref(),
+        || {
+            RecordAuthRefreshRequestEvent::new(
+                (*collection).clone(),
+                crate::auth_hooks::actor_from_auth(Some(&auth)),
+                crate::auth_hooks::request_context(Some(&auth), Some(&request_info)),
+            )
+            .with_record(record_for_hook)
+            .with_token(auth.token.clone())
+            .with_request(crate::auth_hooks::hook_request(Some(&request_info)))
+        },
+        move |event| {
+            let app = Arc::clone(&default_app);
+            let collection = Arc::clone(&default_collection);
+            let auth = default_auth.clone();
+            let request_info = default_request_info.clone();
+            let expand_spec = default_expand_spec.clone();
+            Box::pin(async move {
+                // PocketBase's refresh callback renews the token of `e.Record`,
+                // so a handler-replaced record is the one that gets the new
+                // token. The event is read back after the chain, so a record
+                // replacement made after `next()` is honoured too.
+                let mut record_id = auth.record.id.clone();
+                if let Some(record) = event.record.as_ref()
+                    && !record.id().is_empty()
+                {
+                    record_id = record.id().to_owned();
+                }
+
+                let token = auth.token.clone();
+                let refreshable = jwt::verify_unverified(&token, ferrobase_auth::now_unix())
+                    .ok()
+                    .and_then(|claims| claims.refreshable)
+                    .unwrap_or(false);
+
+                let token = if refreshable {
+                    match issue_token(&app, &collection, &record_id).await {
+                        Ok(token) => token,
+                        Err(error) => return Ok(error.into_response()),
+                    }
+                } else {
+                    token
+                };
+
+                match record_response(
+                    app,
+                    &collection,
+                    &record_id,
+                    token,
+                    expand_spec.as_deref(),
+                    AuthResponseContext {
+                        auth: Some(&auth),
+                        request: Some(&request_info),
+                        auth_hook_fired: false,
+                    },
+                )
+                .await
+                {
+                    Ok(response) => Ok(response),
+                    Err(error) => Ok(error.into_response()),
+                }
+            })
+        },
     )
-    .await
-    {
+    .await;
+    match response {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
@@ -411,6 +680,8 @@ pub(crate) async fn impersonate(
     if let Err(error) = crate::auth::require_superuser(&request) {
         return error.into_response();
     }
+    // The impersonating superuser is the request actor the auth hooks observe.
+    let request_auth = request.extensions().get::<AuthContext>().cloned();
     // Go's `recordAuthImpersonate` uses `findAuthCollection`, whose 404 keeps
     // the same `Missing or invalid auth collection context.` message for an
     // unknown name and for an existing non-auth collection.
@@ -468,23 +739,50 @@ pub(crate) async fn impersonate(
         }
     };
 
-    match record_response(&app, &collection, &id, token, expand_spec.as_deref()).await {
+    match record_response(
+        Arc::clone(&app),
+        &collection,
+        &id,
+        token,
+        expand_spec.as_deref(),
+        AuthResponseContext {
+            auth: request_auth.as_ref(),
+            request: None,
+            auth_hook_fired: false,
+        },
+    )
+    .await
+    {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
 
-pub(crate) async fn issue_response(
-    app: &App,
-    collection: &Collection,
-    record_id: &str,
-    expand: Option<&str>,
-) -> Result<Response, ApiError> {
-    let token = issue_token(app, collection, record_id).await?;
-    record_response(app, collection, record_id, token, expand).await
+/// Request metadata threaded into the shared auth response.
+///
+/// The `on_record_auth_request` hook sees the same actor/request context as the
+/// record hooks; `auth_hook_fired` tells [`record_response`] whether the caller
+/// already triggered the hook (the password and OTP flows fire it before their
+/// MFA step, exactly like PocketBase's `recordAuthResponse`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AuthResponseContext<'a> {
+    /// Request auth of the caller, `None` for an anonymous request.
+    pub(crate) auth: Option<&'a AuthContext>,
+    /// HTTP request metadata, when the caller has one.
+    pub(crate) request: Option<&'a crate::records::RequestInfo>,
+    /// `true` when the caller already fired `OnRecordAuthRequest`.
+    pub(crate) auth_hook_fired: bool,
 }
 
-pub(crate) async fn issue_token(
+/// Signs a refreshable record auth token (`authRecord.NewAuthToken()`).
+///
+/// The token is PocketBase's regular `type: "auth"` JWT signed with
+/// `record.tokenKey + collection.authToken.secret`, so it is accepted by
+/// `/auth-refresh`, by the record API and by custom routes. Public because a
+/// custom login endpoint (for example the PocketBase Telegram plugin flow)
+/// needs the same token as [`record_auth_response`] without going through a
+/// built-in auth method.
+pub async fn issue_token(
     app: &App,
     collection: &Collection,
     record_id: &str,
@@ -512,13 +810,15 @@ pub(crate) async fn issue_token(
     .map_err(|_| ApiError::internal("Failed to create auth token."))
 }
 
-pub(crate) async fn record_response(
+/// Loads the row an auth response serializes.
+///
+/// The API helper keys (`collectionId`/`collectionName`) are added exactly like
+/// the auth handlers do before serializing the record.
+async fn load_auth_record(
     app: &App,
     collection: &Collection,
     record_id: &str,
-    token: String,
-    expand: Option<&str>,
-) -> Result<Response, ApiError> {
+) -> Result<Map<String, Value>, ApiError> {
     let id = record_id.to_owned();
     let collection_for_query = Arc::new(collection.clone());
     let record = app
@@ -532,6 +832,354 @@ pub(crate) async fn record_response(
     };
     record.insert("collectionId".to_owned(), json!(collection.id));
     record.insert("collectionName".to_owned(), json!(collection.name));
+    Ok(record)
+}
+
+/// Builds the shared PocketBase auth response (`{token, record}`).
+///
+/// The record is loaded, the `on_record_auth_request` hook is fired as a chain
+/// (unless the caller already did, see [`AuthResponseContext::auth_hook_fired`])
+/// and the response then serializes the possibly handler-replaced `token`. The
+/// chain's default is the enrich/expand pass and the serialization, so a
+/// handler that returns without `next()` answers `200 OK` with an empty body.
+/// The login alert is tracked by the callers before this function (see the
+/// handler comments).
+pub(crate) async fn record_response(
+    app: Arc<App>,
+    collection: &Collection,
+    record_id: &str,
+    token: String,
+    expand: Option<&str>,
+    context: AuthResponseContext<'_>,
+) -> Result<Response, ApiError> {
+    let record = load_auth_record(app.as_ref(), collection, record_id).await?;
+
+    // The caller already fired `OnRecordAuthRequest` (the password/OTP flows
+    // do it before their MFA step), so there is no chain to run here.
+    if context.auth_hook_fired {
+        return Ok(auth_response(app.as_ref(), collection, record_id, record, token, expand).await);
+    }
+
+    let event_record = crate::auth_hooks::record_from_map(collection, &record);
+    let hook = &app.hooks().on_record_auth_request;
+    let default_app = Arc::clone(&app);
+    let default_collection = Arc::new(collection.clone());
+    let default_record_id = record_id.to_owned();
+    let default_expand = expand.map(str::to_owned);
+    let default_token = token.clone();
+    crate::auth_hooks::trigger(
+        app.as_ref(),
+        hook,
+        collection,
+        || {
+            RecordAuthRequestEvent::new(
+                collection.clone(),
+                crate::auth_hooks::actor_from_auth(context.auth),
+                crate::auth_hooks::request_context(context.auth, context.request),
+            )
+            .with_record(event_record)
+            .with_token(token)
+            .with_request(crate::auth_hooks::hook_request(context.request))
+        },
+        move |event| {
+            let app = Arc::clone(&default_app);
+            let collection = Arc::clone(&default_collection);
+            let record_id = default_record_id.clone();
+            let expand = default_expand.clone();
+            Box::pin(async move {
+                // PocketBase's `{token, record}` response has no `meta` member,
+                // so only the token replacement is observable here.
+                let token = event.token.clone().unwrap_or(default_token);
+                Ok(auth_response(
+                    &app,
+                    &collection,
+                    &record_id,
+                    record,
+                    token,
+                    expand.as_deref(),
+                )
+                .await)
+            })
+        },
+    )
+    .await
+}
+
+/// Owned snapshot of the HTTP request [`record_auth_response`] needs.
+///
+/// A borrowed `&Request` cannot be held across the auth flow's awaits: axum's
+/// `Body` is not `Sync`, so `&Request` is not `Send` and the handler future
+/// would stop being `Send`. Callers therefore snapshot the request with
+/// [`RecordAuthRequest::from_http`] and hand the owned value to
+/// [`RecordAuthResponseOptions`].
+#[derive(Debug, Clone, Default)]
+pub struct RecordAuthRequest {
+    info: crate::records::RequestInfo,
+    client_ip: String,
+    user_agent: String,
+    mfa_id: Option<String>,
+}
+
+impl RecordAuthRequest {
+    /// Captures the method, headers, query, client IP and `mfaId` of `request`.
+    ///
+    /// `app` is needed to resolve the client IP with PocketBase's trusted-proxy
+    /// rules.
+    #[must_use]
+    pub fn from_http(app: &App, request: &Request) -> Self {
+        let info = crate::records::RequestInfo::from_http(
+            request,
+            crate::records::REQUEST_CONTEXT_DEFAULT,
+        );
+        let client_ip = crate::request_log::client_ip(app, request).unwrap_or_default();
+        let user_agent = request
+            .headers()
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let mfa_id = query_param(request, "mfaId").filter(|id| !id.is_empty());
+        Self {
+            info,
+            client_ip,
+            user_agent,
+            mfa_id,
+        }
+    }
+}
+
+/// Options of [`record_auth_response`].
+///
+/// Mirrors the arguments PocketBase's plugin API receives through
+/// `*core.RequestEvent` (`e.RequestInfo()`, `e.RealIP()`, `e.Request`).
+#[derive(Debug, Clone, Default)]
+pub struct RecordAuthResponseOptions<'a> {
+    /// PocketBase's `action` (the auth method).
+    ///
+    /// Reported to `OnRecordAuthRequest` and persisted in an MFA session. An
+    /// empty method skips both the MFA check and the login alert, exactly like
+    /// Go's `checkMFA` guard (`currentAuthMethod == ""`).
+    pub auth_method: &'a str,
+    /// Response `meta` (PocketBase's `meta` argument), omitted when `None`.
+    pub meta: Option<Value>,
+    /// `expand` query value.
+    pub expand: Option<&'a str>,
+    /// `mfaId` already parsed from the request body.
+    ///
+    /// A non-empty `mfaId` query parameter on
+    /// [`RecordAuthResponseOptions::request`] wins, matching Go's `checkMFA`
+    /// lookup order.
+    pub mfa_id: Option<String>,
+    /// Snapshot of the HTTP request, used for the `@request.*` macros, the
+    /// superuser IP whitelist and the login alert.
+    pub request: Option<RecordAuthRequest>,
+    /// Auth context of the caller, `None` for an anonymous request.
+    pub auth: Option<&'a AuthContext>,
+}
+
+/// PocketBase's `apis.RecordAuthResponse(e, record, action, meta)`.
+///
+/// A custom login route (for example the Telegram plugin's endpoint) calls this
+/// after it resolved/created the auth record to answer exactly like a built-in
+/// auth method:
+///
+/// * enforces the superuser IP whitelist and the collection `authRule`;
+/// * signs a refreshable auth token with [`issue_token`];
+/// * fires `OnRecordAuthRequest` as a chain, with the token and `meta` visible
+///   to handlers (a handler may replace either by returning without calling
+///   `next()`, in which case the endpoint answers `200 OK` with an empty body);
+/// * runs the MFA state machine (`check_mfa`): the first factor answers
+///   `401 {"mfaId": "..."}` and the caller must repeat the login through a
+///   *different* enabled method with that id;
+/// * tracks the login alert;
+/// * answers `200 {token, record}` plus `meta` when one was supplied.
+///
+/// The record is serialized like every built-in auth response: its own owner
+/// may see the auth `email`, and the record's [`Record::hide`] flags are
+/// honoured.
+///
+/// # Errors
+///
+/// Returns the PocketBase envelope for a missing record (`404`), a rejected
+/// `authRule` (`403`), a failing superuser IP check (`403`), a failing token
+/// signature (`500`) or an MFA session error (`400`). A handler error is
+/// rendered by the shared auth-hook mapping.
+///
+/// [`Record::hide`]: ferrobase_record::Record::hide
+pub async fn record_auth_response(
+    app: Arc<App>,
+    collection: &Collection,
+    record_id: &str,
+    options: RecordAuthResponseOptions<'_>,
+) -> Result<Response, ApiError> {
+    // The request is an owned snapshot, so no `&Request` (not `Send`) is held
+    // across the awaits below.
+    let RecordAuthResponseOptions {
+        auth_method,
+        meta,
+        expand,
+        mfa_id,
+        request,
+        auth,
+    } = options;
+    let (request_info, client_ip, user_agent, query_mfa_id) = match request {
+        Some(request) => (
+            Some(request.info),
+            request.client_ip,
+            request.user_agent,
+            request.mfa_id,
+        ),
+        None => (None, String::new(), String::new(), None),
+    };
+    let mfa_id = query_mfa_id.or(mfa_id);
+
+    // Go's `RecordAuthResponse` checks the superuser IP whitelist before the
+    // authRule. The whitelist needs the caller's real IP, so a superuser login
+    // without a request cannot prove it is allowed and is rejected.
+    if collection.name == "_superusers" {
+        let allowed = &app.settings().superuser_ips;
+        if !allowed.is_empty() && !crate::rate_limit::is_ip_in_list(allowed, &client_ip) {
+            return Err(
+                ApiError::forbidden("").with_raw_data(json!("superuser IP is not whitelisted"))
+            );
+        }
+    }
+
+    // Go's `recordAuthResponse` enforces `authRule` before signing the token.
+    ensure_auth_rule(&app, collection, record_id, auth, request_info.as_ref()).await?;
+
+    let token = issue_token(app.as_ref(), collection, record_id).await?;
+    let record = load_auth_record(app.as_ref(), collection, record_id).await?;
+    let event_record = crate::auth_hooks::record_from_map(collection, &record);
+    let default_meta = meta.unwrap_or(Value::Null);
+    let fallback_meta = default_meta.clone();
+
+    let hook = &app.hooks().on_record_auth_request;
+    let default_app = Arc::clone(&app);
+    let default_collection = Arc::new(collection.clone());
+    let default_record_id = record_id.to_owned();
+    let default_expand = expand.map(str::to_owned);
+    let default_method = auth_method.to_owned();
+    let default_auth = auth.cloned();
+    let default_token = token.clone();
+    let hook_request_info = request_info.clone();
+    crate::auth_hooks::trigger(
+        app.as_ref(),
+        hook,
+        collection,
+        || {
+            RecordAuthRequestEvent::new(
+                collection.clone(),
+                crate::auth_hooks::actor_from_auth(auth),
+                crate::auth_hooks::request_context(auth, request_info.as_ref()),
+            )
+            .with_record(event_record)
+            .with_token(token)
+            .with_meta(default_meta.clone())
+            .with_request(crate::auth_hooks::hook_request(request_info.as_ref()))
+        },
+        move |event| {
+            let app = Arc::clone(&default_app);
+            let collection = Arc::clone(&default_collection);
+            let record_id = default_record_id.clone();
+            let expand = default_expand.clone();
+            let auth_method = default_method.clone();
+            let auth = default_auth.clone();
+            let request_info = hook_request_info.clone();
+            let client_ip = client_ip.clone();
+            let user_agent = user_agent.clone();
+            let mfa_id = mfa_id.clone();
+            Box::pin(async move {
+                let token = event.token.clone().unwrap_or(default_token);
+                // A handler that set `meta` (even to an empty object) replaces
+                // the caller-supplied one, like PocketBase's `e.Meta`.
+                let meta = if event.meta.is_null() {
+                    fallback_meta
+                } else {
+                    event.meta.clone()
+                };
+
+                match crate::mfa_api::check_mfa(
+                    &app,
+                    &collection,
+                    &record_id,
+                    &auth_method,
+                    mfa_id.as_deref(),
+                    auth.as_ref(),
+                    request_info.as_ref(),
+                )
+                .await
+                {
+                    Ok(Some(mfa_id)) => {
+                        return Ok((StatusCode::UNAUTHORIZED, Json(json!({ "mfaId": mfa_id })))
+                            .into_response());
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Ok(error.into_response()),
+                }
+
+                // Go's `recordAuthResponse` sends the new-location alert after
+                // the MFA step and before writing the response.
+                if !auth_method.is_empty()
+                    && let Err(error) = crate::auth_origins::track_auth_alert(
+                        &app,
+                        &collection,
+                        &record_id,
+                        &client_ip,
+                        &user_agent,
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "failed to track auth origin");
+                }
+
+                let meta = (!meta.is_null()).then_some(meta);
+                Ok(auth_response_with_meta(
+                    &app,
+                    &collection,
+                    &record_id,
+                    record,
+                    token,
+                    expand.as_deref(),
+                    meta,
+                )
+                .await)
+            })
+        },
+    )
+    .await
+}
+
+/// Builds PocketBase's `{token, record}` auth response body.
+///
+/// Shared by the `OnRecordAuthRequest` chain default and the callers that
+/// already fired that hook (`AuthResponseContext::auth_hook_fired`).
+async fn auth_response(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    record: Map<String, Value>,
+    token: String,
+    expand: Option<&str>,
+) -> Response {
+    auth_response_with_meta(app, collection, record_id, record, token, expand, None).await
+}
+
+/// Builds `{token, record}` plus the optional `meta` member.
+///
+/// PocketBase's response struct tags `meta` as `omitempty`, so a `None` meta is
+/// absent from the body while a supplied value is returned verbatim. The record
+/// keeps the owner visibility rules and the `expand` pass of the built-in auth
+/// responses.
+async fn auth_response_with_meta(
+    app: &App,
+    collection: &Collection,
+    record_id: &str,
+    mut record: Map<String, Value>,
+    token: String,
+    expand: Option<&str>,
+    meta: Option<Value>,
+) -> Response {
     if let Some(expand) = expand {
         // Go's `recordAuthResponse` expands with the just-authenticated record
         // as `requestInfo.Auth`, so the target view rules see that user.
@@ -555,11 +1203,13 @@ pub(crate) async fn record_response(
         collection.name == "_superusers",
     );
 
-    Ok(Json(json!({
-        "token": token,
-        "record": Value::Object(record),
-    }))
-    .into_response())
+    let mut body = Map::new();
+    body.insert("token".to_owned(), Value::String(token));
+    body.insert("record".to_owned(), Value::Object(record));
+    if let Some(meta) = meta {
+        body.insert("meta".to_owned(), meta);
+    }
+    Json(Value::Object(body)).into_response()
 }
 
 pub(crate) fn auth_collection(app: &App, name: &str) -> Option<Arc<Collection>> {

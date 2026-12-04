@@ -7,11 +7,14 @@ use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use ferrobase_core::{App, Settings};
+use ferrobase_core::{App, Settings, SettingsListRequestEvent, SettingsUpdateRequestEvent};
 use serde_json::{Value, json};
 
 use crate::auth::require_superuser;
+use crate::collections::{finish_response_chain, trigger_response_chain};
 use crate::error::ApiError;
+use crate::record_hooks::short_circuit;
+use crate::{record_hooks, records};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -26,20 +29,58 @@ pub(crate) async fn dispatch(State(app): State<Arc<App>>, request: Request) -> R
 }
 
 async fn get(State(app): State<Arc<App>>, request: Request) -> Response {
-    if let Err(error) = require_superuser(&request) {
-        return error.into_response();
+    let auth = match require_superuser(&request) {
+        Ok(auth) => auth.clone(),
+        Err(error) => return error.into_response(),
+    };
+
+    let hook = &app.hooks().on_settings_list_request;
+    if hook.is_empty() {
+        return Json(redacted(app.settings().as_ref())).into_response();
     }
 
-    Json(redacted(&app.settings())).into_response()
+    // PocketBase clones the settings before the hook and serializes the clone,
+    // so a handler that replaces the snapshot changes the response. The
+    // serialization is the chain's terminal handler: a handler that never
+    // calls `next()` gets PocketBase's empty `200 OK`.
+    let request_info = records::RequestInfo::from_http(&request, records::REQUEST_CONTEXT_DEFAULT);
+    let mut event = SettingsListRequestEvent::new(
+        app.settings(),
+        record_hooks::actor_from_auth(Some(&auth)),
+        record_hooks::request_context(Some(&auth), Some(&request_info)),
+    )
+    .with_request(request_info.hook_request.clone());
+    event.app = app.handle();
+    let result = trigger_response_chain(hook, &mut event, move |event| {
+        Box::pin(async move {
+            if let Some(response) = short_circuit(&mut event.outcome()) {
+                return response;
+            }
+            // Read the snapshot at `next()` time, so a handler that replaced it
+            // before calling `next()` changes the response.
+            Json(redacted(event.settings.as_ref())).into_response()
+        })
+    })
+    .await;
+    finish_response_chain(&mut event, result, "settings list")
 }
 
 /// PocketBase's `BindBody` failure message (`settingsSet`).
 const LOAD_ERROR: &str = "An error occurred while loading the submitted data.";
 
 async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
-    if let Err(error) = require_superuser(&request) {
-        return error.into_response();
-    }
+    let auth = match require_superuser(&request) {
+        Ok(auth) => auth.clone(),
+        Err(error) => return error.into_response(),
+    };
+    // Capture the request metadata before the body is consumed, and only when
+    // the hook is bound (the unbound path keeps its exact current behaviour).
+    let hook_bound = !app.hooks().on_settings_update_request.is_empty();
+    let mut request_info = hook_bound
+        .then(|| records::RequestInfo::from_http(&request, records::REQUEST_CONTEXT_DEFAULT));
+    // PocketBase handlers can `BindBody` on `e.Request`; Ferrobase snapshots the
+    // request before the body is consumed and attaches the bytes below.
+    let mut hook_request = hook_bound.then(|| crate::request_context::from_request(&request, None));
 
     // Go checks `Request.ContentLength == 0` *before* looking at the content
     // type, so an empty body is a successful no-op even for `text/plain`.
@@ -53,6 +94,7 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
         Ok(body) => body,
         Err(_) => return ApiError::bad_request(LOAD_ERROR).into_response(),
     };
+    hook_request = hook_request.map(|context| context.with_body(body.to_vec()));
 
     let patch = if body.is_empty() {
         None
@@ -113,6 +155,12 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
         }
     };
 
+    if let Some(info) = request_info.as_mut()
+        && let Some(Value::Object(map)) = &patch
+    {
+        info.body = Some(map.clone());
+    }
+
     let mut base = match serde_json::to_value(app.settings().as_ref()) {
         Ok(value) => value,
         Err(_) => {
@@ -130,6 +178,47 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
         }
     };
 
+    // PocketBase's `OnSettingsUpdateRequest` runs after the patch was bound and
+    // merged into a full snapshot, and before `Settings.Validate`/`Save`; the
+    // snapshot a handler leaves in `event.new` is the one that is validated and
+    // stored. Validate/save/serialize is the chain's terminal handler, so a
+    // handler that never calls `next()` persists nothing and answers
+    // PocketBase's empty `200 OK`. A handler error aborts before anything is
+    // persisted.
+    let hook = &app.hooks().on_settings_update_request;
+    if hook.is_empty() {
+        return finish_settings_update(&app, settings).await;
+    }
+
+    let app_handle = Arc::clone(&app);
+    let mut event = SettingsUpdateRequestEvent::new(
+        app.settings(),
+        Arc::new(settings),
+        record_hooks::actor_from_auth(Some(&auth)),
+        record_hooks::request_context(Some(&auth), request_info.as_ref()),
+    )
+    .with_request(hook_request.map(Arc::new));
+    event.app = app.handle();
+    let result = trigger_response_chain(hook, &mut event, move |event| {
+        let app = Arc::clone(&app_handle);
+        Box::pin(async move {
+            if let Some(response) = short_circuit(&mut event.outcome()) {
+                return response;
+            }
+            // Read the snapshot at `next()` time, so a handler that replaced it
+            // before calling `next()` is the one validated and persisted.
+            let settings = (*event.new).clone();
+            finish_settings_update(&app, settings).await
+        })
+    })
+    .await;
+    finish_response_chain(&mut event, result, "settings update")
+}
+
+/// The default work of `PATCH /api/settings` (PocketBase's `settingsSet`
+/// `e.Next()` callback): validate the new snapshot, persist it and serialize
+/// the stored settings.
+async fn finish_settings_update(app: &App, settings: Settings) -> Response {
     // PocketBase's `Settings.Validate` runs inside `App.Save`; surface every
     // nested field error in `data` (`{"backups":{"s3":{"bucket":{...}}}}`).
     if let Err(invalid) = settings.validate() {
@@ -149,7 +238,7 @@ async fn patch(State(app): State<Arc<App>>, request: Request) -> Response {
             .into_response();
     }
 
-    Json(redacted(&app.settings())).into_response()
+    Json(redacted(app.settings().as_ref())).into_response()
 }
 
 /// The stable prefix of the recover value Go's panic middleware wraps in

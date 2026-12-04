@@ -1,0 +1,5 @@
+error: unknown `#[route]` argument `skip_activity_log`; expected module, name, or a method
+  --> tests/ui/route_unknown_argument.rs:13:62
+   |
+13 | #[ferrobase_hook_derive::route(module = "api", GET, "/list", skip_activity_log = true)]
+   |                                                              ^^^^^^^^^^^^^^^^^

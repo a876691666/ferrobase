@@ -28,10 +28,13 @@ declarative host `RouteSpec`, the API-level compile-time `RoutePlugin` trait
 (`routes()` + priority-ordered `on_serve()`, installed with
 `ServerBuilder::route_plugin`; core `Plugin` stays registration-only), the
 public
-record service/model, the
-record hooks wired from the shared pipeline for HTTP and `RecordService`, the
-request-level `OnRecord*Request` hooks on the HTTP path, the
-mailer/file/realtime/auto-backup hooks (ABI v3), the template-rendered mail
+record service/model, **all 88 PocketBase runtime hooks** (`HookKind` grew
+36 → 89 additively in ABI v3; 88 `AppHooks` slots + `OnServe`): the record
+pipeline including validate/execute/enrich/query, the five request-level record
+hooks, the full collection lifecycle (validate/execute/after-success/after-error)
+and the six collection request hooks, the twelve auth hooks, the five record
+mailer flows, settings list/update, the batch request, plus the generic
+mailer/file/realtime/auto-backup hooks, the template-rendered mail
 layout, HTML/JS/CSS contextual escaping (including CSS `url(...)`), startup
 migrations, delete/truncate
 semantics, the model hooks (`OnModel*`, covering records, collection

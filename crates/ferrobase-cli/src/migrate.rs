@@ -31,17 +31,37 @@
 //! while an empty answer/EOF cancels with PocketBase's exact wording. The other
 //! commands never prompt and are safe to use from scripts. `migrate` without
 //! an action behaves like `up`, matching PocketBase.
+//!
+//! # App-aware migrations
+//!
+//! PocketBase applies `core.AppMigrations` (migrations whose body receives
+//! `core.App`) **after** the SQL ones. Ferrobase does the same when the
+//! registry returned by [`crate::migrations::app_migrations`] is non-empty:
+//! `up`/`down` bootstrap a full [`ferrobase_core::App`] (so a step can use the
+//! collection/record API and `auxiliary.db`) and keep the SQL-only path (bare
+//! [`Database`], no settings decryption) when nothing app-aware is registered.
+//!
+//! # Automigrate
+//!
+//! [`Automigrate`] is Ferrobase's port of `plugins/migratecmd/automigrate.go`:
+//! bound to the collection create/update/delete request hooks, it writes one
+//! snapshot migration per change into `pb_migrations/` (in Ferrobase's compiled
+//! Rust form, because there is no JavaScript loader) and records it in
+//! `_migrations` so a replay does not run it twice.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
+use ferrobase_core::app::{AppMigrations, Collection};
+use ferrobase_core::{App, BoxHookFuture, ChainEvent, CollectionRequestEvent};
 use ferrobase_db::{Database, MigrationsRunner, POCKETBASE_SYSTEM_MIGRATIONS};
 
-use crate::migrations::system_migrations;
+use crate::migrations::{app_migrations, system_migrations};
 
 /// Directory name for generated migration stubs (PocketBase's default).
 pub const DEFAULT_MIGRATIONS_DIR: &str = "pb_migrations";
@@ -218,24 +238,74 @@ pub async fn run(
     // Every other action would apply (or revert) user JS migrations in Go.
     reject_user_js_migrations(&data_dir, migrations_dir.as_deref())?;
 
-    // Open the database directly instead of bootstrapping a full `App`:
-    // migrations are plain `fn(&Connection)` and `Database::open` already
-    // ensures the bootstrap schema (including `_migrations`). System
-    // collections are created too, so a fresh directory matches the state
-    // `serve` would produce. Settings are intentionally skipped: the current
-    // loader cannot decode the BLOB-encoded `_params.value` written by
-    // PocketBase v0.42, and migrations do not need settings. Skipping it also
-    // lets `history`/`down` inspect a real PocketBase data directory.
-    let db = Database::open(data_dir.join("data.db")).await?;
-    ferrobase_core::system::bootstrap(&db).await?;
-    let runner = system_migrations();
+    let sql_runner = system_migrations();
+    let app_registry = app_migrations();
+
+    // SQL-only deployments keep the lightweight path: open the database
+    // directly instead of bootstrapping a full `App`, because migrations are
+    // plain `fn(&Connection)` and `Database::open` already ensures the
+    // bootstrap schema (including `_migrations`). System collections are
+    // created too, so a fresh directory matches the state `serve` would
+    // produce. Settings are intentionally skipped: the current loader cannot
+    // decode the BLOB-encoded `_params.value` written by PocketBase v0.42, and
+    // migrations do not need settings. Skipping it also lets `history`/`down`
+    // inspect a real PocketBase data directory.
+    if app_registry.is_empty() {
+        let db = Database::open(data_dir.join("data.db")).await?;
+        ferrobase_core::system::bootstrap(&db).await?;
+        return match action {
+            MigrateAction::Up => up(&db, &sql_runner).await,
+            MigrateAction::Down(down) => down_action(&db, &sql_runner, down.steps).await,
+            MigrateAction::History => history(&db).await.map(|_| ()),
+            MigrateAction::Create(_) => unreachable!("handled above"),
+            MigrateAction::External(_) => unreachable!("handled above"),
+        };
+    }
+
+    // An app-aware migration receives the transaction-bound `App`, so the
+    // command needs a bootstrapped app (settings included). PocketBase's
+    // `migrate` command always runs inside a full app for the same reason.
+    let app = bootstrap_migration_app(&data_dir).await?;
     match action {
-        MigrateAction::Up => up(&db, &runner).await,
-        MigrateAction::Down(down) => down_action(&db, &runner, down.steps).await,
-        MigrateAction::History => history(&db).await.map(|_| ()),
+        MigrateAction::Up => {
+            // PocketBase registers its SQL system migrations and the
+            // app-aware ones in one list; Ferrobase keeps two registries and
+            // applies SQL first, then the app-aware steps.
+            up(app.db(), &sql_runner).await?;
+            up_app(&app, &app_registry).await
+        }
+        MigrateAction::Down(down) => {
+            // App-aware migrations were applied last, so they are reverted
+            // first; the remaining steps fall through to the SQL registry.
+            let reverted = down_app(&app, &app_registry, down.steps).await?;
+            let remaining = down.steps.saturating_sub(reverted.len());
+            if remaining == 0 {
+                Ok(())
+            } else {
+                down_action(app.db(), &sql_runner, remaining).await
+            }
+        }
+        MigrateAction::History => history(app.db()).await.map(|_| ()),
         MigrateAction::Create(_) => unreachable!("handled above"),
         MigrateAction::External(_) => unreachable!("handled above"),
     }
+}
+
+/// Bootstraps the app `migrate up|down` needs to run app-aware migrations.
+///
+/// The app is created with a throwaway listener address because migrations
+/// never bind a socket, and the returned handle carries the self handle so a
+/// migration that fires an event sees the same app.
+async fn bootstrap_migration_app(data_dir: &Path) -> anyhow::Result<Arc<App>> {
+    let addr = "127.0.0.1:0".parse().expect("valid loopback address");
+    let config = ferrobase_core::Config::new(data_dir, addr, false);
+    let mut app = App::new(config);
+    app.bootstrap()
+        .await
+        .context("bootstrap the app for app-aware migrations")?;
+    let app = Arc::new(app);
+    app.install_self_handle(&app);
+    Ok(app)
 }
 
 /// Runs `migrate down` with PocketBase's interactive confirmation semantics.
@@ -386,6 +456,37 @@ pub async fn down(db: &Database, runner: &MigrationsRunner, steps: usize) -> any
     Ok(())
 }
 
+/// Applies all pending app-aware migrations (PocketBase's `AppMigrations.Up`).
+///
+/// Prints one `Applied <file>` line per migration; the empty case is already
+/// reported by [`up`], which runs the SQL registry first.
+pub async fn up_app(app: &Arc<App>, registry: &AppMigrations) -> anyhow::Result<()> {
+    let applied = registry
+        .up(app)
+        .await
+        .context("apply app-aware migrations")?;
+    for file in applied {
+        println!("Applied {file}");
+    }
+    Ok(())
+}
+
+/// Reverts the last `steps` applied app-aware migrations and returns them.
+pub async fn down_app(
+    app: &Arc<App>,
+    registry: &AppMigrations,
+    steps: usize,
+) -> anyhow::Result<Vec<String>> {
+    let reverted = registry
+        .down(app, steps)
+        .await
+        .context("revert app-aware migrations")?;
+    for file in &reverted {
+        println!("Reverted {file}");
+    }
+    Ok(reverted)
+}
+
 /// Lists the applied migrations ordered by application time then file name.
 pub async fn history(db: &Database) -> anyhow::Result<Vec<AppliedMigration>> {
     let rows: Vec<AppliedMigration> = db
@@ -509,6 +610,390 @@ fn format_applied(value: i64) -> String {
         Some(time) => time.format("%Y-%m-%d %H:%M:%S%.3fZ").to_string(),
         None => value.to_string(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Automigrate (PocketBase's `plugins/migratecmd/automigrate.go`)
+// ---------------------------------------------------------------------------
+
+/// The collection lifecycle action an automigration snapshot covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomigrateAction {
+    /// The collection was created.
+    Create,
+    /// The collection was updated.
+    Update,
+    /// The collection was deleted.
+    Delete,
+}
+
+impl AutomigrateAction {
+    /// PocketBase's file-name action prefix (`automigrate.go:60-68`).
+    #[must_use]
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::Create => "created",
+            Self::Update => "updated",
+            Self::Delete => "deleted",
+        }
+    }
+}
+
+/// Generates one snapshot migration file per collection change.
+///
+/// Port of `plugins/migratecmd/automigrate.go`: bound to
+/// `OnCollectionCreate/Update/DeleteRequest` when PocketBase's
+/// `Config{Automigrate: true}` is set, it captures the collection **after** the
+/// change and writes `<unix>_<created|updated|deleted>_<name>.<lang>` plus the
+/// matching `_migrations` history row, so the change is a replayable migration
+/// instead of a schema edit that only lives in `data.db`.
+///
+/// Ferrobase has no JavaScript migration loader, so the snapshot is written in
+/// Ferrobase's compiled Rust form (the shape `migrate create` emits): the
+/// `_collections` JSON is embedded as a constant and the generated stub
+/// documents the `AppMigrations` registration whose body calls
+/// [`apply_automigration`]. `dry_run` performs the full computation and logs the
+/// would-be file, but writes neither the file nor the history row.
+#[derive(Debug, Clone)]
+pub struct Automigrate {
+    dir: PathBuf,
+    dry_run: bool,
+}
+
+impl Automigrate {
+    /// Creates the configuration for migrations under `dir` (PocketBase's
+    /// `--migrationsDir`, default `<dataDir>/../pb_migrations`).
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            dry_run: false,
+        }
+    }
+
+    /// Generates and logs the migration but persists nothing.
+    #[must_use]
+    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
+
+    /// The directory generated migrations are written to.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Whether files and history rows are skipped.
+    #[must_use]
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    /// Binds PocketBase's three collection change hooks.
+    ///
+    /// The hooks run *after* the default handler (`event.next()`), so the
+    /// snapshot is taken from the committed collection, exactly like Go's
+    /// post-`e.Next()` `FindCollectionByNameOrId`.
+    pub fn install(self, app: &mut App) {
+        let config = Arc::new(self);
+        for action in [
+            AutomigrateAction::Create,
+            AutomigrateAction::Update,
+            AutomigrateAction::Delete,
+        ] {
+            let handler = automigrate_handler(Arc::clone(&config), action);
+            let hooks = app.hooks_mut();
+            match action {
+                AutomigrateAction::Create => {
+                    hooks.on_collection_create_request.bind(handler);
+                }
+                AutomigrateAction::Update => {
+                    hooks.on_collection_update_request.bind(handler);
+                }
+                AutomigrateAction::Delete => {
+                    hooks.on_collection_delete_request.bind(handler);
+                }
+            }
+        }
+    }
+
+    /// Builds and (unless [`Automigrate::is_dry_run`]) persists the snapshot of
+    /// one collection change.
+    ///
+    /// `old` is the collection before the change and `new` the committed one,
+    /// mirroring the two `FindCollectionByNameOrId` calls in
+    /// `automigrateOnCollectionChange`. An update that changed nothing produces
+    /// no file (Go's `ErrEmptyTemplate`). A delete has no `new` value: the
+    /// snapshot records the state that was removed.
+    ///
+    /// Returns the written path, or `None` when there was nothing to record.
+    pub async fn record(
+        &self,
+        app: &App,
+        action: AutomigrateAction,
+        old: Option<&Collection>,
+        new: Option<&Collection>,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        if action == AutomigrateAction::Update && old == new {
+            return Ok(None);
+        }
+        let collection = match (action, new, old) {
+            (AutomigrateAction::Delete, _, Some(old)) => old,
+            (_, Some(new), _) => new,
+            (_, None, Some(old)) => old,
+            (_, None, None) => return Ok(None),
+        };
+
+        let file = format!(
+            "{}_{}_{}.rs",
+            unix_seconds()?,
+            action.prefix(),
+            normalize_collection_name(&collection.name)
+        );
+        // `collection` is the state the change produced (for a delete, the
+        // state it removed); `old` is what it replaced.
+        let previous = old.filter(|old| !std::ptr::eq(*old, collection));
+        let content = automigration_stub(&file, action, collection, previous)?;
+
+        if self.dry_run {
+            println!(
+                "Automigrate dry run: would write {} ({} bytes)",
+                self.dir.join(&file).display(),
+                content.len()
+            );
+            return Ok(None);
+        }
+
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("create migrations directory {}", self.dir.display()))?;
+        let path = self.dir.join(&file);
+        fs::write(&path, content)
+            .with_context(|| format!("write automigration {}", path.display()))?;
+
+        // PocketBase records the snapshot inside the same transaction as the
+        // collection change, so a later `migrate up` does not replay it.
+        app.db()
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO _migrations (file, applied) VALUES (?1, ?2)",
+                    rusqlite::params![file, unix_micros()],
+                )
+            })
+            .await
+            .with_context(|| format!("record automigration {file} in _migrations"))?;
+
+        Ok(Some(path))
+    }
+}
+
+/// Builds the hook body that turns one collection request into a snapshot.
+fn automigrate_handler(
+    config: Arc<Automigrate>,
+    action: AutomigrateAction,
+) -> impl Fn(&mut CollectionRequestEvent) -> BoxHookFuture<'_> + Send + Sync + 'static {
+    move |event| {
+        let config = Arc::clone(&config);
+        Box::pin(async move {
+            // PocketBase reads the old value before `e.Next()` (the create
+            // hook has no old value) and the committed one afterwards.
+            let old = event.collection.clone();
+            let key = old
+                .as_ref()
+                .map(|collection| collection.id.clone())
+                .filter(|id| !id.is_empty())
+                .or_else(|| old.as_ref().map(|collection| collection.name.clone()));
+
+            event.next().await?;
+
+            let Some(app) = event
+                .app
+                .as_ref()
+                .and_then(ferrobase_core::AppHandle::upgrade)
+            else {
+                return Ok(());
+            };
+            let new = match action {
+                AutomigrateAction::Delete => None,
+                _ => key
+                    .as_deref()
+                    .and_then(|key| app.collection(key))
+                    .map(|collection| (*collection).clone()),
+            };
+
+            config
+                .record(&app, action, old.as_ref(), new.as_ref())
+                .await
+                .map_err(|error| ferrobase_core::Error::Hook(error.to_string()))?;
+            Ok(())
+        })
+    }
+}
+
+/// Replays one generated automigration snapshot.
+///
+/// The generated stub calls this from its `up`/`down` body:
+///
+/// ```ignore
+/// fn up(app: Arc<App>) -> AppMigrationFuture {
+///     Box::pin(async move {
+///         crate::migrate::apply_automigration(&app, SNAPSHOT, ACTION).await.map(|_| ())
+///     })
+/// }
+/// ```
+///
+/// A create/update snapshot is decoded into a [`Collection`] and saved through
+/// the collection pipeline (PocketBase's generated JS `app.save(collection)`);
+/// a delete snapshot removes the collection when it exists. Returns the
+/// collection that was written, or `None` for a delete/no-op replay.
+//
+// The only callers are registered automigration stubs, so a checkout that has
+// not registered a generated snapshot yet has no caller in the binary.
+#[allow(dead_code)]
+pub async fn apply_automigration(
+    app: &Arc<App>,
+    snapshot: &str,
+    action: AutomigrateAction,
+) -> anyhow::Result<Option<Collection>> {
+    let value: serde_json::Value =
+        serde_json::from_str(snapshot).context("decode the automigration snapshot")?;
+    let mut collection: Collection =
+        serde_json::from_value(value).context("decode the snapshot into a collection")?;
+
+    if action == AutomigrateAction::Delete {
+        let existing = app
+            .collection(&collection.id)
+            .map(|stored| (*stored).clone())
+            .or_else(|| {
+                app.collection(&collection.name)
+                    .map(|stored| (*stored).clone())
+            });
+        if let Some(existing) = existing {
+            app.delete_collection(&existing)
+                .await
+                .context("delete the collection recorded by the snapshot")?;
+        }
+        return Ok(None);
+    }
+
+    let old = app
+        .collection(&collection.id)
+        .map(|stored| (*stored).clone());
+    app.save_collection(&mut collection, old.as_ref())
+        .await
+        .context("save the collection recorded by the snapshot")?;
+    Ok(Some(collection))
+}
+
+/// PocketBase's `normalizeCollectionName`: guards against a collection named
+/// `...test` producing a `_test.rs` file that cargo would treat as a test
+/// target.
+fn normalize_collection_name(name: &str) -> String {
+    if name.to_ascii_lowercase().ends_with("test") {
+        format!("{name}_")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Renders the Rust migration stub for one snapshot.
+///
+/// The file is a *replayable* migration, not just a comment dump: `SNAPSHOT`
+/// is the state the change produced, `PREVIOUS` the state it replaced (empty
+/// for a create), and the documented `up`/`down` bodies replay the action and
+/// its inverse through [`apply_automigration`].
+fn automigration_stub(
+    file: &str,
+    action: AutomigrateAction,
+    snapshot: &Collection,
+    previous: Option<&Collection>,
+) -> anyhow::Result<String> {
+    let snapshot_json = serde_json::to_string_pretty(&snapshot.to_db_value())
+        .context("encode the collection snapshot")?;
+    let previous_json = match previous {
+        Some(collection) => serde_json::to_string_pretty(&collection.to_db_value())
+            .context("encode the previous collection")?,
+        None => String::new(),
+    };
+    let (verb, variant, down_body) = match action {
+        AutomigrateAction::Create => (
+            "created",
+            "Create",
+            "crate::migrate::apply_automigration(&app, SNAPSHOT, AutomigrateAction::Delete)",
+        ),
+        AutomigrateAction::Update => (
+            "updated",
+            "Update",
+            "crate::migrate::apply_automigration(&app, PREVIOUS, AutomigrateAction::Update)",
+        ),
+        AutomigrateAction::Delete => (
+            "deleted",
+            "Delete",
+            "crate::migrate::apply_automigration(&app, SNAPSHOT, AutomigrateAction::Create)",
+        ),
+    };
+    let name = &snapshot.name;
+    // `r##` because the generated file embeds its JSON in `r#"..."#`.
+    Ok(format!(
+        r##"//! Ferrobase automigration `{file}`.
+//!
+//! Generated by `ferrobase serve --automigrate` when collection `{name}` was
+//! {verb} through the API. Ferrobase has no JavaScript migration loader, so the
+//! snapshot is Rust instead of PocketBase's `pb_migrations/*.js`: the
+//! `_collections` row is embedded below and replayed through the collection API.
+//!
+//! To apply it: move this file under `crates/ferrobase-cli/src/`, declare its
+//! module, and register it (keeping this exact `file` value) in
+//! `crate::migrations::app_migrations`:
+//!
+//! ```ignore
+//! registry.register(ferrobase_core::app::AppMigration {{
+//!     file: "{file}",
+//!     up: |app| {{
+//!         Box::pin(async move {{
+//!             apply_automigration(&app, SNAPSHOT, ACTION).await?;
+//!             Ok(())
+//!         }})
+//!     }},
+//!     down: |app| {{
+//!         Box::pin(async move {{
+//!             {down_body}.await?;
+//!             Ok(())
+//!         }})
+//!     }},
+//! }});
+//! ```
+
+use crate::migrate::{{AutomigrateAction, apply_automigration}};
+
+/// Collection name the snapshot describes.
+pub const COLLECTION: &str = "{name}";
+
+/// The change this snapshot replays.
+pub const ACTION: AutomigrateAction = AutomigrateAction::{variant};
+
+/// The `_collections` row captured after the change.
+pub const SNAPSHOT: &str = r#"{snapshot_json}"#;
+
+/// The `_collections` row the change replaced (empty for a create).
+pub const PREVIOUS: &str = r#"{previous_json}"#;
+"##
+    ))
+}
+
+/// Unix timestamp in seconds, the unit PocketBase uses in migration file names.
+fn unix_seconds() -> anyhow::Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?
+        .as_secs())
+}
+
+/// Unix timestamp in microseconds, the unit `_migrations.applied` stores.
+fn unix_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_micros()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -753,5 +1238,153 @@ mod tests {
         assert!(create_migration(&dir, "nested/evil").is_err());
         assert!(create_migration(&dir, "..").is_err());
         assert!(!dir.exists());
+    }
+
+    // ---------------------------------------------------------------
+    // Automigrate (PocketBase's `plugins/migratecmd/automigrate.go`)
+    // ---------------------------------------------------------------
+
+    /// Extracts the embedded `_collections` JSON from a generated stub, so the
+    /// test replays exactly what a user would register.
+    fn snapshot_from_stub(stub: &str) -> &str {
+        const MARKER: &str = "pub const SNAPSHOT: &str = r#\"";
+        let start = stub.find(MARKER).expect("snapshot constant") + MARKER.len();
+        let end = stub[start..].find("\"#;").expect("snapshot terminator") + start;
+        &stub[start..end]
+    }
+
+    #[tokio::test]
+    async fn automigrate_writes_a_replayable_snapshot_and_honours_dry_run() {
+        let dir = temp_dir("automigrate");
+        let migrations_dir = dir.join("pb_migrations");
+        let config =
+            ferrobase_core::Config::new(dir.clone(), "127.0.0.1:0".parse().expect("addr"), true);
+        let mut app = App::new(config);
+        app.bootstrap().await.expect("bootstrap");
+        let app = Arc::new(app);
+        app.install_self_handle(&app);
+
+        let mut collection = Collection::new_base("posts");
+        app.save_collection(&mut collection, None)
+            .await
+            .expect("create posts");
+
+        // A create writes `<unix>_created_posts.rs`, embeds the snapshot and
+        // records the history row so a replay does not apply it twice.
+        let automigrate = Automigrate::new(&migrations_dir);
+        let path = automigrate
+            .record(&app, AutomigrateAction::Create, None, Some(&collection))
+            .await
+            .expect("record create")
+            .expect("a create always produces a snapshot");
+        let file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("file name")
+            .to_owned();
+        assert!(file.ends_with("_created_posts.rs"), "{file}");
+        assert!(path.starts_with(&migrations_dir));
+
+        let stub = std::fs::read_to_string(&path).expect("read snapshot");
+        assert!(stub.contains("pub const COLLECTION: &str = \"posts\""));
+        assert!(stub.contains("AutomigrateAction::Create"));
+        assert!(stub.contains("apply_automigration"));
+        assert!(
+            stub.contains("\"name\": \"posts\""),
+            "the snapshot must carry the collection JSON"
+        );
+
+        let recorded: Vec<String> = app
+            .db()
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT file FROM _migrations WHERE file = ?1")?;
+                let rows = stmt.query_map([&file], |row| row.get(0))?;
+                rows.collect()
+            })
+            .await
+            .expect("read history");
+        assert_eq!(recorded, vec![file.clone()]);
+
+        // An update that changed nothing produces no file (Go's
+        // `ErrEmptyTemplate`).
+        assert!(
+            automigrate
+                .record(
+                    &app,
+                    AutomigrateAction::Update,
+                    Some(&collection),
+                    Some(&collection)
+                )
+                .await
+                .expect("record no-op update")
+                .is_none()
+        );
+
+        // `--automigrateDryRun` logs the would-be file but writes nothing.
+        let dry_run = Automigrate::new(&migrations_dir).with_dry_run(true);
+        assert!(dry_run.is_dry_run());
+        let mut pages = Collection::new_base("pages");
+        app.save_collection(&mut pages, None)
+            .await
+            .expect("create pages");
+        assert!(
+            dry_run
+                .record(&app, AutomigrateAction::Create, None, Some(&pages))
+                .await
+                .expect("dry run")
+                .is_none()
+        );
+        let generated: Vec<_> = std::fs::read_dir(&migrations_dir)
+            .expect("read migrations dir")
+            .collect();
+        assert_eq!(generated.len(), 1, "dry run must not write a second file");
+
+        // A delete records the state that was removed.
+        app.delete_collection(&collection)
+            .await
+            .expect("delete posts");
+        assert!(app.collection("posts").is_none());
+        let deleted = automigrate
+            .record(&app, AutomigrateAction::Delete, Some(&collection), None)
+            .await
+            .expect("record delete")
+            .expect("a delete always produces a snapshot");
+        assert!(
+            deleted
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("_deleted_posts.rs")),
+            "{deleted:?}"
+        );
+
+        // Replaying the create snapshot from the generated file recreates the
+        // collection, exactly like a registered migration would.
+        let replayed =
+            apply_automigration(&app, snapshot_from_stub(&stub), AutomigrateAction::Create)
+                .await
+                .expect("replay create snapshot")
+                .expect("the create snapshot returns the collection");
+        assert_eq!(replayed.name, "posts");
+        assert_eq!(replayed.id, collection.id);
+        assert!(app.collection("posts").is_some());
+
+        // Replaying the delete snapshot removes it again.
+        let deleted_stub = std::fs::read_to_string(&deleted).expect("read delete snapshot");
+        let replayed = apply_automigration(
+            &app,
+            snapshot_from_stub(&deleted_stub),
+            AutomigrateAction::Delete,
+        )
+        .await
+        .expect("replay delete snapshot");
+        assert!(replayed.is_none());
+        assert!(app.collection("posts").is_none());
+
+        // `normalize_collection_name` keeps a `...test` name from producing a
+        // cargo test target (`_test.rs`).
+        assert_eq!(normalize_collection_name("posts"), "posts");
+        assert_eq!(normalize_collection_name("contest"), "contest_");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

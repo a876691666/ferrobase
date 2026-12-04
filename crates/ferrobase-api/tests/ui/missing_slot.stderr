@@ -1,0 +1,7 @@
+error: `#[hook]` requires a slot, e.g. `RecordCreateSuccess`
+  --> tests/ui/missing_slot.rs:14:1
+   |
+14 | #[ferrobase_hook_derive::hook(module = "audit", default)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `ferrobase_hook_derive::hook` (in Nightly builds, run with -Z macro-backtrace for more info)

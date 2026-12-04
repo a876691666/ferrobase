@@ -89,6 +89,8 @@ use ferrobase_filter::{
     ResolvedField, Resolver, TimeMacro, parse, quote_identifier,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use crate::util::{format_datetime, parse_datetime};
 use crate::{Collection, Field, FieldType};
@@ -119,6 +121,78 @@ pub struct CompiledFilter {
     pub sql: String,
     /// Bound parameter values, in placeholder order.
     pub params: Vec<Value>,
+}
+
+/// One resolved field identifier plus the joins and bind parameters it needs.
+///
+/// This mirrors PocketBase's `search.ResolverResult`
+/// (`core/record_field_resolver.go:302`), with the relation joins lifted out of
+/// the resolver's internal accumulation so a handler can decide where to put
+/// them:
+///
+/// - [`ResolveResult::identifier`] is the SQL expression to paste into the
+///   caller's `WHERE` (`"posts_author"."name"`);
+/// - [`ResolveResult::joins`] maps every relation alias the identifier needs to
+///   its `ON` condition (`"posts_author" -> "posts_author"."id" =
+///   "posts"."author"`). A `BTreeMap` iterates the nested-path aliases in
+///   prefix order (`posts_author` before `posts_author_company`), which is also
+///   a valid `LEFT JOIN` order;
+/// - [`ResolveResult::params`] holds the `?` bindings needed, in the same
+///   order: the `ON` parameters of [`ResolveResult::joins`] (in map order)
+///   first, then the identifier's own parameters.
+///
+/// Joined-collection `listRule` constraints are not part of this shape, exactly
+/// like Go's `ResolverResult`: PocketBase applies them through
+/// `RecordFieldResolver.UpdateQuery`, and Ferrobase applies them inside its
+/// correlated renderer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveResult {
+    /// SQL identifier for the resolved field.
+    pub identifier: String,
+    /// Bound values for the `?` placeholders in `identifier` and the join
+    /// `ON` conditions, in that placeholder order.
+    pub params: Vec<Value>,
+    /// Relation join alias -> `ON` condition for every join the identifier
+    /// requires.
+    pub joins: BTreeMap<String, String>,
+}
+
+impl ResolveResult {
+    /// Projects a renderer-shaped [`ResolvedField`] onto PocketBase's resolver
+    /// result shape.
+    fn from_field(field: &ResolvedField) -> Self {
+        let mut joins = BTreeMap::new();
+        // Parameters of each join `ON`, keyed by alias so they follow the map's
+        // iteration order in `params`.
+        let mut join_params: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        if let Some(path) = field.relation_path() {
+            for join in &path.joins {
+                joins.insert(join.alias.clone(), join.on.clone());
+                if !join.params.is_empty() {
+                    join_params.insert(join.alias.clone(), join.params.clone());
+                }
+            }
+        }
+        // Resolver-registered joins (PocketBase's `search.Join`) carry an
+        // optional `ON` and no parameters; include them when present.
+        for join in field.joins() {
+            if let Some(on) = join.on.clone() {
+                joins.entry(join.alias.clone()).or_insert(on);
+            }
+        }
+        let mut params = Vec::new();
+        for alias in joins.keys() {
+            if let Some(values) = join_params.get(alias) {
+                params.extend(values.iter().cloned());
+            }
+        }
+        params.extend(field.params().iter().cloned());
+        Self {
+            identifier: field.sql().to_owned(),
+            params,
+            joins,
+        }
+    }
 }
 
 /// A resolved client `?sort=` field.
@@ -1134,6 +1208,214 @@ impl<'a> RecordFilterResolver<'a> {
     }
 }
 
+/// An **owned** [`Resolver`] with exactly the behaviour of
+/// [`RecordFilterResolver`].
+///
+/// The borrowed resolver cannot leave the scope that owns its collections, so a
+/// hook event that wants to expose a resolver to handlers (and outlive the
+/// endpoint's parse step) needs a value that holds the schema itself. This type
+/// keeps the same collection, auth and request context behind [`Arc`] handles
+/// and delegates every resolution to a short-lived borrowed resolver built from
+/// that data, so the two forms cannot drift: `resolve`/`resolve_macro` produce
+/// byte-identical [`ResolvedField`] SQL and parameters.
+///
+/// [`RecordFilterResolver::new`] keeps its borrowed signature; the endpoint and
+/// [`FilterCompiler`] are unaffected by this type.
+#[derive(Debug, Clone)]
+pub struct OwnedRecordFilterResolver {
+    collections: Arc<Vec<Collection>>,
+    base: Arc<Collection>,
+    /// SQL alias of the base collection when resolving a joined collection's
+    /// `listRule` (Go's `baseCollectionAlias`).
+    base_alias: Option<String>,
+    auth: Option<FilterAuth>,
+    now: String,
+    context: String,
+    method: Option<String>,
+    headers: std::collections::BTreeMap<String, String>,
+    query: std::collections::BTreeMap<String, String>,
+    body: Option<serde_json::Map<String, Value>>,
+    allow_hidden_fields: bool,
+    /// Handler-registered column expressions (PocketBase's
+    /// `RecordFieldResolver.RegisterField`), shared by clones.
+    fields: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+impl OwnedRecordFilterResolver {
+    /// Creates an owned resolver for `collection` with access to every
+    /// `collection` definition.
+    ///
+    /// This mirrors [`RecordFilterResolver::new`] plus
+    /// [`RecordFilterResolver::with_auth`]: the remaining request context
+    /// defaults to the same values and can be overridden with the `with_*`
+    /// builders.
+    #[must_use]
+    pub fn owned(
+        collection: Arc<Collection>,
+        collections: Arc<Vec<Collection>>,
+        auth: Option<FilterAuth>,
+    ) -> Self {
+        Self {
+            collections,
+            base: collection,
+            base_alias: None,
+            auth,
+            now: crate::now_timestamp(),
+            context: "default".to_owned(),
+            method: None,
+            headers: std::collections::BTreeMap::new(),
+            query: std::collections::BTreeMap::new(),
+            body: None,
+            allow_hidden_fields: true,
+            fields: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    /// Supplies the authenticated record for `@request.auth.*` macros.
+    #[must_use]
+    pub fn with_auth(mut self, auth: Option<FilterAuth>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// Overrides the UTC instant used by every time macro.
+    #[must_use]
+    pub fn with_now(mut self, now: impl Into<String>) -> Self {
+        self.now = now.into();
+        self
+    }
+
+    /// Overrides `@request.context`.
+    #[must_use]
+    pub fn with_context(mut self, context: impl Into<String>) -> Self {
+        self.context = context.into();
+        self
+    }
+
+    /// Binds mock request macro values.
+    #[must_use]
+    pub fn with_request(
+        mut self,
+        method: Option<String>,
+        headers: std::collections::BTreeMap<String, String>,
+        query: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        self.method = method;
+        self.headers = headers;
+        self.query = query;
+        self
+    }
+
+    /// Binds the submitted `@request.body.*` values.
+    #[must_use]
+    pub fn with_body(mut self, body: serde_json::Map<String, Value>) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    /// Enables or disables references to hidden fields.
+    #[must_use]
+    pub fn with_allow_hidden_fields(mut self, allow: bool) -> Self {
+        self.allow_hidden_fields = allow;
+        self
+    }
+
+    /// Registers a handler-provided column expression under `name`
+    /// (PocketBase's `RecordFieldResolver.RegisterField`, exposed as `Field`).
+    ///
+    /// A later [`OwnedRecordFilterResolver::resolve`] of the same name returns
+    /// `sql` verbatim as the identifier before the collection schema is
+    /// consulted, so a handler can filter on a computed/derived column the
+    /// collection does not declare (for example `field("rank", "1 + 1")`).
+    /// Registering the same name twice replaces the previous expression.
+    ///
+    /// The registry is shared with every clone of this resolver (and with the
+    /// event that owns it), because PocketBase's resolver is a single object for
+    /// the whole request.
+    pub fn field(&self, name: impl Into<String>, sql: impl Into<String>) {
+        self.fields
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.into(), sql.into());
+    }
+
+    /// Resolves `path` to PocketBase's resolver result: a SQL identifier, the
+    /// relation joins it requires and the bound parameters.
+    ///
+    /// This is the PocketBase-named accessor (`e.Resolver().Resolve(...)`); it
+    /// projects the joins into [`ResolveResult::joins`], while the
+    /// renderer-shaped alias [`OwnedRecordFilterResolver::resolve_field`]
+    /// returns the same resolution as a [`ResolvedField`]. Dotted relation paths
+    /// (`author.name`, `author.company.name`), JSON/geoPoint sub-paths and
+    /// registered [`OwnedRecordFilterResolver::field`] columns are all
+    /// supported; an unknown field reports
+    /// [`FilterError::UnresolvedIdentifier`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::UnresolvedIdentifier`] for unknown fields,
+    /// [`FilterError::NonFilterableField`]/[`FilterError::NonFilterableCollection`]
+    /// when hidden-field filtering is disabled, and
+    /// [`FilterError::Unsupported`] for paths deeper than
+    /// [`MAX_NESTED_RELATIONS`].
+    pub fn resolve(&self, path: &str) -> Result<ResolveResult, FilterError> {
+        self.resolve_field(path)
+            .map(|field| ResolveResult::from_field(&field))
+    }
+
+    /// Resolves `path` to the renderer-shaped [`ResolvedField`].
+    ///
+    /// This is the alias of [`Resolver::resolve`] kept for existing callers:
+    /// the trait method needs `&mut self`, while a handler that only holds the
+    /// event's `&OwnedRecordFilterResolver` can call this directly. Passing the
+    /// returned field to the filter renderer produces the same SQL as resolving
+    /// through the trait, and registered [`OwnedRecordFilterResolver::field`]
+    /// columns win over the schema.
+    ///
+    /// # Errors
+    ///
+    /// See [`OwnedRecordFilterResolver::resolve`].
+    pub fn resolve_field(&self, path: &str) -> Result<ResolvedField, FilterError> {
+        if let Some(sql) = self
+            .fields
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .cloned()
+        {
+            return Ok(ResolvedField::expression(sql));
+        }
+        self.borrowed().resolve(path)
+    }
+
+    /// Builds the borrowed resolver this owned value delegates to.
+    fn borrowed(&self) -> RecordFilterResolver<'_> {
+        RecordFilterResolver {
+            collections: self.collections.as_slice(),
+            base: self.base.as_ref(),
+            base_alias: self.base_alias.clone(),
+            auth: self.auth.clone(),
+            now: self.now.clone(),
+            context: self.context.clone(),
+            method: self.method.clone(),
+            headers: self.headers.clone(),
+            query: self.query.clone(),
+            body: self.body.clone(),
+            allow_hidden_fields: self.allow_hidden_fields,
+        }
+    }
+}
+
+impl Resolver for OwnedRecordFilterResolver {
+    fn resolve(&mut self, identifier: &str) -> Result<ResolvedField, FilterError> {
+        self.resolve_field(identifier)
+    }
+
+    fn resolve_macro(&mut self, mac: &MacroRef) -> Result<ResolvedField, FilterError> {
+        self.borrowed().resolve_macro(mac)
+    }
+}
+
 impl Resolver for RecordFilterResolver<'_> {
     fn resolve(&mut self, identifier: &str) -> Result<ResolvedField, FilterError> {
         self.resolve_plain(identifier)
@@ -1395,4 +1677,194 @@ fn json_path(segments: &[&str]) -> Result<String, FilterError> {
         }
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic `@now` so time macros never differ between the two forms.
+    const NOW: &str = "2026-01-02 03:04:05.000Z";
+
+    /// `posts` (`title`, `author` relation) plus the auth collection the
+    /// `@request.auth.id` macro points at.
+    fn fixture() -> (Vec<Collection>, Collection, FilterAuth) {
+        let mut companies = Collection::new_base("companies");
+        companies.add_field(Field::text("name"));
+        companies.list_rule = Some(String::new());
+        companies.prepare_for_save();
+
+        let mut authors = Collection::new_base("authors");
+        authors.add_field(Field::text("name"));
+        authors.add_field(Field::relation("company", &companies.id, 1));
+        // A non-nil list rule so the joined collection passes the hidden-field
+        // (`allow_hidden_fields = false`) gate.
+        authors.list_rule = Some(String::new());
+        authors.prepare_for_save();
+
+        let mut posts = Collection::new_base("posts");
+        posts.add_field(Field::text("title"));
+        posts.add_field(Field::relation("author", &authors.id, 1));
+        posts.prepare_for_save();
+
+        let auth = FilterAuth {
+            collection_id: authors.id.clone(),
+            record_id: "au_alice".to_owned(),
+        };
+        (vec![companies, authors, posts.clone()], posts, auth)
+    }
+
+    #[test]
+    fn owned_and_borrowed_resolve_identically() {
+        let (collections, posts, auth) = fixture();
+        let mut borrowed = RecordFilterResolver::new(&collections, &posts)
+            .with_auth(Some(auth.clone()))
+            .with_now(NOW)
+            .with_allow_hidden_fields(false);
+        let mut owned = OwnedRecordFilterResolver::owned(
+            Arc::new(posts.clone()),
+            Arc::new(collections.clone()),
+            Some(auth),
+        )
+        .with_now(NOW)
+        .with_allow_hidden_fields(false);
+
+        for identifier in ["title", "author.name", "author.company.name"] {
+            let borrowed_field = borrowed.resolve(identifier).expect(identifier);
+            let owned_field = owned.resolve_field(identifier).expect(identifier);
+            assert_eq!(owned_field.sql(), borrowed_field.sql(), "{identifier}");
+            assert_eq!(
+                owned_field.params(),
+                borrowed_field.params(),
+                "{identifier}"
+            );
+            assert_eq!(owned_field, borrowed_field, "{identifier}");
+        }
+
+        let auth_id = MacroRef {
+            kind: MacroKind::Request {
+                root: "auth".to_owned(),
+                path: vec!["id".to_owned()],
+            },
+            modifier: None,
+            offset: 0,
+        };
+        assert_eq!(
+            owned.resolve_macro(&auth_id).unwrap(),
+            borrowed.resolve_macro(&auth_id).unwrap()
+        );
+
+        assert_eq!(
+            owned.resolve_field("missing_field").unwrap_err(),
+            borrowed.resolve("missing_field").unwrap_err()
+        );
+
+        // The whole renderer path (joins, params, guards) must agree as well.
+        let expression = "(title = 'hello' && author.name = 'Alice') || @request.auth.id = ''";
+        let owned_compiled = parse(expression).unwrap().compile(&mut owned).unwrap();
+        let borrowed_compiled = parse(expression).unwrap().compile(&mut borrowed).unwrap();
+        assert_eq!(owned_compiled, borrowed_compiled);
+    }
+
+    fn owned_fixture() -> OwnedRecordFilterResolver {
+        let (collections, posts, auth) = fixture();
+        OwnedRecordFilterResolver::owned(Arc::new(posts), Arc::new(collections), Some(auth))
+            .with_now(NOW)
+            .with_allow_hidden_fields(false)
+    }
+
+    #[test]
+    fn owned_resolve_reports_pocketbase_identifier_and_joins() {
+        let owned = owned_fixture();
+
+        // A one-hop relation path: the identifier is alias-qualified and the
+        // join list maps the alias to its ON condition.
+        let resolved = owned.resolve("author.name").expect("author.name");
+        assert_eq!(resolved.identifier, r#""posts_author"."name""#);
+        assert!(
+            resolved.params.is_empty(),
+            "a plain relation path binds no parameters: {:?}",
+            resolved.params
+        );
+        assert_eq!(
+            resolved.joins.len(),
+            1,
+            "author.name needs exactly one join: {:?}",
+            resolved.joins
+        );
+        assert_eq!(
+            resolved.joins.get("posts_author").map(String::as_str),
+            Some(r#""posts_author"."id" = "posts"."author""#)
+        );
+
+        // Two nested hops: both aliases are registered and the second ON
+        // references the first alias.
+        let nested = owned
+            .resolve("author.company.name")
+            .expect("author.company.name");
+        assert_eq!(nested.identifier, r#""posts_author_company"."name""#);
+        assert_eq!(
+            nested.joins.len(),
+            2,
+            "author.company.name needs two joins: {:?}",
+            nested.joins
+        );
+        assert!(nested.joins.contains_key("posts_author"));
+        assert_eq!(
+            nested.joins.get("posts_author_company").map(String::as_str),
+            Some(r#""posts_author_company"."id" = "posts_author"."company""#)
+        );
+
+        // A plain column keeps working and registers no join.
+        let plain = owned.resolve("title").expect("title");
+        assert_eq!(plain.identifier, r#""posts"."title""#);
+        assert!(plain.joins.is_empty());
+    }
+
+    #[test]
+    fn owned_resolve_rejects_unknown_fields() {
+        let owned = owned_fixture();
+        assert_eq!(
+            owned.resolve("missing_field").unwrap_err(),
+            FilterError::UnresolvedIdentifier {
+                identifier: "missing_field".to_owned(),
+                offset: 0,
+            }
+        );
+        assert_eq!(
+            owned.resolve("author.missing").unwrap_err(),
+            FilterError::UnresolvedIdentifier {
+                identifier: "missing".to_owned(),
+                offset: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn owned_registered_field_wins_over_the_schema() {
+        let mut owned = owned_fixture();
+        owned.field("score", "1 + 1");
+
+        // The PB-shaped accessor returns the registered expression verbatim.
+        let resolved = owned.resolve("score").expect("registered field");
+        assert_eq!(resolved.identifier, "1 + 1");
+        assert!(resolved.params.is_empty());
+        assert!(resolved.joins.is_empty());
+
+        // The renderer-shaped alias sees the same registration, so compiling a
+        // filter against it uses the handler-provided column.
+        assert_eq!(owned.resolve_field("score").unwrap().sql(), "1 + 1");
+        let compiled = parse("score = 2").unwrap().compile(&mut owned).unwrap();
+        assert!(compiled.sql.contains("1 + 1"), "{}", compiled.sql);
+        assert_eq!(compiled.params, vec![Value::from(2)]);
+
+        // Unrelated names still fail.
+        assert!(owned.resolve("score2").is_err());
+
+        // Re-registration replaces the expression, and clones share the
+        // registry (the event hands clones to handlers).
+        owned.field("score", "2 + 2");
+        assert_eq!(owned.resolve("score").unwrap().identifier, "2 + 2");
+        assert_eq!(owned.clone().resolve("score").unwrap().identifier, "2 + 2");
+    }
 }

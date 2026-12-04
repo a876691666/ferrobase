@@ -189,6 +189,29 @@ impl IntoResponse for ApiError {
     }
 }
 
+impl From<ApiError> for ferrobase_core::Error {
+    /// Lifts an HTTP API error into the hook/plugin error type.
+    ///
+    /// A hook handler returns [`ferrobase_core::Error`], but most helpers it
+    /// calls (the [`crate::record_service`] facade, record helpers) report the
+    /// exact PocketBase envelope as an [`ApiError`]. PocketBase's typed
+    /// `*ApiError` reaches the router unchanged, so this conversion keeps
+    /// `status`, `message` and `data` verbatim; the handler can then write
+    /// `helper(...).await?` instead of a hand-written
+    /// `.map_err(|error| Error::api(...))`.
+    ///
+    /// `raw_data` is not part of [`ferrobase_core::Error::Api`]: it only feeds
+    /// the request log's `details` attribute, which the API layer derives from
+    /// `data` when the typed error is rendered again.
+    fn from(error: ApiError) -> Self {
+        Self::Api {
+            status: error.status.as_u16(),
+            message: error.message,
+            data: error.data,
+        }
+    }
+}
+
 /// Flattens an API-error `data` tree into the shape Go writes to the request
 /// log's `details` attribute.
 ///
@@ -427,5 +450,29 @@ mod tests {
             log.details,
             json!({"passwordConfirm": "Values don't match."})
         );
+    }
+
+    #[test]
+    fn api_errors_lift_into_the_hook_error_verbatim() {
+        let api = ApiError::new(
+            StatusCode::FORBIDDEN,
+            "nope",
+            json!({"reason": "x", "field": "title"}),
+        );
+        let error = ferrobase_core::Error::from(api);
+        match error {
+            ferrobase_core::Error::Api {
+                status,
+                message,
+                data,
+            } => {
+                assert_eq!(status, 403);
+                // `ApiError::new` normalizes the message at construction time;
+                // the conversion must not touch it again.
+                assert_eq!(message, "Nope.");
+                assert_eq!(data, json!({"reason": "x", "field": "title"}));
+            }
+            other => panic!("expected an Error::Api, got {other:?}"),
+        }
     }
 }

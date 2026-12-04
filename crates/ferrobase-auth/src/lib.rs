@@ -57,6 +57,7 @@ pub mod mfa;
 pub mod oauth2;
 pub mod otp;
 pub mod password;
+pub mod providers;
 pub mod random;
 pub mod totp;
 

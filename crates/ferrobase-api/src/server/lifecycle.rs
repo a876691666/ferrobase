@@ -69,9 +69,36 @@ pub struct ServeEvent<'a> {
     pub installer: bool,
     /// Startup banner. Hooks may replace it; the default is empty.
     pub banner: &'a mut String,
+    /// Superuser UI extension names (PocketBase's `ServeEvent.UIExtensions`).
+    ///
+    /// This is the minimal, name-only surface: Ferrobase has no JS UI runtime,
+    /// so hooks can register/read extension identifiers for the host (for
+    /// example to render a menu) but the dashboard does not execute them.
+    /// Hooks can push names or replace the list; the builder keeps the final
+    /// value and exposes it through [`crate::server::ServerBuilder::ui_extension_names`]
+    /// on the build path.
+    pub ui_extensions: &'a mut Vec<String>,
+    /// Handle to the running app (PocketBase's `e.App`).
+    ///
+    /// `None` when no composition root installed the weak self handle yet;
+    /// [`crate::server::ServerBuilder::new`] installs it before any hook runs,
+    /// so an event fired by the builder normally carries `Some`. Handlers
+    /// upgrade it with [`ferrobase_core::AppHandle::upgrade`]; the field is
+    /// informational and never takes part in event comparisons.
+    pub app: Option<ferrobase_core::AppHandle>,
 }
 
 impl ServeEvent<'_> {
+    /// Handle to the running app, upgraded on demand (PocketBase's `e.App`).
+    ///
+    /// Returns `None` only when no composition root installed the weak self
+    /// handle; [`crate::server::ServerBuilder::new`] installs it before any hook
+    /// runs. Equivalent to `self.app.as_ref()?.upgrade()`.
+    #[must_use]
+    pub fn app(&self) -> Option<std::sync::Arc<ferrobase_core::App>> {
+        self.app.as_ref()?.upgrade()
+    }
+
     /// Actual local address of the bound listener.
     #[must_use]
     pub fn local_addr(&self) -> Option<SocketAddr> {
@@ -88,6 +115,18 @@ impl ServeEvent<'_> {
     #[must_use]
     pub fn tls(&self) -> Option<&ServeTls> {
         self.tls
+    }
+
+    /// Superuser UI extension names registered so far.
+    #[must_use]
+    pub fn ui_extensions(&self) -> &[String] {
+        self.ui_extensions
+    }
+
+    /// Appends one superuser UI extension name.
+    pub fn add_ui_extension(&mut self, name: impl Into<String>) -> &mut Self {
+        self.ui_extensions.push(name.into());
+        self
     }
 }
 
@@ -179,7 +218,7 @@ impl crate::server::ServerBuilder {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        super::reserve_builtin_routes(&mut self.routes);
+        self.prepare_routes();
 
         if let Err(error) = self.routes.validate() {
             Self::teardown(self.app.as_ref(), None).await;
@@ -211,7 +250,7 @@ impl crate::server::ServerBuilder {
 
         let app = Arc::clone(&self.app);
         let routes = std::mem::take(&mut self.routes);
-        let built = match crate::router::build_router(&app, Some(routes)) {
+        let (built, middlewares) = match crate::router::build_router(&app, Some(routes)) {
             Ok(router) => router,
             Err(error) => {
                 drop(listener);
@@ -219,7 +258,8 @@ impl crate::server::ServerBuilder {
                 return Err(ServeError::Build(error));
             }
         };
-        let (router, request_log) = crate::router::freeze_router(app, built, self.flush_interval);
+        let (router, request_log) =
+            crate::router::freeze_router(app, built, middlewares, self.flush_interval);
 
         let local_addr = match listener.local_addr() {
             Ok(addr) => addr,
@@ -283,7 +323,7 @@ impl crate::server::ServerBuilder {
         ),
         ServeError,
     > {
-        super::reserve_builtin_routes(&mut self.routes);
+        self.prepare_routes();
         if let Err(error) = self.routes.validate() {
             Self::teardown(self.app.as_ref(), None).await;
             return Err(ServeError::Build(error));
@@ -301,7 +341,7 @@ impl crate::server::ServerBuilder {
 
         let app = Arc::clone(&self.app);
         let routes = std::mem::take(&mut self.routes);
-        let built = match crate::router::build_router(&app, Some(routes)) {
+        let (built, middlewares) = match crate::router::build_router(&app, Some(routes)) {
             Ok(router) => router,
             Err(error) => {
                 drop(listener);
@@ -309,7 +349,8 @@ impl crate::server::ServerBuilder {
                 return Err(ServeError::Build(error));
             }
         };
-        let (router, request_log) = crate::router::freeze_router(app, built, self.flush_interval);
+        let (router, request_log) =
+            crate::router::freeze_router(app, built, middlewares, self.flush_interval);
 
         if let Err(error) = listener.local_addr() {
             drop(listener);
@@ -350,6 +391,7 @@ impl crate::server::ServerBuilder {
         // (including `prepare_with_listener`).
         hooks.sort_by_key(|hook| hook.priority);
         let mut banner = std::mem::take(&mut self.banner);
+        let mut ui_extensions = std::mem::take(&mut self.ui_extensions);
         for hook in hooks {
             let mut event = ServeEvent {
                 routes: &mut self.routes,
@@ -357,10 +399,16 @@ impl crate::server::ServerBuilder {
                 tls: self.tls.as_ref(),
                 installer: self.installer,
                 banner: &mut banner,
+                ui_extensions: &mut ui_extensions,
+                // `ServerBuilder::new` installed the weak self handle, so this
+                // is `Some` for every serve path; an app built without the
+                // builder keeps `None` instead of inventing a handle.
+                app: self.app.handle(),
             };
             (hook.hook)(&mut event).map_err(ServeError::OnServe)?;
         }
         self.banner = banner;
+        self.ui_extensions = ui_extensions;
         Ok(())
     }
 

@@ -94,8 +94,13 @@ struct Cli {
     )]
     query_timeout: i64,
 
-    /// Accepted for PocketBase compatibility. Ferrobase never generates
-    /// migrations from collection changes, so this flag has no effect.
+    /// Write a migration file whenever a collection is created, updated or
+    /// deleted (PocketBase's `plugins/migratecmd` automigrate).
+    ///
+    /// Enabled by default like PocketBase. The snapshots are written in
+    /// Ferrobase's compiled Rust migration form into `--migrationsDir`
+    /// (`<dataDir>/../pb_migrations` when unset) and recorded in `_migrations`,
+    /// so a replay through `migrate up` does not apply them twice.
     #[arg(
         long,
         global = true,
@@ -106,6 +111,19 @@ struct Cli {
         action = ArgAction::Set
     )]
     automigrate: bool,
+
+    /// Report the automigration that a collection change would write, without
+    /// writing the file or recording the `_migrations` row.
+    #[arg(
+        long = "automigrateDryRun",
+        global = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value_t = false,
+        action = ArgAction::Set
+    )]
+    automigrate_dry_run: bool,
 
     /// Directory to serve static files from (defaults to `pb_public` next to the
     /// executable, like PocketBase).
@@ -263,6 +281,7 @@ struct GlobalOptions {
     dev: bool,
     query_timeout: Duration,
     automigrate: bool,
+    automigrate_dry_run: bool,
     public_dir: Option<PathBuf>,
     index_fallback: bool,
     hooks_dir: Option<PathBuf>,
@@ -288,6 +307,7 @@ impl Cli {
                 Duration::from_secs(self.query_timeout.unsigned_abs())
             },
             automigrate: self.automigrate,
+            automigrate_dry_run: self.automigrate_dry_run,
             public_dir: self.public_dir.clone(),
             index_fallback: self.index_fallback,
             hooks_dir: self.hooks_dir.clone(),
@@ -492,10 +512,6 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
     migrate::reject_user_js_migrations(&config.data_dir, flags.migrations_dir.as_deref())?;
     init_tracing(flags.dev);
     warn_ignored_hooks(&flags);
-    tracing::debug!(
-        automigrate = flags.automigrate,
-        "Ferrobase does not generate migrations from collection changes"
-    );
 
     let http_addr = config.http_addr;
     let data_dir = config.data_dir.clone();
@@ -504,12 +520,44 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
         .transpose()?;
 
     let mut app = App::new(config);
+    // PocketBase's bundled `migratecmd` plugin binds the automigrate hooks to
+    // the collection create/update/delete request events before the server
+    // starts; Ferrobase mirrors that when `--automigrate` is on (default).
+    // `--automigrateDryRun` keeps the hooks computing the snapshot but writes
+    // neither the file nor the history row.
+    let automigrate_dir = flags
+        .migrations_dir
+        .clone()
+        .unwrap_or_else(|| migrate::default_migrations_dir(&data_dir));
+    let automigrate =
+        migrate::Automigrate::new(automigrate_dir).with_dry_run(flags.automigrate_dry_run);
+    if flags.automigrate {
+        tracing::debug!(
+            dir = %automigrate.dir().display(),
+            dry_run = automigrate.is_dry_run(),
+            "automigrate enabled for collection create/update/delete"
+        );
+        automigrate.install(&mut app);
+    } else {
+        tracing::debug!("automigrate disabled (--automigrate=false)");
+    }
+
     app.bootstrap().await?;
+    // The `Arc` is needed before the migration step: an app-aware migration
+    // receives the transaction-bound app (and its self handle) as `Arc<App>`,
+    // exactly like PocketBase handing `txApp` to `m.Register`'s closure.
+    let app = Arc::new(app);
+    app.install_self_handle(&app);
     // PocketBase applies the pending app migrations at the top of
     // `apis.Serve`, after bootstrap and before the router/listener. A failure
     // exits before the port is bound, so a half-migrated schema is never
     // served.
-    migrations_startup::apply_on_start(&app, &migrations::system_migrations()).await?;
+    migrations_startup::apply_on_start(
+        &app,
+        &migrations::system_migrations(),
+        &migrations::app_migrations(),
+    )
+    .await?;
     // PocketBase starts its cron ticker on `OnServe`; bootstrapping only
     // registers the default jobs.
     app.start_cron()?;
@@ -526,7 +574,6 @@ async fn serve(args: ServeArgs, flags: GlobalOptions) -> anyhow::Result<()> {
         }
     };
 
-    let app = Arc::new(app);
     // Automatic backups (`__pbAutoBackup__`) report through `on_backup_create`
     // exactly like manual `POST /api/backups` calls; the bridge needs the `Arc`
     // before it can spawn (it holds only a weak app reference). Start it before
@@ -1590,6 +1637,19 @@ mod tests {
 
         let (flags, _) = parse_serve(&["ferrobase", "serve", "--automigrate"]);
         assert!(flags.automigrate);
+    }
+
+    #[test]
+    fn automigrate_dry_run_is_a_global_bool_flag() {
+        // Dry run defaults to off and accepts the bare and `=false` forms.
+        let (flags, _) = parse_serve(&["ferrobase", "serve"]);
+        assert!(!flags.automigrate_dry_run);
+
+        let (flags, _) = parse_serve(&["ferrobase", "--automigrateDryRun", "serve"]);
+        assert!(flags.automigrate_dry_run);
+
+        let (flags, _) = parse_serve(&["ferrobase", "serve", "--automigrateDryRun=false"]);
+        assert!(!flags.automigrate_dry_run);
     }
 
     #[test]

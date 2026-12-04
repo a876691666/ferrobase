@@ -1,5 +1,9 @@
 //! API-level `RoutePlugin` integration: pre-bind routes and an `OnServe` hook.
 
+mod common;
+
+use common::unique_dir;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -8,17 +12,6 @@ use ferrobase_api::server::{RoutePlugin, RouteSpec, ServerBuilder};
 use ferrobase_core::{App, Config};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
-
-fn unique_dir(label: &str) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ferrobase-route-plugin-{label}-{}-{nanos}",
-        std::process::id()
-    ))
-}
 
 struct PingPlugin;
 

@@ -10,7 +10,7 @@
 //! 4. enforces the [`ClientSession`] idle/max-lifetime timers (ending the stream
 //!    when one fires);
 //! 5. awaits an optional [`MessageHook`] before framing each message, so an
-//!    async interceptor can rewrite or abort a frame without changing the
+//!    async interceptor can rewrite, skip or abort a frame without changing the
 //!    no-hook fast path;
 //! 6. unregisters and discards the client when the stream is dropped.
 //!
@@ -19,6 +19,9 @@
 //! - The stream ends (`None`) when the session expires, the client is discarded
 //!   (for example by an explicit [`crate::Broker::unregister`]), the receiver is
 //!   closed, or a [`MessageHook`] rejects a frame.
+//! - A [`MessageHook`] that resolves to `Ok(None)` drops that frame without
+//!   ending the stream and without resetting the idle timer (PocketBase's
+//!   handler returned without `e.Next()`, so `WriteSSE`/`Flush` never ran).
 //! - Dropping the stream (including dropping the [`axum::body::Body`] built by
 //!   [`RealtimeSse::into_body`]) removes the client from the broker.
 //! - Frames are byte-for-byte compatible with PocketBase's
@@ -81,13 +84,19 @@ pub fn sse_response_headers() -> HeaderMap {
 }
 
 /// A boxed future returned by a [`MessageHook`].
-pub type MessageHookFuture = Pin<Box<dyn Future<Output = Result<Message, String>> + Send>>;
+///
+/// `Ok(Some(message))` frames and writes the message, `Ok(None)` drops it
+/// without writing (PocketBase's handler returned without `e.Next()`, so the
+/// terminal `Message.WriteSSE` never ran) and `Err(_)` closes the connection
+/// without writing a frame.
+pub type MessageHookFuture = Pin<Box<dyn Future<Output = Result<Option<Message>, String>> + Send>>;
 
 /// Callback invoked for every outgoing SSE message before it is framed.
 ///
 /// The hook receives the owning client (for id/subscriptions) and the message
-/// that left the broker outbox. It returns the message to write, or an error to
-/// close the connection without writing a frame (PocketBase's
+/// that left the broker outbox. It returns [`Some`] message to write, [`None`]
+/// to skip the frame and keep the connection open, or an error to close the
+/// connection without writing a frame (PocketBase's
 /// `OnRealtimeMessageSend` abort semantics). The future is owned and does not
 /// borrow the stream, so the SSE adapter can drive it from `poll_next`.
 pub type MessageHook = Arc<dyn Fn(Arc<Client>, Message) -> MessageHookFuture + Send + Sync>;
@@ -169,11 +178,13 @@ impl RealtimeSse {
     /// Installs a callback that runs before every outgoing message is framed.
     ///
     /// Must be called before the stream is polled. The hook may rewrite the
-    /// message (PocketBase's mutable `RealtimeMessageEvent.Message`) or return
-    /// an error to close the connection without writing the frame. A hook is
-    /// only polled when a message is ready, so an installed hook adds no work to
-    /// an idle stream; with no hook installed [`RealtimeSse::poll_next`] keeps
-    /// the original byte-for-byte framing path.
+    /// message (PocketBase's mutable `RealtimeMessageEvent.Message`), skip the
+    /// frame with `Ok(None)` (PocketBase's handler returned without `e.Next()`,
+    /// so `Message.WriteSSE` never runs while the connection stays open) or
+    /// return an error to close the connection without writing the frame. A
+    /// hook is only polled when a message is ready, so an installed hook adds
+    /// no work to an idle stream; with no hook installed
+    /// [`RealtimeSse::poll_next`] keeps the original byte-for-byte framing path.
     #[must_use]
     pub fn with_message_hook(mut self, hook: MessageHook) -> Self {
         self.message_hook = Some(hook);
@@ -236,11 +247,20 @@ impl Stream for RealtimeSse {
             // order.
             if let Some(mut pending) = this.pending_hook.take() {
                 match pending.as_mut().poll(context) {
-                    Poll::Ready(Ok(message)) => {
+                    Poll::Ready(Ok(Some(message))) => {
                         this.session.touch();
                         let deadline = this.session.next_deadline();
                         this.sleep.as_mut().reset(deadline);
                         return Poll::Ready(Some(Ok(message.to_sse_bytes(this.client.id()))));
+                    }
+                    Poll::Ready(Ok(None)) => {
+                        // The hook skipped this frame (PocketBase's handler
+                        // returned without `e.Next()`, so `Message.WriteSSE`
+                        // never ran). The connection stays open and the idle
+                        // timer is not reset: Go only touches it after a
+                        // successful write + flush. Keep polling so the next
+                        // dequeued message is handled in this same poll.
+                        continue;
                     }
                     Poll::Ready(Err(_)) => {
                         // PocketBase closes the connection without writing the
@@ -504,7 +524,7 @@ mod tests {
                     message.name.clone(),
                     String::from_utf8_lossy(&message.data).into_owned(),
                 ));
-                Ok(Message::new("hooked", "{}".to_owned().into_bytes()))
+                Ok(Some(Message::new("hooked", "{}".to_owned().into_bytes())))
             })
         });
 
@@ -531,6 +551,42 @@ mod tests {
         assert_eq!(seen[0].1, PB_CONNECT);
         assert_eq!(seen[1].1, "users/rec1");
         assert_eq!(seen[1].2, "original");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn message_hook_can_skip_a_frame_without_closing_the_stream() {
+        let broker = Arc::new(Broker::new());
+        let client = Client::new().shared();
+        client.subscribe(["users/rec1"]);
+
+        // Drop the PB_CONNECT frame, deliver the broadcast unchanged: the
+        // PocketBase shape of a handler that returns without `e.Next()` on the
+        // connect message and calls it for the next one.
+        let hook: MessageHook = Arc::new(|_, message| {
+            Box::pin(async move {
+                if message.name == PB_CONNECT {
+                    Ok(None)
+                } else {
+                    Ok(Some(message))
+                }
+            })
+        });
+        let mut stream = RealtimeSse::connect(Arc::clone(&broker), Arc::clone(&client))
+            .expect("stream")
+            .with_message_hook(hook);
+
+        broker.broadcast("users/rec1?", "original");
+        let frame = next_frame(&mut stream).await.expect("broadcast frame");
+        assert_eq!(
+            frame_text(&frame),
+            format!("id:{}\nevent:users/rec1\ndata:original\n\n", client.id()),
+            "the skipped PB_CONNECT frame must not be written, the next one must be"
+        );
+        assert_eq!(
+            broker.total_clients(),
+            1,
+            "skipping a frame must keep the connection open"
+        );
     }
 
     #[tokio::test(start_paused = true)]
