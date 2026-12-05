@@ -523,15 +523,20 @@ fn wait_for_http(port: u16, path: &str, child: &mut Child) -> Option<String> {
             panic!("server exited early: {status}");
         }
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            // Same reason as `bootstrap_cli`: a freshly bound server may reset
+            // the first connection while it finishes starting, and a probe must
+            // retry rather than panic.
             let request =
                 format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-            stream.write_all(request.as_bytes()).unwrap();
             let mut response = String::new();
-            stream.read_to_string(&mut response).unwrap();
-            return Some(response);
+            let served = stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .and_then(|()| stream.write_all(request.as_bytes()))
+                .and_then(|()| stream.read_to_string(&mut response))
+                .is_ok();
+            if served && !response.is_empty() {
+                return Some(response);
+            }
         }
         std::thread::sleep(Duration::from_millis(100));
     }

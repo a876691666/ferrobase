@@ -187,10 +187,22 @@
         if (!target.getClientRects().length) continue;
         if (target.getBoundingClientRect().top <= 96) nextId = target.id;
       }
+      // A short last section may never cross the offset line. At the bottom of
+      // the page the last entry is what the reader is looking at, so claim it.
+      if (
+        outlineTargets.length &&
+        window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2
+      ) {
+        nextId = outlineTargets[outlineTargets.length - 1].id;
+      }
       if (nextId === currentId) return;
       currentId = nextId;
+      // The desktop rail and the narrow-screen drawer render the same ids, so
+      // match by href, not by node identity — the last node for an id is the
+      // mobile copy and would leave the desktop rail unhighlighted.
       outlineLinks.forEach(function (link) {
-        link.classList.toggle("current", link === linkById[currentId]);
+        var id = (link.getAttribute("href") || "").replace(/^#/, "");
+        link.classList.toggle("current", id !== "" && id === currentId);
       });
     };
     var schedule = function () {

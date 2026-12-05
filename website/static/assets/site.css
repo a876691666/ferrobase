@@ -725,24 +725,38 @@ samp {
   flex: 1 0 auto;
 }
 
-/* Docs page: article column + optional right-hand outline rail. Without a rail
-   (fewer than four headings, so OutlineRail renders nothing) the article gets
-   the full width; `class:has-rail` switches the same grid to the 200px column.
-   The rail keeps a fixed 200px so the 1140px grid does not move, and
-   `minmax(0, 1fr)` lets wide code blocks scroll instead of widening the page.
-   Under 1080px it collapses to one column and OutlineRail swaps to its own
-   native <details>. */
+/* Docs page: a two-area grid — the head (h1 + lede/Quick Links) and the body —
+   plus an optional right-hand outline rail. Without a rail (fewer than four
+   headings, so OutlineRail renders nothing) everything is one column; with a
+   rail the grid becomes `head | rail` over `body | rail`, the rail spanning
+   both rows so its sticky nav has room to travel. `minmax(0, 1fr)` lets wide
+   code blocks scroll instead of widening the page. Under 1080px the rail moves
+   between the head and the body as OutlineRail's own native <details>. */
 .docs-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    "head"
+    "body";
   align-items: start;
 }
 .docs-grid.has-rail {
   grid-template-columns: minmax(0, 1fr) 200px;
-  gap: 40px;
+  grid-template-areas:
+    "head rail"
+    "body rail";
+  column-gap: 40px;
 }
-.docs-main {
+.docs-head {
+  grid-area: head;
   min-width: 0;
+}
+.docs-body {
+  grid-area: body;
+  min-width: 0;
+}
+.docs-grid > .page-outline {
+  grid-area: rail;
 }
 
 .page-sidebar {
@@ -1277,17 +1291,17 @@ kbd {
   .page-content {
     padding-top: 30px;
   }
-  /* The rail is a column only on wide screens; below 1080px the article takes
-     the full width and OutlineRail renders its own mobile <details>. Ordering
-     it first keeps that drawer at the top of the page, as the spec asks, while
-     the desktop DOM stays article-then-rail. */
+  /* The rail is a column only on wide screens; below 1080px it becomes a row
+     between the title/lede and the body, and OutlineRail renders its own mobile
+     <details>. The named areas make that order explicit — no `order` override. */
   .docs-grid,
   .docs-grid.has-rail {
     grid-template-columns: minmax(0, 1fr);
-    gap: 0;
-  }
-  .docs-grid > .page-outline {
-    order: -1;
+    grid-template-areas:
+      "head"
+      "rail"
+      "body";
+    column-gap: 0;
   }
   .docs-footer {
     justify-content: stretch;

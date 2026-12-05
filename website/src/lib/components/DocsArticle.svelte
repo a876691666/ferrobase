@@ -30,26 +30,26 @@
 </svelte:head>
 
 <nav class="breadcrumbs" aria-label="Breadcrumb"><span class="breadcrumb-item">{pageData.breadcrumb}</span></nav>
-<div class="docs-grid" class:has-rail={outline.length > 0}>
-  <div class="docs-main">
-    <article class="content">
-      {@html parts.head}
-      {#each blocks as block}
-        {#if block.kind === 'drawer'}
-          <details class="drawer" data-anchor={block.id}>
-            <summary class="drawer-summary">
-              {@html block.headingHtml}
-              {#each block.methods as method}
-                <span class="drawer-method">{method}</span>
-              {/each}
-            </summary>
-            <div class="drawer-body">{@html block.bodyHtml}</div>
-          </details>
-        {:else}
-          {@html block.html}
-        {/if}
-      {/each}
-    </article>
+<article class="content docs-grid" class:has-rail={outline.length > 0}>
+  <div class="docs-head">
+    {@html parts.head}
+  </div>
+  <div class="docs-body">
+    {#each blocks as block}
+      {#if block.kind === 'drawer'}
+        <details class="drawer" data-anchor={block.id}>
+          <summary class="drawer-summary">
+            {@html block.headingHtml}
+            {#each block.methods as method}
+              <span class="drawer-method">{method}</span>
+            {/each}
+          </summary>
+          <div class="drawer-body">{@html block.bodyHtml}</div>
+        </details>
+      {:else}
+        {@html block.html}
+      {/if}
+    {/each}
     {#if next}
       <div class="docs-footer">
         <a class="btn btn-outline btn-next" href="{base}/docs/{next.slug}/">
@@ -59,4 +59,4 @@
     {/if}
   </div>
   <OutlineRail {outline} />
-</div>
+</article>

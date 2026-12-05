@@ -53,15 +53,19 @@ fn wait_for_health(port: u16, child: &mut Child) -> String {
             panic!("server exited early: {status}");
         }
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            // The port is bound before the router is wired, so the first
+            // connections can be accepted and reset (`ECONNRESET`). A readiness
+            // probe must read that as "not ready yet" and retry — unwrapping it
+            // turned a startup race into a red CI run.
             let request =
                 "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-            stream.write_all(request.as_bytes()).unwrap();
             let mut response = String::new();
-            stream.read_to_string(&mut response).unwrap();
-            if response.starts_with("HTTP/1.1 200") {
+            let served = stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .and_then(|()| stream.write_all(request.as_bytes()))
+                .and_then(|()| stream.read_to_string(&mut response))
+                .is_ok();
+            if served && response.starts_with("HTTP/1.1 200") {
                 return response;
             }
         }

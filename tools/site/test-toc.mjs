@@ -626,6 +626,23 @@ test('the component renders the split head, then drawer blocks, using the shared
   assert.ok(!source.includes('page-toc'), 'the inline TOC card is gone');
 });
 
+test('the head and the body are separate grid items, head before body', () => {
+  const source = fs.readFileSync(COMPONENT, 'utf8');
+  const headItem = source.indexOf('<div class="docs-head">');
+  const headHtml = source.indexOf('{@html parts.head}');
+  const bodyItem = source.indexOf('<div class="docs-body">');
+  const blocks = source.indexOf('{#each blocks as block}');
+  const footer = source.indexOf('<div class="docs-footer">');
+  const rail = source.indexOf('<OutlineRail {outline} />');
+  assert.ok(headItem >= 0, 'the h1 and its lede live in .docs-head');
+  assert.ok(headHtml > headItem, 'the split head is rendered inside .docs-head');
+  assert.ok(bodyItem > headHtml, '.docs-body opens after the head');
+  assert.ok(blocks > bodyItem, 'the drawer blocks are the body, not the head');
+  assert.ok(footer > blocks, 'the next-page footer stays in .docs-body');
+  assert.ok(rail > footer, 'the rail is a sibling after the body item');
+  assert.match(source, /<article class="content docs-grid"/, 'the grid is the article itself');
+});
+
 test('a drawer is <details data-anchor> with the heading in the summary and the body after it', () => {
   const source = fs.readFileSync(COMPONENT, 'utf8');
   assert.match(source, /<details class="drawer" data-anchor=\{block\.id\}>/);
@@ -635,31 +652,42 @@ test('a drawer is <details data-anchor> with the heading in the summary and the 
   assert.match(source, /<span class="drawer-method">\{method\}<\/span>/);
   assert.match(source, /<div class="drawer-body">\{@html block\.bodyHtml\}<\/div>/);
   assert.match(source, /<OutlineRail \{outline\} \/>/, 'the rail is rendered in the right-hand column');
-  assert.match(source, /class="docs-grid"/, 'the article + rail grid wraps the page');
+  assert.match(source, /class="content docs-grid"/, 'the article + rail grid wraps the page');
 });
 
 const CSS = path.join(ROOT, 'website/static/assets/site.css');
 
-test('the docs grid only reserves the 200px rail when there is an outline', () => {
+test('the docs grid names head/rail/body areas in all three layouts', () => {
   const source = fs.readFileSync(COMPONENT, 'utf8');
   assert.match(source, /class:has-rail=\{outline\.length > 0\}/, 'the grid is told when a rail exists');
 
   const css = fs.readFileSync(CSS, 'utf8');
+
+  // Desktop without a rail: one column, head above body.
   const grid = /(?:^|\n)\.docs-grid \{([\s\S]*?)\}/.exec(css);
   assert.ok(grid, 'site.css must lay out .docs-grid');
   assert.match(grid[1], /grid-template-columns: minmax\(0, 1fr\);/, 'no rail: the article takes the full width');
+  assert.match(grid[1], /grid-template-areas:\s*"head"\s*"body";/, 'no rail: head above body');
   assert.doesNotMatch(grid[1], /200px/, 'an empty rail column is never reserved');
 
+  // Desktop with a rail: head/body left, rail spanning both rows on the right.
   const rail = /(?:^|\n)\.docs-grid\.has-rail \{([\s\S]*?)\}/.exec(css);
   assert.ok(rail, 'site.css must lay out .docs-grid.has-rail');
   assert.match(rail[1], /grid-template-columns: minmax\(0, 1fr\) 200px/, 'with a rail: article + 200px');
-  assert.match(rail[1], /gap: 40px/, 'the rail gutter only exists alongside the rail');
+  assert.match(rail[1], /grid-template-areas:\s*"head rail"\s*"body rail";/, 'with a rail: it spans head and body');
+  assert.match(rail[1], /column-gap: 40px/, 'the rail gutter only exists alongside the rail');
 
-  assert.match(css, /(?:^|\n)\.docs-main \{[\s\S]*?min-width: 0/, 'the article column may shrink');
+  // The named areas are wired to the three items.
+  assert.match(css, /(?:^|\n)\.docs-head \{\s*grid-area: head;/, '.docs-head owns the head area');
+  assert.match(css, /(?:^|\n)\.docs-body \{\s*grid-area: body;/, '.docs-body owns the body area');
+  assert.match(css, /\.docs-grid > \.page-outline \{\s*grid-area: rail;/, 'OutlineRail owns the rail area');
+
+  // Narrow: a single column whose row order is head, rail, body.
   const narrow = /@media \(max-width: 1080px\) \{([\s\S]*?)\n\}/.exec(css);
   assert.ok(narrow, 'a 1080px breakpoint exists');
   assert.match(narrow[1], /\.docs-grid\.has-rail \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\);/, 'the rail folds under the article even with has-rail');
-  assert.match(narrow[1], /\.docs-grid > \.page-outline \{\s*order: -1;/, 'the mobile outline drawer sits at the top');
+  assert.match(narrow[1], /grid-template-areas:\s*"head"\s*"rail"\s*"body";/, 'narrow order is head -> rail -> body');
+  assert.doesNotMatch(css, /order: -1/, 'the order hack is gone; the areas carry the order');
 });
 
 test('drawer styles use the site tokens and cover focus and reduced motion', () => {
