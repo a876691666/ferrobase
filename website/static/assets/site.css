@@ -725,16 +725,21 @@ samp {
   flex: 1 0 auto;
 }
 
-/* Docs page: article column + right-hand outline rail. The rail keeps a fixed
-   200px so the 1140px grid does not move; the article takes what is left and
+/* Docs page: article column + optional right-hand outline rail. Without a rail
+   (fewer than four headings, so OutlineRail renders nothing) the article gets
+   the full width; `class:has-rail` switches the same grid to the 200px column.
+   The rail keeps a fixed 200px so the 1140px grid does not move, and
    `minmax(0, 1fr)` lets wide code blocks scroll instead of widening the page.
    Under 1080px it collapses to one column and OutlineRail swaps to its own
    native <details>. */
 .docs-grid {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+.docs-grid.has-rail {
   grid-template-columns: minmax(0, 1fr) 200px;
   gap: 40px;
-  align-items: start;
 }
 .docs-main {
   min-width: 0;
@@ -1276,7 +1281,8 @@ kbd {
      the full width and OutlineRail renders its own mobile <details>. Ordering
      it first keeps that drawer at the top of the page, as the spec asks, while
      the desktop DOM stays article-then-rail. */
-  .docs-grid {
+  .docs-grid,
+  .docs-grid.has-rail {
     grid-template-columns: minmax(0, 1fr);
     gap: 0;
   }

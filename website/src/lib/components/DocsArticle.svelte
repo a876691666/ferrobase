@@ -30,7 +30,7 @@
 </svelte:head>
 
 <nav class="breadcrumbs" aria-label="Breadcrumb"><span class="breadcrumb-item">{pageData.breadcrumb}</span></nav>
-<div class="docs-grid">
+<div class="docs-grid" class:has-rail={outline.length > 0}>
   <div class="docs-main">
     <article class="content">
       {@html parts.head}

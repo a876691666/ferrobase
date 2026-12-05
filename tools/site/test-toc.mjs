@@ -640,15 +640,25 @@ test('a drawer is <details data-anchor> with the heading in the summary and the 
 
 const CSS = path.join(ROOT, 'website/static/assets/site.css');
 
-test('the docs grid is article + a 200px rail, single column under 1080px', () => {
+test('the docs grid only reserves the 200px rail when there is an outline', () => {
+  const source = fs.readFileSync(COMPONENT, 'utf8');
+  assert.match(source, /class:has-rail=\{outline\.length > 0\}/, 'the grid is told when a rail exists');
+
   const css = fs.readFileSync(CSS, 'utf8');
   const grid = /(?:^|\n)\.docs-grid \{([\s\S]*?)\}/.exec(css);
   assert.ok(grid, 'site.css must lay out .docs-grid');
-  assert.match(grid[1], /grid-template-columns: minmax\(0, 1fr\) 200px/, 'article flexes, rail is 200px');
+  assert.match(grid[1], /grid-template-columns: minmax\(0, 1fr\);/, 'no rail: the article takes the full width');
+  assert.doesNotMatch(grid[1], /200px/, 'an empty rail column is never reserved');
+
+  const rail = /(?:^|\n)\.docs-grid\.has-rail \{([\s\S]*?)\}/.exec(css);
+  assert.ok(rail, 'site.css must lay out .docs-grid.has-rail');
+  assert.match(rail[1], /grid-template-columns: minmax\(0, 1fr\) 200px/, 'with a rail: article + 200px');
+  assert.match(rail[1], /gap: 40px/, 'the rail gutter only exists alongside the rail');
+
   assert.match(css, /(?:^|\n)\.docs-main \{[\s\S]*?min-width: 0/, 'the article column may shrink');
   const narrow = /@media \(max-width: 1080px\) \{([\s\S]*?)\n\}/.exec(css);
   assert.ok(narrow, 'a 1080px breakpoint exists');
-  assert.match(narrow[1], /(?:^|\n)  \.docs-grid \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\);/, 'the rail folds under the article');
+  assert.match(narrow[1], /\.docs-grid\.has-rail \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\);/, 'the rail folds under the article even with has-rail');
   assert.match(narrow[1], /\.docs-grid > \.page-outline \{\s*order: -1;/, 'the mobile outline drawer sits at the top');
 });
 

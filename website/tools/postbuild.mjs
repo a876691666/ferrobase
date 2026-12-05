@@ -15,7 +15,18 @@ if (fs.existsSync(notFound)) {
   fs.writeFileSync(path.join(build, '404.html'), html);
 }
 // `csr = false` prerenders everything and the pages do not reference the
-// SvelteKit client runtime, so drop the unused immutable chunks.
-fs.rmSync(path.join(build, '_app'), { recursive: true, force: true });
+// SvelteKit client *runtime*, so drop the unused immutable chunks. A component
+// `<style>` block (OutlineRail) still emits one hashed CSS file under
+// `_app/immutable/assets/` and the prerendered HTML links it, so that one
+// directory has to survive — deleting the whole `_app` breaks every docs page
+// with a dangling `<link rel="stylesheet">`. `check-links.mjs` reads the
+// difference: it fails the build when a linked asset is missing.
+const immutable = path.join(build, '_app', 'immutable');
+if (fs.existsSync(immutable)) {
+  for (const entry of fs.readdirSync(immutable)) {
+    if (entry === 'assets') continue;
+    fs.rmSync(path.join(immutable, entry), { recursive: true, force: true });
+  }
+}
 
 console.log('postbuild: 404.html written');

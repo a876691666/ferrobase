@@ -79,7 +79,18 @@ jobs:
       # limits and dead pages.
       - run: npm run site:test
       - run: npm run site:lint
-      - run: npm run build --prefix website
+      - name: Build the static site
+        run: |
+          set -o pipefail
+          npm run build --prefix website 2>&1 | tee /tmp/site-build.log
+      # Same reason as the test job: the log needs a login, the annotation does
+      # not. A red build must arrive with the error that caused it.
+      - name: Surface the build failure
+        if: failure()
+        run: |
+          tail -25 /tmp/site-build.log 2>/dev/null | while IFS= read -r line; do
+            echo "::error title=site build::$line"
+          done
 
   clippy:
     name: clippy
