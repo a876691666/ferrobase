@@ -1,9 +1,19 @@
 <h1>Working with relations</h1>
 <p class="lede">A relation field stores record ids from another collection. The
 ids are validated on write, can be expanded or filtered through, can be mutated
-in place, and can cascade on delete. The reverse direction is queryable too,
-without storing a back-reference.</p>
+in place, and can cascade on delete.</p>
+<p>The reverse direction is queryable too, without storing a back-reference.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#declare">Declare a relation</a> &mdash; the shortest path: one
+  field definition.</li>
+  <li><a href="#expand">Expand related records</a> &mdash; inline the targets in
+  one request.</li>
+</ul>
+
 <h2 id="declare">Declaring a relation</h2>
+<p>Add a field of type <code>relation</code> and point it at the target
+collection:</p>
 <pre><code>{
   &quot;name&quot;: &quot;author&quot;,
   &quot;type&quot;: &quot;relation&quot;,
@@ -14,25 +24,29 @@ without storing a back-reference.</p>
   &quot;required&quot;: true
 }</code></pre>
 <p><code>collectionId</code> is the target collection's id, not its name, and
-the field keeps no copy of the name. <code>maxSelect: 1</code> stores a single
-id as a string; a higher value stores an array of ids. The value is normalized
-on every write: empty ids are dropped, duplicates are removed, and a
-single-value field keeps one id.</p>
+the field keeps no copy of the name.</p>
+<p><code>maxSelect: 1</code> stores a single id as a string; a higher value
+stores an array of ids.</p>
+<p>The value is normalized on every write: empty ids are dropped, duplicates are
+removed, and a single-value field keeps one id.</p>
 <p>Validation happens in two stages. The schema check rejects a missing target
 (<code>validation_field_relation_missing_collection</code>), an empty
 <code>collectionId</code>, <code>minSelect</code> without
 <code>maxSelect</code>, and a base collection that points at a view
-(<code>validation_relation_field_non_view_base_collection</code> — only views
-may reference views). The record check then enforces
-<code>validation_required</code>, <code>validation_not_enough_values</code>
-(<code>minSelect</code>), <code>validation_too_many_values</code>
-(<code>maxSelect</code>) and <code>validation_missing_rel_records</code> when an
-id does not exist in the target table.</p>
+(<code>validation_relation_field_non_view_base_collection</code> &mdash; only views
+may reference views).</p>
+<p>The record check then enforces <code>validation_required</code>,
+<code>validation_not_enough_values</code> (<code>minSelect</code>),
+<code>validation_too_many_values</code> (<code>maxSelect</code>) and
+<code>validation_missing_rel_records</code> when an id does not exist in the
+target table.</p>
 <p>Two constraints surprise people. The target cannot be changed on an existing
-field (<code>validation_field_relation_change</code>) — delete the field and add
-a new one instead. And the existence check does not consult the target's rules:
-a relation may point at a record the caller cannot read; such a record is simply
-omitted when expanded.</p>
+field (<code>validation_field_relation_change</code>) &mdash; delete the field and
+add a new one instead.</p>
+<p>And the existence check does not consult the target's rules: a relation may
+point at a record the caller cannot read; such a record is simply omitted when
+expanded.</p>
+
 <h2 id="expand">Expand</h2>
 <p>Ask the API to inline related records with <code>?expand=</code>:</p>
 <pre><code>GET /api/collections/posts/records?expand=author,comments_via_post.user
@@ -70,11 +84,13 @@ omitted when expanded.</p>
 </ul>
 <p>Expand is a read convenience, not a join: every requested path adds batched
 lookups against the target collection, and the payload grows with everything
-that resolves. Ask only for the paths the view renders, and combine
-<code>expand</code> with <code>fields</code> when the related records are large.
-A path that names a non-relation field, or an id that no longer resolves,
-produces no entry at all — the request still succeeds, so a stale client does
+that resolves.</p>
+<p>Ask only for the paths the view renders, and combine <code>expand</code> with
+<code>fields</code> when the related records are large.</p>
+<p>A path that names a non-relation field, or an id that no longer resolves,
+produces no entry at all &mdash; the request still succeeds, so a stale client does
 not break on a schema change.</p>
+
 <h2 id="filters">Filtering through relations</h2>
 <p>Dot paths traverse a relation, and a multi-value relation compares against
 every related value unless the operator starts with <code>?</code>:</p>
@@ -84,35 +100,39 @@ reviewers.name != &quot;Ada&quot;          # every reviewer must differ
 comments_via_post.text ~ &quot;hello&quot;  # back relation
 @collection.post_tags.post = id &amp;&amp; @collection.post_tags.tag = &quot;tag1&quot;</code></pre>
 <p>A forward or back-relation path is joined as a subquery, so it composes with
-paging, sorting and the collection's own rule. <code>?=</code>, <code>?!=</code>,
-<code>?&gt;</code>, <code>?&gt;=</code>, <code>?&lt;</code>, <code>?&lt;=</code>,
-<code>?~</code> and <code>?!~</code> are the any-of operators; the plain forms
-require all related values to match. <code>:each</code> and
-<code>:length</code> refine the comparison, and <code>:lower</code> lowercases
-both sides.</p>
+paging, sorting and the collection's own rule.</p>
+<p><code>?=</code>, <code>?!=</code>, <code>?&gt;</code>, <code>?&gt;=</code>,
+<code>?&lt;</code>, <code>?&lt;=</code>, <code>?~</code> and <code>?!~</code> are
+the any-of operators; the plain forms require all related values to match.</p>
+<p><code>:each</code> and <code>:length</code> refine the comparison, and
+<code>:lower</code> lowercases both sides.</p>
 <p><code>@collection.&lt;name&gt;[:alias].&lt;path&gt;</code> is an uncorrelated
 join: it does not have to be reachable from the current record, which is what
-makes pivot-table queries possible. It is superuser-only in client requests — a
-non-superuser <code>?filter=</code> or <code>?sort=</code> containing
-<code>@collection.</code> or <code>@request.</code> is rejected with
-<code>403 Only superusers can filter by @collection.</code>, matching PocketBase
-— while inside a collection rule the macro is unrestricted. Relation traversal
-has its own gate: a non-superuser filter that joins a collection with a
-<code>null</code> <code>listRule</code> fails with the generic client-filter
-<code>400</code>, because the join would otherwise bypass that collection's
-restriction.</p>
-<p>Sorting through a relation works the same way (<code>sort=-author.name</code>).
-A multi-relation sort can move a record between page boundaries when the
-underlying order is ambiguous, so append <code>id</code> to <code>sort</code>
-for stable pagination. Filtering on an auth relation's <code>email</code> also
-requires <code>emailVisibility = true</code> for non-superusers.</p>
+makes pivot-table queries possible.</p>
+<p>It is superuser-only in client requests: a non-superuser <code>?filter=</code>
+or <code>?sort=</code> containing <code>@collection.</code> or
+<code>@request.</code> is rejected with
+<code>403 Only superusers can filter by @collection.</code>, matching PocketBase.
+Inside a collection rule the macro is unrestricted.</p>
+<p>Relation traversal has its own gate: a non-superuser filter that joins a
+collection with a <code>null</code> <code>listRule</code> fails with the generic
+client-filter <code>400</code>, because the join would otherwise bypass that
+collection's restriction.</p>
+<p>Sorting through a relation works the same way
+(<code>sort=-author.name</code>). A multi-relation sort can move a record between
+page boundaries when the underlying order is ambiguous, so append
+<code>id</code> to <code>sort</code> for stable pagination.</p>
+<p>Filtering on an auth relation's <code>email</code> also requires
+<code>emailVisibility = true</code> for non-superusers.</p>
 <p>Filtering by the id itself is a plain comparison
-(<code>author = &quot;user1&quot;</code>, <code>tags ?= &quot;tag1&quot;</code>).
-An empty relation is stored as <code>&quot;&quot;</code> or <code>[]</code>, so
+(<code>author = &quot;user1&quot;</code>, <code>tags ?= &quot;tag1&quot;</code>).</p>
+<p>An empty relation is stored as <code>&quot;&quot;</code> or <code>[]</code>, so
 <code>author = &quot;&quot;</code> finds records with no author and
-<code>author != &quot;&quot;</code> finds the rest. Note that a plain
-<code>!=</code> against a real id also matches records whose relation is empty,
-because a missing join is compared as an empty value rather than as an error.</p>
+<code>author != &quot;&quot;</code> finds the rest.</p>
+<p>Note that a plain <code>!=</code> against a real id also matches records whose
+relation is empty, because a missing join is compared as an empty value rather
+than as an error.</p>
+
 <h2 id="mutations">Relation mutations</h2>
 <p>Instead of read-modify-write, the record endpoints accept modifier keys that
 apply to the stored value:</p>
@@ -124,17 +144,20 @@ apply to the stored value:</p>
 curl -X PATCH ... -F &#x27;tags+=[&quot;tag2&quot;,&quot;tag3&quot;]&#x27;</code></pre>
 <p>Modifiers resolve against the current record inside the same transaction,
 deduplicate, and then the field is normalized as usual, so the result is
-identical to sending the full list. They apply to relation, select and file
-fields; number fields instead use <code>field+</code>/<code>field-</code> for
-arithmetic, and the plain field name always replaces the whole value.</p>
+identical to sending the full list.</p>
+<p>They apply to relation, select and file fields; number fields instead use
+<code>field+</code>/<code>field-</code> for arithmetic, and the plain field name
+always replaces the whole value.</p>
 <p>Validation runs after the modifier is applied, so a <code>tags+</code> that
 would exceed <code>maxSelect</code> fails with the same
 <code>validation_too_many_values</code> error a full replace would produce, and
-removing a missing id is a no-op rather than an error. Batch requests accept the
-modifier keys too, so one transaction can append to several records.</p>
+removing a missing id is a no-op rather than an error.</p>
+<p>Batch requests accept the modifier keys too, so one transaction can append to
+several records.</p>
+
 <h2 id="cascade">Cascade delete</h2>
 <p>With <code>cascadeDelete: true</code> on a relation field, deleting a
-referenced record also deletes the records that point at it — but only those
+referenced record also deletes the records that point at it &mdash; but only those
 left with no other reference after the deleted id is removed. The rules:</p>
 <ul>
   <li>The whole cascade runs in the delete transaction, so a failure anywhere
@@ -145,7 +168,7 @@ left with no other reference after the deleted id is removed. The rules:</p>
   <li>If that field is <code>required</code> and no reference remains, the whole
       delete fails with PocketBase's
       <code>Failed to delete record. Make sure that the record is not part of a
-      required relation reference.</code> — and nothing is deleted.</li>
+      required relation reference.</code> &mdash; and nothing is deleted.</li>
   <li>Recursion is bounded by deleting the parent first: an
       <code>A &lt;-&gt; B</code> cycle cannot loop forever.</li>
   <li>Files of the deleted records are removed after the transaction commits,
@@ -153,25 +176,29 @@ left with no other reference after the deleted id is removed. The rules:</p>
 </ul>
 <p>The cascade is per relation field and per record, not per collection: two
 fields pointing at the same collection are evaluated independently, and a
-<code>cascadeDelete</code> change only affects future deletes. Unset references
-are saved with their <code>onUpdate</code> autodate fields refreshed, and
-dependent rows are processed in bounded batches, so a large dependent set cannot
-exceed SQLite's parameter limit or build one oversized statement.</p>
+<code>cascadeDelete</code> change only affects future deletes.</p>
+<p>Unset references are saved with their <code>onUpdate</code> autodate fields
+refreshed, and dependent rows are processed in bounded batches, so a large
+dependent set cannot exceed SQLite's parameter limit or build one oversized
+statement.</p>
+
 <h2 id="back-relations">Back relations</h2>
 <p>There is no stored reverse field, so nothing needs to be kept in sync when a
 record is written. Instead the API resolves two read-only forms at query time:</p>
 <div class="table-wrap"><table><thead><tr><th>Use</th><th>Syntax</th></tr></thead><tbody><tr><td>Filter</td><td><code>comments_via_post.text ~ &quot;hello&quot;</code></td></tr><tr><td>Expand</td><td><code>?expand=comments_via_post.user</code></td></tr></tbody></table></div>
 <p>The name is <code>&lt;referencing collection&gt;_via_&lt;relation field&gt;</code>,
-which is why <code>_via_</code> is forbidden in collection and field names. The
-prefix is the collection's name, not its id, so renaming the referencing
-collection changes every back-relation path that points at it. Expansion checks
-each target's <code>viewRule</code> like a forward relation and accepts nested
-paths (<code>comments_via_post.user.name</code>); the filter form is a join, so
-it is subject to the same <code>listRule</code> gate as any other relation path.
-When neither fits — for instance when you need a rule to depend on a fixed
-subset — add an explicit relation field on the other collection and maintain it
-yourself; it then behaves like any other relation, including expansion and
+which is why <code>_via_</code> is forbidden in collection and field names.</p>
+<p>The prefix is the collection's name, not its id, so renaming the referencing
+collection changes every back-relation path that points at it.</p>
+<p>Expansion checks each target's <code>viewRule</code> like a forward relation
+and accepts nested paths (<code>comments_via_post.user.name</code>); the filter
+form is a join, so it is subject to the same <code>listRule</code> gate as any
+other relation path.</p>
+<p>When neither fits &mdash; for instance when you need a rule to depend on a fixed
+subset &mdash; add an explicit relation field on the other collection and maintain
+it yourself. It then behaves like any other relation, including expansion and
 cascade.</p>
+
 <h2 id="examples">Examples</h2>
 <pre><code># Create the field on an existing collection
 curl -s -X PATCH http://127.0.0.1:8090/api/collections/posts \
@@ -195,6 +222,6 @@ curl -s --get http://127.0.0.1:8090/api/collections/posts/records \
   --data-urlencode &#x27;filter=author.name = &quot;Ada&quot;&#x27; --data-urlencode &#x27;expand=author&#x27;
 curl -s &#x27;http://127.0.0.1:8090/api/collections/posts/records?expand=comments_via_post.user&amp;perPage=5&#x27;</code></pre>
 <p>One last consistency note: a relation stores ids, so renaming or editing the
-target record is invisible to the referencing row — but deleting it is not, and
-that is exactly what <code>cascadeDelete</code> and the required-reference check
-govern.</p>
+target record is invisible to the referencing row &mdash; but deleting it is not,
+and that is exactly what <code>cascadeDelete</code> and the required-reference
+check govern.</p>

@@ -1,16 +1,15 @@
 <h1>Rust Templates</h1>
-<p class="lede">The <code>ferrobase-template</code> crate is a standalone
-<code>text/template</code>-style engine with an HTML contextual-escaping mode.
-The server uses it to render the fixed auth-mail layout; applications can use it
-directly for their own strings.</p>
-
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Two rendering paths.</strong> The per-collection subject/body is literal placeholder substitution (<code>{APP_NAME}</code>, <code>{TOKEN}</code>, …) and is never parsed. The fixed layout around it is a template program whose body is inserted as raw HTML. <code>TemplateKind::Html</code> plans escaping once at load time; there is no render-time state machine.</p></div></div>
+<p class="lede"><code>ferrobase-template</code> is a standalone <code>text/template</code>-style engine with an HTML contextual-escaping mode.</p>
+<p>Use it to render your own strings, or to see how the server renders the fixed auth-mail layout.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#engine">Render your first template</a> &mdash; a registry, a string, one value.</li>
+  <li><a href="#html-autoescaping">HTML autoescaping</a> &mdash; which contexts are tracked.</li>
+  <li><a href="#mail">Mail layout</a> &mdash; the one built-in template.</li>
+</ul>
 
 <h2 id="engine">The engine</h2>
-<p><code>ferrobase-template</code> does not depend on <code>ferrobase-core</code>
-and keeps no global state: an application owns a <code>TemplateRegistry</code>,
-registers functions in a <code>FuncMap</code>, loads reusable renderers and
-renders them with a <code>Value</code>.</p>
+<p><code>ferrobase-template</code> does not depend on <code>ferrobase-core</code> and keeps no global state: an application owns a <code>TemplateRegistry</code>, registers functions in a <code>FuncMap</code>, loads reusable renderers and renders them with a <code>Value</code>.</p>
 <pre><code>use ferrobase_template::{TemplateRegistry, Value};
 
 let mut registry = TemplateRegistry::new();
@@ -32,36 +31,9 @@ assert_eq!(renderer.render(&amp;data).unwrap(), &quot;Hello Ada!&quot;);</code><
   <li>deferred parse errors on the renderer, cached renderers, and parse/render/output size limits.</li>
 </ul>
 
-<h3 id="html-autoescaping">HTML contextual autoescaping</h3>
-<p>For <code>TemplateKind::Html</code>, escaping is planned once when the template
-is loaded, not tracked while it renders. After parsing (and after multi-file
-assembly, so cross-file <code>{{template}}</code> calls are visible),
-<code>TemplateRegistry</code> rewrites literal text and annotates every action
-with the escaper chain for the context it appears in — text, tag, quoted or
-unquoted attribute value, comment, a raw <code>&lt;script&gt;</code> or
-<code>&lt;style&gt;</code> body, CSS <code>url(...)</code>, and the JavaScript
-lexical state inside script/event contexts. The load never fails: a context
-error is stored as a deferred <code>TemplateError::Escape</code> and surfaces
-from <code>render</code>. Rendering then executes the rewritten tree and applies
-the recorded chain instead of always HTML-escaping:</p>
-
-<table>
-<thead><tr><th>Context</th><th>Escaping</th></tr></thead>
-<tbody>
-<tr><td>HTML text and attribute values</td><td>The <code>html.EscapeString</code> set (<code>&amp;</code>, <code>&lt;</code>, <code>&gt;</code>, <code>&quot;</code>, <code>&#39;</code>); unquoted attribute values use no-space escaping, and quoted attribute values also emit <code>+</code> as <code>&amp;#43;</code></td></tr>
-<tr><td><code>on*</code> event attributes and <code>&lt;script&gt;</code> bodies</td><td>JavaScript-context escaping: value position is JSON-encoded (lists/maps become JSON), quoted strings, template literals (including <code>${...}</code>), <code>//</code> and <code>/* */</code> comments and <code>/.../</code> regexp literals are tracked; comments are neutralized so a value cannot close them</td></tr>
-<tr><td><code>&lt;style&gt;</code> bodies and <code>style</code> attributes</td><td>Quoted CSS strings are escaped (<code>\22</code>, <code>\27</code>, <code>\3c</code>, <code>\3e</code>, ...), so a value cannot close the string or start markup; bare CSS values are filtered after CSS-escape decoding, so token separators such as <code>red;}</code> and <code>expression(...)</code>/<code>-moz-binding</code> become <code>ZgotmplZ</code> while safe values pass through. This is a token-level filter, not a full CSS tokenizer</td></tr>
-<tr><td>CSS <code>url(...)</code> values</td><td>The value is split into URL parts: the scheme/authority/path part goes through the scheme allowlist and URL normalization, while the <code>?</code>/<code>#</code> parts use URL escaping; the literal <code>url(</code> is matched case-insensitively and the result is HTML-escaped</td></tr>
-<tr><td>URL attributes: <code>href</code>, <code>src</code>, <code>action</code>, <code>formaction</code>, <code>poster</code>, <code>cite</code>, <code>background</code>, <code>data</code>, <code>srcset</code></td><td>Scheme allowlist: relative values (<code>&quot;&quot;</code>, <code>/</code>, <code>./</code>, <code>../</code>, <code>#</code>, <code>?</code>) and <code>http</code>, <code>https</code>, <code>mailto</code>, <code>tel</code>, <code>ftp</code> are normalized (spaces/quotes/non-ASCII percent-encoded, existing <code>%XX</code> preserved, <code>&amp;</code> preserved then HTML-escaped; unquoted values are escaped once, not twice), with URL-part tracking so the <code>?</code>/<code>#</code> parts use URL escaping; any other scheme (including <code>javascript:</code>, <code>vbscript:</code>, <code>data:</code>) becomes exactly <code>#ZgotmplZ</code>; <code>srcset</code> is filtered candidate by candidate</td></tr>
-</tbody>
-</table>
-
-<p><code>Value::Html</code> (from <code>raw</code> or the <code>html</code>
-builtin) is trusted in text and RCDATA, so it is not tag-stripped there, but
-attributes tag-strip it and URL/JS contexts filter and JSON-escape it.
-<code>html</code> escapes once and returns <code>Value::Html(escaped)</code>.
-<code>TemplateKind::Text</code> interpolates verbatim.</p>
-
+<h2 id="html-autoescaping">HTML contextual autoescaping</h2>
+<p>For <code>TemplateKind::Html</code>, escaping is planned once when the template is loaded, not tracked while it renders; there is no render-time state machine.</p>
+<p>After parsing (and after multi-file assembly, so cross-file <code>{{template}}</code> calls are visible), <code>TemplateRegistry</code> rewrites literal text and annotates every action with the escaper chain for the context it appears in — text, tag, quoted or unquoted attribute value, comment, a raw <code>&lt;script&gt;</code> or <code>&lt;style&gt;</code> body, CSS <code>url(...)</code>, and the JavaScript lexical state inside script/event contexts.</p>
 <pre><code>use ferrobase_template::{TemplateKind, TemplateRegistry, Value};
 
 let registry = TemplateRegistry::new();
@@ -83,33 +55,31 @@ assert_eq!(
     renderer.render(&amp;data).unwrap(),
     &quot;&lt;a title=\&quot;&amp;lt;q&amp;gt;&amp;#34;&amp;amp;\&quot; href=\&quot;#ZgotmplZ\&quot;&gt;&amp;lt;q&amp;gt;&amp;#34;&amp;amp;&lt;/a&gt;&quot;,
 );</code></pre>
+<p>The load never fails: a context error is stored as a deferred <code>TemplateError::Escape</code> and surfaces from <code>render</code>. Rendering then executes the rewritten tree and applies the recorded chain instead of always HTML-escaping.</p>
 
-<p>Context errors are reported as a deferred <code>TemplateError::Escape</code>
-carrying an error code and the line of the node, instead of rendering a guess.
-The codes are <code>ErrAmbigContext</code>, <code>ErrBranchEnd</code>,
-<code>ErrEndContext</code>, <code>ErrPartialCharset</code> and
-<code>ErrPredefinedEscaper</code>. The approximations are narrower than a
-browser's parser: the regexp-vs-division test is a heuristic and comments are
-neutralized; <code>on*</code> character references are not decoded on every
-path; <code>srcset</code> is split on commas; there is no HTML5 tree
-construction; and <code>unescape_html</code> decodes numeric + XML named
-entities only. Use <code>js</code> and <code>urlquery</code> explicitly where
-you need more; <code>raw</code> is an explicit opt-out and must only wrap
-trusted markup.</p>
+<h3 id="escape-chains">Escaper chains by context</h3>
+<p>These are the chains a <code>TemplateKind::Html</code> render applies:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Context</th><th>Escaping</th></tr></thead>
+<tbody>
+<tr><td>HTML text and attribute values</td><td>The <code>html.EscapeString</code> set (<code>&amp;</code>, <code>&lt;</code>, <code>&gt;</code>, <code>&quot;</code>, <code>&#39;</code>); unquoted attribute values use no-space escaping, and quoted attribute values also emit <code>+</code> as <code>&amp;#43;</code></td></tr>
+<tr><td><code>on*</code> event attributes and <code>&lt;script&gt;</code> bodies</td><td>JavaScript-context escaping: value position is JSON-encoded (lists/maps become JSON), quoted strings, template literals (including <code>${...}</code>), <code>//</code> and <code>/* */</code> comments and <code>/.../</code> regexp literals are tracked; comments are neutralized so a value cannot close them</td></tr>
+<tr><td><code>&lt;style&gt;</code> bodies and <code>style</code> attributes</td><td>Quoted CSS strings are escaped (<code>\22</code>, <code>\27</code>, <code>\3c</code>, <code>\3e</code>, ...), so a value cannot close the string or start markup; bare CSS values are filtered after CSS-escape decoding, so token separators such as <code>red;}</code> and <code>expression(...)</code>/<code>-moz-binding</code> become <code>ZgotmplZ</code> while safe values pass through. This is a token-level filter, not a full CSS tokenizer</td></tr>
+<tr><td>CSS <code>url(...)</code> values</td><td>The value is split into URL parts: the scheme/authority/path part goes through the scheme allowlist and URL normalization, while the <code>?</code>/<code>#</code> parts use URL escaping; the literal <code>url(</code> is matched case-insensitively and the result is HTML-escaped</td></tr>
+<tr><td>URL attributes: <code>href</code>, <code>src</code>, <code>action</code>, <code>formaction</code>, <code>poster</code>, <code>cite</code>, <code>background</code>, <code>data</code>, <code>srcset</code></td><td>Scheme allowlist: relative values (<code>&quot;&quot;</code>, <code>/</code>, <code>./</code>, <code>../</code>, <code>#</code>, <code>?</code>) and <code>http</code>, <code>https</code>, <code>mailto</code>, <code>tel</code>, <code>ftp</code> are normalized (spaces/quotes/non-ASCII percent-encoded, existing <code>%XX</code> preserved, <code>&amp;</code> preserved then HTML-escaped; unquoted values are escaped once, not twice), with URL-part tracking so the <code>?</code>/<code>#</code> parts use URL escaping; any other scheme (including <code>javascript:</code>, <code>vbscript:</code>, <code>data:</code>) becomes exactly <code>#ZgotmplZ</code>; <code>srcset</code> is filtered candidate by candidate</td></tr>
+</tbody>
+</table></div>
 
-<h3 id="mail">Mail layout integration</h3>
-<p>The auth-mail path in <code>crates/ferrobase-api/src/mail_templates.rs</code>
-renders the fixed layout source with the template subset;
-<code>HTMLContent</code> is a raw-HTML value inserted verbatim. Golden fixtures
-lock the rendered bytes, and one test proves a body containing template syntax
-or <code>&lt;script&gt;</code> is not re-parsed or escaped.</p>
-<p><strong>The per-collection body is placeholder substitution.</strong>
-<code>{APP_NAME}</code>, <code>{APP_URL}</code>, <code>{TOKEN}</code>,
-<code>{OTP}</code>, <code>{OTP_ID}</code>, <code>{ALERT_INFO}</code> and
-<code>{RECORD:&lt;field&gt;}</code> are replaced literally (record values are
-HTML-escaped except dates/bools/numbers) and then inserted into the layout. Do
-not put template actions in the dashboard template fields and expect them to
-execute; only the layout is a template program.</p>
+<p><code>Value::Html</code> (from <code>raw</code> or the <code>html</code> builtin) is trusted in text and RCDATA, so it is not tag-stripped there, but attributes tag-strip it and URL/JS contexts filter and JSON-escape it. <code>html</code> escapes once and returns <code>Value::Html(escaped)</code>. <code>TemplateKind::Text</code> interpolates verbatim.</p>
+<p>Context errors are reported as a deferred <code>TemplateError::Escape</code> carrying an error code and the line of the node, instead of rendering a guess. The codes are <code>ErrAmbigContext</code>, <code>ErrBranchEnd</code>, <code>ErrEndContext</code>, <code>ErrPartialCharset</code> and <code>ErrPredefinedEscaper</code>.</p>
+<p>The approximations are narrower than a browser's parser: the regexp-vs-division test is a heuristic and comments are neutralized; <code>on*</code> character references are not decoded on every path; <code>srcset</code> is split on commas; there is no HTML5 tree construction; and <code>unescape_html</code> decodes numeric + XML named entities only.</p>
+<p>Use <code>js</code> and <code>urlquery</code> explicitly where you need more; <code>raw</code> is an explicit opt-out and must only wrap trusted markup.</p>
+
+<h2 id="mail">Mail layout integration</h2>
+<p>The auth-mail path in <code>crates/ferrobase-api/src/mail_templates.rs</code> renders the fixed layout source with the template subset, and <code>HTMLContent</code> is a raw-HTML value inserted verbatim. Golden fixtures lock the rendered bytes, and one test proves a body containing template syntax or <code>&lt;script&gt;</code> is not re-parsed or escaped.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>The per-collection subject/body is placeholder substitution, not a template.</strong> <code>{APP_NAME}</code>, <code>{TOKEN}</code> and the rest are never parsed; only the layout around them is a template program whose body is inserted as raw HTML.</p></div></div>
+<p><code>{APP_NAME}</code>, <code>{APP_URL}</code>, <code>{TOKEN}</code>, <code>{OTP}</code>, <code>{OTP_ID}</code>, <code>{ALERT_INFO}</code> and <code>{RECORD:&lt;field&gt;}</code> are replaced literally (record values are HTML-escaped except dates/bools/numbers) and then inserted into the layout.</p>
+<p>Do not put template actions in the dashboard template fields and expect them to execute; only the layout is a template program.</p>
 
 <h2 id="limits">Limits</h2>
 <ul>

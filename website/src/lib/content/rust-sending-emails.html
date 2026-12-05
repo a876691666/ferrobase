@@ -1,10 +1,20 @@
 <h1>Rust Sending emails</h1>
 <p class="lede">Email delivery is a small trait with an SMTP implementation and a
-sendmail-compatible fallback that follow PocketBase's connection rules.
-<code>App::send_mail</code> is the single production send path: it fires the
-typed <code>on_mailer_send</code> hook once before the transport sees the
-message.</p>
+sendmail-compatible fallback that follow PocketBase's connection rules.</p>
+<p>Use it for the built-in auth mails, your own notifications and exports, and
+tests through an in-memory transport.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#send">Send a message</a> &mdash; the shortest path: build one
+  <code>Message</code> and await <code>app.send_mail</code>.</li>
+  <li><a href="#templates">System templates</a> &mdash; the auth mails and the
+  placeholders they accept.</li>
+</ul>
+
 <h2 id="send">Send a message</h2>
+<p><code>App::send_mail</code> is the single production send path. It fires the
+typed <code>on_mailer_send</code> hook once, before the transport sees the
+message.</p>
 <pre><code>use ferrobase_core::Result;
 use ferrobase_jobs::mailer::Message;
 
@@ -23,24 +33,29 @@ its fields are public, so a caller can mutate a message in place:
 <code>from</code>, <code>to</code>/<code>cc</code>/<code>bcc</code>,
 <code>subject</code>, <code>html</code>, <code>text</code>,
 <code>headers</code>, <code>attachments</code> and
-<code>inline_attachments</code>. Builders append recipients and attachments but
-replace the single-value fields. Serialization requires a non-empty
-<code>From</code> address and at least one recipient, and returns
-<code>message From address is required</code> or
-<code>message must have at least one recipient</code> otherwise.
-<code>recipients()</code> returns the envelope set
+<code>inline_attachments</code>.</p>
+<p>Builders append recipients and attachments but replace the single-value
+fields. <code>recipients()</code> returns the envelope set
 (<code>to + cc + bcc</code>).</p>
+<p>Serialization requires a non-empty <code>From</code> address and at least one
+recipient. Otherwise it returns <code>message From address is required</code> or
+<code>message must have at least one recipient</code>.</p>
 <p>The plain-text part is generated from the HTML body when <code>text</code> is
 empty (<code>plain_text_body()</code>), using a port of Go's
-<code>html2Text</code>: links become <code>[label](href)</code>, list items get a
+<code>html2Text</code>. Links become <code>[label](href)</code>, list items get a
 <code>- </code> prefix, and <code>style</code>/<code>script</code> plus embedded
-media are dropped. Attachments are byte buffers —
-<code>Attachment::new(name, data).with_content_type(..)</code> — and an inline
+media are dropped.</p>
+<p>Attachments are byte buffers:
+<code>Attachment::new(name, data).with_content_type(..)</code>. An inline
 attachment is addressable from the HTML as <code>cid:&lt;name&gt;</code>, because
-the generated <code>Content-ID</code> header is the attachment name.
-<code>Message::validate_headers()</code> rejects empty or non-ASCII-graphic header
-names and any value containing CR/LF, which is the header-injection guard.</p>
+the generated <code>Content-ID</code> header is the attachment name.</p>
+<p><code>Message::validate_headers()</code> rejects empty or non-ASCII-graphic
+header names and any value containing CR/LF. That is the header-injection
+guard.</p>
+
 <h2 id="trait">The trait</h2>
+<p>Every transport implements <code>Mailer</code>, and the trait is object safe,
+so <code>Arc&lt;dyn Mailer&gt;</code> is the currency.</p>
 <pre><code>#[async_trait::async_trait]
 pub trait Mailer: Send + Sync + std::fmt::Debug {
     async fn send(&amp;self, message: &amp;Message) -&gt; ferrobase_jobs::Result&lt;()&gt;;
@@ -48,27 +63,30 @@ pub trait Mailer: Send + Sync + std::fmt::Debug {
         &quot;mailer&quot;
     }
 }</code></pre>
-<p>The trait is object safe, so <code>Arc&lt;dyn Mailer&gt;</code> is the currency:
-<code>app.mailer()</code> returns one on every call and <code>name()</code> is
-used in logs (<code>&quot;smtp&quot;</code>, <code>&quot;sendmail&quot;</code>,
-<code>&quot;memory&quot;</code>). Implementations: <code>SmtpMailer</code> (the
-configured relay), <code>SendmailMailer</code> (local
-<code>sendmail -i -t</code>, resolved from the standard paths or
-<code>PATH</code>) and <code>MemoryMailer</code> (records messages for tests:
-<code>sent()</code>, <code>last()</code>, <code>fail_with()</code>).</p>
+<p><code>app.mailer()</code> returns one on every call. <code>name()</code> is
+used in logs (<code>&quot;smtp&quot;</code>,
+<code>&quot;sendmail&quot;</code>, <code>&quot;memory&quot;</code>).</p>
+<p>Implementations: <code>SmtpMailer</code> (the configured relay),
+<code>SendmailMailer</code> (local <code>sendmail -i -t</code>, resolved from the
+standard paths or <code>PATH</code>) and <code>MemoryMailer</code> (records
+messages for tests: <code>sent()</code>, <code>last()</code>,
+<code>fail_with()</code>).</p>
 <p>Use <code>app.set_mailer_override</code> to install a test or custom transport
 and <code>app.clear_mailer_override</code> to restore the configured one. An
 override survives settings writes:</p>
 <pre><code>app.set_mailer_override(std::sync::Arc::new(my_mailer));
 // ...
 app.clear_mailer_override();</code></pre>
+
 <h2 id="smtp">Transport and configuration</h2>
 <p><code>app.mailer()</code> picks the transport from
 <code>settings.smtp.enabled</code>: SMTP when true, otherwise the local sendmail
-fallback. Construction never touches the network; the connection is opened inside
+fallback.</p>
+<p>Construction never touches the network. The connection is opened inside
 <code>send</code>, which serializes the MIME body, dials, runs one dialogue and
-always sends <code>QUIT</code>. A directly constructed
-<code>SmtpMailer</code> with <code>enabled: false</code> refuses to send with
+always sends <code>QUIT</code>.</p>
+<p>A directly constructed <code>SmtpMailer</code> with <code>enabled: false</code>
+refuses to send with
 <code>SMTP is not enabled in the application settings</code>.</p>
 <pre><code>use ferrobase_jobs::mailer::{Mailer, SmtpConfig, SmtpMailer};
 
@@ -81,46 +99,52 @@ let mailer = SmtpMailer::new(
 <p><code>with_local_name</code> and <code>with_auth_method</code>
 (<code>SmtpAuthMethod::Login</code>) cover the two remaining settings keys.</p>
 <p><code>SmtpConfig::from_settings_json</code> parses PocketBase's
-<code>settings.smtp</code> object, and <code>build_mime(&amp;message)</code>
-performs address/header validation, <code>Message-ID</code> generation,
-quoted-printable encoding and multipart assembly without opening a connection, so
-you can assert on exactly what would be sent. The shape is
-<code>multipart/mixed</code> wrapping a <code>multipart/alternative</code> with
-<code>text/plain</code> and <code>text/html</code>, byte-compatible with PocketBase.
+<code>settings.smtp</code> object. <code>build_mime(&amp;message)</code> performs
+address/header validation, <code>Message-ID</code> generation, quoted-printable
+encoding and multipart assembly without opening a connection, so you can assert
+on exactly what would be sent.</p>
+<p>The shape is <code>multipart/mixed</code> wrapping a
+<code>multipart/alternative</code> with <code>text/plain</code> and
+<code>text/html</code>, byte-compatible with PocketBase.
 <code>MAIL FROM</code> carries <code>BODY=8BITMIME</code> when the server
 advertises it.</p>
+
 <h2 id="tls">TLS rules</h2>
 <ul>
   <li><code>tls: true</code> uses implicit TLS (usually port 465), verified against the configured <code>host</code>.</li>
-  <li><code>tls: false</code> connects in plaintext and upgrades with <code>STARTTLS</code> when the server advertises it; a failing upgrade aborts the send instead of falling back to cleartext.</li>
+  <li><code>tls: false</code> connects in plaintext and upgrades with <code>STARTTLS</code> when the server advertises it. A failing upgrade aborts the send instead of falling back to cleartext.</li>
   <li>Credentials are never sent over a plaintext connection to a host that is not <code>localhost</code>/<code>127.0.0.1</code>/<code>::1</code>: the send fails with Go's <code>unencrypted connection</code> text after <code>EHLO</code>, without an <code>AUTH</code> exchange. A credential-less relay may stay plaintext.</li>
-  <li>The configured <code>authMethod</code> (<code>PLAIN</code>/<code>LOGIN</code>) is attempted even when not advertised, like Go's <code>net/smtp</code>; legacy values such as <code>cram-md5</code> normalize to <code>PLAIN</code>, and negative replies are reported in Go's format (<code>535 &quot;5.7.8 ...&quot;</code>).</li>
+  <li>The configured <code>authMethod</code> (<code>PLAIN</code>/<code>LOGIN</code>) is attempted even when not advertised, like Go's <code>net/smtp</code>. Legacy values such as <code>cram-md5</code> normalize to <code>PLAIN</code>, and negative replies are reported in Go's format (<code>535 &quot;5.7.8 ...&quot;</code>).</li>
 </ul>
 <p><code>EHLO</code> uses <code>settings.smtp.localName</code> when set and
-<code>localhost</code> otherwise (Go's default, not the OS hostname).
-Certificates are verified against the platform trust store
+<code>localhost</code> otherwise (Go's default, not the OS hostname).</p>
+<p>Certificates are verified against the platform trust store
 (<code>rustls-native-certs</code>) with a fallback to the bundled Mozilla roots,
-so an internal CA installed system-wide is honored. One extra PEM bundle can be
-trusted with <code>FERROBASE_SMTP_CA_FILE</code>, read on every send — a
-Ferrobase extension. See <a href="/ferrobase/docs/going-to-production/#smtp">Going
-to production</a> for the settings keys and the test endpoint.</p>
+so an internal CA installed system-wide is honored.</p>
+<p>One extra PEM bundle can be trusted with <code>FERROBASE_SMTP_CA_FILE</code>,
+read on every send &mdash; a Ferrobase extension. See <a
+href="/ferrobase/docs/going-to-production/#smtp">Going to production</a> for the
+settings keys and the test endpoint.</p>
+
 <h2 id="templates">System templates</h2>
 <p>The auth emails (verification, reset, email change, OTP, login alert) are
-rendered from the collection's auth options, not from a global template: the
-subject and body are the collection's
+rendered from the collection's auth options, not from a global template.</p>
+<p>The subject and body are the collection's
 <code>verificationTemplate</code>/<code>resetPasswordTemplate</code>/<code>confirmEmailChangeTemplate</code>
 &amp; friends, and the body is wrapped in PocketBase's HTML layout before
-sending. Substituted placeholders are <code>{APP_NAME}</code>,
-<code>{APP_URL}</code>, <code>{RECORD:&lt;field&gt;}</code> for each visible
-field, and one flow-specific value: <code>{TOKEN}</code> for verification, reset
-and email change, <code>{OTP}</code>/<code>{OTP_ID}</code> for OTP, and
-<code>{ALERT_INFO}</code> for the login alert. The fixed HTML layout is rendered
-through the Rust <code>ferrobase-template</code> subset with byte-identical
-output, and the substituted collection body is inserted into it as raw HTML
-(never parsed). The sender comes from
-<code>settings.meta.senderName</code> and <code>senderAddress</code>. Auth mail
-is sent inline before the request answers, so a transport failure is visible to
-the caller. The superuser test endpoint previews a template and returns
+sending.</p>
+<p>Substituted placeholders are <code>{APP_NAME}</code>, <code>{APP_URL}</code>,
+<code>{RECORD:&lt;field&gt;}</code> for each visible field, and one
+flow-specific value: <code>{TOKEN}</code> for verification, reset and email
+change, <code>{OTP}</code>/<code>{OTP_ID}</code> for OTP, and
+<code>{ALERT_INFO}</code> for the login alert.</p>
+<p>The fixed HTML layout is rendered through the Rust
+<code>ferrobase-template</code> subset with byte-identical output, and the
+substituted collection body is inserted into it as raw HTML (never parsed).</p>
+<p>The sender comes from <code>settings.meta.senderName</code> and
+<code>senderAddress</code>. Auth mail is sent inline before the request answers,
+so a transport failure is visible to the caller.</p>
+<p>The superuser test endpoint previews a template and returns
 <code>204</code>:</p>
 <pre><code>curl -s -o /dev/null -w &#x27;%{http_code}\n&#x27; \
   -X POST http://127.0.0.1:8090/api/settings/test/email \
@@ -129,14 +153,16 @@ the caller. The superuser test endpoint previews a template and returns
   -d &#x27;{&quot;email&quot;:&quot;you@example.com&quot;,&quot;template&quot;:&quot;password-reset&quot;,&quot;collection&quot;:&quot;users&quot;}&#x27;</code></pre>
 <p>Accepted <code>template</code> values are <code>verification</code>,
 <code>password-reset</code>, <code>email-change</code>, <code>otp</code> and
-<code>login-alert</code>; <code>collection</code> is optional and defaults to
-<code>_superusers</code>. The endpoint validates the address, the collection and
-the template, then sends through the currently configured transport.</p>
+<code>login-alert</code>. <code>collection</code> is optional and defaults to
+<code>_superusers</code>.</p>
+<p>The endpoint validates the address, the collection and the template, then
+sends through the currently configured transport.</p>
+
 <h2 id="limits">Limits</h2>
 <ul>
   <li><strong>Hook coverage:</strong> the generic <code>on_mailer_send</code> hook exists and may rewrite the message or abort the send; it sees every outgoing message rather than a per-template callback.</li>
-  <li><strong>Templates:</strong> the fixed mail layout is rendered by the built-in <code>ferrobase-template</code> engine, and per-collection subjects/bodies stay literal <code>{PLACEHOLDER}</code> substitution — template actions inside them are not executed. Embedder-rendered HTML can use <code>TemplateKind::Html</code> with load-time contextual escaping. See <a href="/ferrobase/docs/rust-templates/">Rendering templates</a>.</li>
-  <li><strong>Queueing:</strong> <code>send</code> is one awaited call — no retry, backoff, spool, rate limit or delivery log; a failure is returned to the caller.</li>
+  <li><strong>Templates:</strong> the fixed mail layout is rendered by the built-in <code>ferrobase-template</code> engine, and per-collection subjects/bodies stay literal <code>{PLACEHOLDER}</code> substitution &mdash; template actions inside them are not executed. Embedder-rendered HTML can use <code>TemplateKind::Html</code> with load-time contextual escaping. See <a href="/ferrobase/docs/rust-templates/">Rendering templates</a>.</li>
+  <li><strong>Queueing:</strong> <code>send</code> is one awaited call &mdash; no retry, backoff, spool, rate limit or delivery log; a failure is returned to the caller.</li>
   <li><strong>Per-message transport settings:</strong> no per-message TLS, credentials or sender; those live in <code>settings.smtp</code> or a <code>SmtpConfig</code>.</li>
   <li><strong>Message extras:</strong> attachments are in-memory byte buffers only (no paths or streams), and there is no DKIM signing or bounce handling.</li>
 </ul>

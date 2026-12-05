@@ -6,9 +6,9 @@
       <div class="content-row highlight">in 1 file</div>
     </div>
     <p class="hero-sub">
-      Ferrobase is a backend-as-a-service written in Rust: one binary, one SQLite
-      data directory, a REST/SSE API and dashboard workflows that existing
-      clients already know.
+      Ferrobase is a backend-as-a-service in one Rust binary: one SQLite data
+      directory, a REST/SSE API and dashboard workflows that existing clients
+      already know.
     </p>
     <div class="hero-checks">
       <span class="check-item"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 13 5 5L18 7"/><path d="m7.5 17.5 1 1L22 6"/></svg><span class="txt">Realtime database</span></span>
@@ -24,9 +24,34 @@
       </picture>
     </figure>
     <div class="hero-actions">
-      <a class="btn btn-lg" href="/ferrobase/docs/">Read the documentation</a>
-      <a class="btn btn-outline btn-lg" href="/ferrobase/docs/how-to-use/#serve">Install</a>
+      <a class="btn btn-lg" href="#start">Start in one command</a>
+      <a class="btn btn-outline btn-lg" href="/ferrobase/docs/">Read the docs</a>
     </div>
+  </div>
+</section>
+
+<section class="landing-section" id="start">
+  <div class="wrapper">
+    <h2 class="landing-title">Start in one command</h2>
+    <p class="landing-sub">
+      Build from source; release archives are produced by the packaging workflow.
+      Data defaults to <code>pb_data</code> next to the executable.
+    </p>
+    <div class="sdk-box">
+      <pre><code><span class="tok-c"># build</span>
+cargo build --release -p ferrobase-cli
+
+<span class="tok-c"># run</span>
+./target/release/ferrobase serve --http 127.0.0.1:8090
+
+<span class="tok-c"># health check</span>
+curl -s http://127.0.0.1:8090/api/health
+<span class="tok-s">{"message":"API is healthy.","code":200,"data":{}}</span></code></pre>
+    </div>
+    <p class="landing-more">
+      <a class="btn btn-lg" href="/ferrobase/docs/how-to-use/">Get started</a>
+      <a class="btn btn-outline btn-lg" href="/ferrobase/docs/how-to-use/#serve">Install from source</a>
+    </p>
   </div>
 </section>
 
@@ -192,31 +217,6 @@ pb.collection(<span class="tok-s">'posts'</span>).subscribe(<span class="tok-s">
     </div>
     <p class="landing-more">
       <a class="btn btn-outline" href="/ferrobase/docs/#compatibility">Read the compatibility notes</a>
-    </p>
-  </div>
-</section>
-
-<section class="landing-section" id="start">
-  <div class="wrapper">
-    <h2 class="landing-title">Start in one command</h2>
-    <p class="landing-sub">
-      Build from source; release archives are produced by the packaging workflow.
-      Data defaults to <code>pb_data</code> next to the executable.
-    </p>
-    <div class="sdk-box">
-      <pre><code><span class="tok-c"># build</span>
-cargo build --release -p ferrobase-cli
-
-<span class="tok-c"># run</span>
-./target/release/ferrobase serve --http 127.0.0.1:8090
-
-<span class="tok-c"># health check</span>
-curl -s http://127.0.0.1:8090/api/health
-<span class="tok-s">{"message":"API is healthy.","code":200,"data":{}}</span></code></pre>
-    </div>
-    <p class="landing-more">
-      <a class="btn btn-lg" href="/ferrobase/docs/how-to-use/">Get started</a>
-      <a class="btn btn-outline btn-lg" href="/ferrobase/docs/how-to-use/#serve">Install from source</a>
     </p>
   </div>
 </section>

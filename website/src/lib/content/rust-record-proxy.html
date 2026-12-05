@@ -1,32 +1,20 @@
 <h1>Rust Record proxy</h1>
 <p class="lede">The <code>ferrobase-record</code> crate owns the authoritative
-<code>Record</code>, the <code>RecordProxy</code>/<code>ProxyRecord</code> seam
-and the field accessors, and the public <code>RecordService</code> finds, saves
-and deletes records through the same pipeline as the HTTP endpoints.</p>
+<code>Record</code>, and <code>RecordProxy</code>/<code>ProxyRecord</code> is
+the typed-access seam over it.</p>
+<p>Reach for it when Rust code must read or write record fields — a plugin, a
+job, your own binary — without hand-indexing a JSON map.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#quick-start">Save and read a record</a> — the shortest working
+  call.</li>
+  <li><a href="#semantics">Proxy semantics</a> — metadata, rules and
+  serialization.</li>
+</ul>
+<p>Field accessors cover schema values, relations, date-time and files.</p>
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>The model and proxy are Rust-native.</strong> <code>Record</code>, <code>RecordProxy</code>, <code>ProxyRecord</code>, <code>TableName</code> and <code>RecordService::{find_by_id, find_by_id_with_expand, save, delete, transaction}</code> are implemented and tested; the service fires the same record hooks as the HTTP handlers, and staged file uploads carry real bytes through the shared multipart pipeline. The storage/validation layer and the post-hydration read processing still assemble maps internally, which is an implementation detail of this crate rather than part of the public types. See <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p></div></div>
-
-<h2 id="implemented">What is implemented</h2>
-<div class="table-wrap"><table><thead><tr><th>Piece</th><th>What it provides</th></tr></thead><tbody>
-<tr><td><code>Record</code></td><td>Collection-backed id, schema-typed data, custom data, expand map, original snapshot, staged files with optional upload bytes and deterministic JSON serialization.</td></tr>
-<tr><td><code>RecordProxy</code></td><td>A Rust trait for typed projections: <code>proxy_record</code>, <code>proxy_record_mut</code>, <code>set_proxy_record</code>, field getters/setters, relation ids, date-time and file access, and explicit expand accessors.</td></tr>
-<tr><td><code>#[derive(RecordProxy)]</code></td><td>Generates a typed projection over `Record`: explicit <code>#[pb(collection = "...")]</code>, <code>#[pb(field = "...")]</code>, <code>#[pb(record)]</code> and <code>#[pb(skip)]</code> attributes; no reflection or schema inference.</td></tr>
-<tr><td><code>ProxyRecord</code></td><td>The generic dynamic implementation used until a typed projection is written. It dereferences to <code>Record</code>, so <code>proxy.get_str("title")</code> and <code>proxy.set(...)</code> work directly.</td></tr>
-<tr><td><code>RecordService</code></td><td>Public find/save/delete facade in <code>ferrobase-api::record_service</code>. Saves reuse the HTTP create/update pipeline, including API rules, field preparation, validation, token-key rotation, staged file uploads and realtime broadcast; deletes reuse the cascade/lock-retry path. It is also the trigger point for the <code>on_record_*</code> before/success/error hooks.</td></tr>
-<tr><td>Proxy helpers</td><td><code>save_proxy_record</code> and <code>delete_proxy_record</code> apply the service to a <code>ProxyRecord</code> without a cross-crate inherent impl.</td></tr>
-</tbody></table></div>
-
-<p><code>RecordService</code> lives in <code>ferrobase-api</code>, so code that
-builds its own binary or embeds the API can use it today, and
-<code>ferrobase_api::plugin_api</code> re-exports
-<code>Record</code>/<code>RecordService</code>/<code>RecordAppExt</code> as the
-stable facade for compiled extensions. The separate frozen
-<code>ferrobase-plugin-api</code> crate cannot depend on core/api without a
-dependency cycle, so it still exposes only the hook <code>HookKind</code>s
-(including the record kinds) and the dbx subset; this is not a new plugin ABI
-version.</p>
-
-<h2 id="example">Rust-native example</h2>
+<h2 id="quick-start">Quick start</h2>
+<p>Save a record through the service, then wrap it in the dynamic proxy:</p>
 <pre><code>use std::sync::Arc;
 
 use ferrobase_api::record_service::RecordAppExt;
@@ -58,6 +46,7 @@ async fn demo(
     Ok(())
 }</code></pre>
 
+<h2 id="example">Typed projections</h2>
 <p>Typed projections implement the trait explicitly instead of relying on a
 generated field table:</p>
 <pre><code>use ferrobase_record::{ProxyError, Record, RecordProxy, TableName};
@@ -91,28 +80,49 @@ impl RecordProxy for PostRecord {
         Ok(())
     }
 }</code></pre>
+<p>There is no reflection and no runtime field registry; field names are
+validated against the collection at runtime.</p>
 
 <h2 id="semantics">Proxy semantics and rules</h2>
-<ul>
-  <li><strong>Field metadata wins.</strong> Known fields are normalized by
-  their collection field type; <code>set</code> stores unknown keys as custom
-  data, while <code>try_set</code> and the typed setters reject unknown fields
-  and wrong kinds.</li>
-  <li><strong>Serialization is deterministic.</strong> <code>Record::json</code>
-  emits the id, schema-backed values and <code>expand</code> with sorted keys.
-  Custom data is omitted by default; inspect it through <code>Record::custom</code>.</li>
-  <li><strong>Writes use the real pipeline.</strong> <code>save</code> evaluates
-  <code>createRule</code>/<code>updateRule</code> (a <code>nil</code> rule means
-  superusers only, <code>""</code> is public) and returns the same
-  <code>status</code>/<code>message</code>/<code>data</code> envelope as HTTP.
-  <code>delete</code> evaluates <code>deleteRule</code> and runs the relation
-  cascade transactionally.</li>
-  <li><strong>Reads are raw point reads.</strong> <code>find_by_id</code> does
-  not evaluate <code>viewRule</code>; use the HTTP API for a rule-scoped
-  read.</li>
-</ul>
+<p>Field metadata decides how a value is stored; everything else follows from
+that.</p>
+<div class="table-wrap"><table><thead><tr><th>Rule</th><th>Behaviour</th></tr></thead><tbody>
+<tr><td>Field metadata wins</td><td>Known fields are normalized by their collection field type; <code>set</code> stores unknown keys as custom data, while <code>try_set</code> and the typed setters reject unknown fields and wrong kinds.</td></tr>
+<tr><td>Serialization is deterministic</td><td><code>Record::json</code> emits the id, schema-backed values and <code>expand</code> with sorted keys; custom data is omitted by default, so inspect it through <code>Record::custom</code>.</td></tr>
+<tr><td>Writes use the real pipeline</td><td><code>save</code> evaluates <code>createRule</code>/<code>updateRule</code> (a <code>nil</code> rule means superusers only, <code>""</code> is public) and returns the same <code>status</code>/<code>message</code>/<code>data</code> envelope as HTTP; <code>delete</code> evaluates <code>deleteRule</code> and runs the relation cascade transactionally.</td></tr>
+</tbody></table></div>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Point reads skip rules.</strong> <code>find_by_id</code> does not evaluate <code>viewRule</code>, so a rule-scoped read has to go through the HTTP API.</p></div></div>
 
-<h2 id="limits">Exact remaining limits</h2>
+<h2 id="status">Status</h2>
+<p>The model and the proxy are Rust-native and tested:
+<code>RecordService::{find_by_id, find_by_id_with_expand, save, delete, transaction}</code>
+is public in <code>ferrobase-api</code>. The pieces below are what you get
+today.</p>
+<div class="table-wrap" id="implemented"><table><thead><tr><th>Piece</th><th>What it provides</th></tr></thead><tbody>
+<tr><td><code>Record</code></td><td>Collection-backed id, schema-typed data, custom data, expand map, original snapshot, staged files with optional upload bytes and deterministic JSON serialization.</td></tr>
+<tr><td><code>RecordProxy</code></td><td>A Rust trait for typed projections: <code>proxy_record</code>, <code>proxy_record_mut</code>, <code>set_proxy_record</code>, field getters/setters, relation ids, date-time and file access, and explicit expand accessors.</td></tr>
+<tr><td><code>#[derive(RecordProxy)]</code></td><td>Generates a typed projection over <code>Record</code>: explicit <code>#[pb(collection = "...")]</code>, <code>#[pb(field = "...")]</code>, <code>#[pb(record)]</code> and <code>#[pb(skip)]</code> attributes; no reflection or schema inference.</td></tr>
+<tr><td><code>ProxyRecord</code></td><td>The generic dynamic implementation used until a typed projection is written. It dereferences to <code>Record</code>, so <code>proxy.get_str("title")</code> and <code>proxy.set(...)</code> work directly.</td></tr>
+<tr><td><code>RecordService</code></td><td>Public find/save/delete facade in <code>ferrobase-api::record_service</code>. Saves reuse the HTTP create/update pipeline, including API rules, field preparation, validation, token-key rotation, staged file uploads and realtime broadcast; deletes reuse the cascade/lock-retry path. It is also the trigger point for the <code>on_record_*</code> before/success/error hooks.</td></tr>
+<tr><td>Proxy helpers</td><td><code>save_proxy_record</code> and <code>delete_proxy_record</code> apply the service to a <code>ProxyRecord</code> without a cross-crate inherent impl.</td></tr>
+</tbody></table></div>
+<p><code>RecordService</code> lives in <code>ferrobase-api</code>, so code that
+builds its own binary or embeds the API can use it today.
+<code>ferrobase_api::plugin_api</code> re-exports
+<code>Record</code>/<code>RecordService</code>/<code>RecordAppExt</code> as the
+stable facade for compiled extensions.</p>
+<p>The separate frozen <code>ferrobase-plugin-api</code> crate cannot depend on
+core/api without a dependency cycle, so it still exposes only the hook
+<code>HookKind</code>s (including the record kinds) and the dbx subset. This is
+not a new plugin ABI version.</p>
+<p>The service fires the same record hooks as the HTTP handlers, and staged file
+uploads carry real bytes through the shared multipart pipeline. The
+storage/validation layer and the post-hydration read processing still assemble
+maps internally; that is an implementation detail of this crate, not part of the
+public types. See
+<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p>
+
+<h2 id="limits">Limits</h2>
 <ul>
   <li><strong>Explicit projections only.</strong> There is no reflection or
   runtime field registry: a projection is either a hand-written
@@ -130,12 +140,13 @@ impl RecordProxy for PostRecord {
   triggers them from the shared pipeline, so HTTP create/update/delete and
   <code>RecordService</code> each fire them exactly once. The five request-level
   <code>OnRecord*Request</code> hooks fire at the start of the
-  HTTP REST handlers. Use <code>ferrobase_api::plugin_api</code> for the record
-  types, the service and <code>RecordAppExt</code>; the frozen
-  <code>ferrobase-plugin-api</code> crate cannot depend on core/api without a
-  cycle, so it keeps only the hook kinds and the dbx subset.
-  Mailer/file/realtime/auto-backup hooks have
-  landed and are documented in
+  HTTP REST handlers.</li>
+  <li><strong>Compiled extensions use the facade.</strong> Use
+  <code>ferrobase_api::plugin_api</code> for the record types, the service and
+  <code>RecordAppExt</code>; the frozen <code>ferrobase-plugin-api</code> crate
+  cannot depend on core/api without a cycle, so it keeps only the hook kinds and
+  the dbx subset. Mailer/file/realtime/auto-backup hooks have landed and are
+  documented in
   <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a>.</li>
   <li><strong>The HTTP read path hydrates through <code>Record</code>.</strong>
   <code>row_to_record</code> calls <code>Record::from_data</code> and the REST

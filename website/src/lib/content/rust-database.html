@@ -1,19 +1,19 @@
 <h1>Rust Database</h1>
 <p class="lede">Ferrobase keeps PocketBase's dual-pool design: a read pool and a
 single serialized writer over native SQLite, with WAL and foreign keys on.</p>
-<h2 id="pools">Pools and files</h2>
-<p><code>app.db()</code> returns a clonable <code>Database</code>. Reads borrow
-from a pool of up to 120 connections (PocketBase's
-<code>DefaultDataMaxOpenConns</code>); writes go through one mutex-guarded
-connection, so writers queue in Rust instead of fighting over SQLite locks. The
-main file is <code>&lt;dataDir&gt;/data.db</code>; logs and other ephemeral
-system metadata live in a separate <code>&lt;dataDir&gt;/auxiliary.db</code>
-that the same app owns but does not expose through <code>Database</code>.
-<code>app.try_db()</code> returns <code>None</code> before bootstrap or after
-shutdown instead of panicking. <code>path()</code>,
-<code>busy_timeout()</code>, <code>query_timeout()</code>, <code>close()</code>
-and <code>is_closed()</code> expose the handle state for diagnostics and tests.</p>
+<p>Reach for <code>app.db()</code> when a plugin needs SQL the record endpoints do
+not cover: reporting reads, bulk updates, pragmas, raw statements.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#read">Run a bounded read</a> &mdash; the shortest path: one
+  closure, one pooled connection.</li>
+  <li><a href="#pools">Pools and files</a> &mdash; the handle, the two database
+  files, the diagnostic accessors.</li>
+</ul>
+
 <h2 id="read">Read</h2>
+<p>Hand <code>with_conn</code> a closure; it runs on a pooled connection under the
+query deadline.</p>
 <pre><code>let names: Vec&lt;String&gt; = app
     .db()
     .with_conn(|conn| {
@@ -25,18 +25,36 @@ and <code>is_closed()</code> expose the handle state for diagnostics and tests.<
 <p>The closure receives <code>&amp;rusqlite::Connection</code> and returns
 <code>rusqlite::Result&lt;T&gt;</code>; the outer <code>await</code> yields
 <code>ferrobase_db::Result&lt;T&gt;</code>, which converts into the core
-<code>Error</code> with <code>?</code>. Each read is bounded by the configured
-query deadline (<code>--queryTimeout</code>, default 30 seconds): an overlong
-statement is interrupted through SQLite's progress handler and reported as
-<code>Error::QueryTimeout</code>. The lock wait is a separate fixed 10-second
-<code>busy_timeout</code>, and busy/locked statements are retried with
-PocketBase's 12-attempt schedule; use
+<code>Error</code> with <code>?</code>.</p>
+<p>Each read is bounded by the configured query deadline
+(<code>--queryTimeout</code>, default 30 seconds): an overlong statement is
+interrupted through SQLite's progress handler and reported as
+<code>Error::QueryTimeout</code>.</p>
+<p>The lock wait is a separate fixed 10-second <code>busy_timeout</code>, and
+busy/locked statements are retried with PocketBase's 12-attempt schedule; use
 <code>with_conn_retry</code>/<code>with_write_retry</code>/<code>transaction</code>
-for those paths. <code>with_conn_unbounded</code> skips the
-deadline and exists for the backup snapshot and the raw
-<code>/api/sql</code> endpoint; do not use it for API-facing reads. The closure
-is synchronous and runs on the awaiting thread, which is why the record layer
-moves long scans into <code>tokio::task::spawn_blocking</code>.</p>
+for those paths.</p>
+<p><code>with_conn_unbounded</code> skips the deadline and exists for the backup
+snapshot and the raw <code>/api/sql</code> endpoint; do not use it for
+API-facing reads.</p>
+<p>The closure is synchronous and runs on the awaiting thread, which is why the
+record layer moves long scans into <code>tokio::task::spawn_blocking</code>.</p>
+
+<h2 id="pools">Pools and files</h2>
+<p><code>app.db()</code> returns a clonable <code>Database</code>. Reads borrow
+from a pool of up to 120 connections (PocketBase's
+<code>DefaultDataMaxOpenConns</code>).</p>
+<p>Writes go through one mutex-guarded connection, so writers queue in Rust
+instead of fighting over SQLite locks.</p>
+<p>The main file is <code>&lt;dataDir&gt;/data.db</code>; logs and other ephemeral
+system metadata live in a separate <code>&lt;dataDir&gt;/auxiliary.db</code> that
+the same app owns but does not expose through <code>Database</code>.</p>
+<p><code>app.try_db()</code> returns <code>None</code> before bootstrap or after
+shutdown instead of panicking.</p>
+<p><code>path()</code>, <code>busy_timeout()</code>, <code>query_timeout()</code>,
+<code>close()</code> and <code>is_closed()</code> expose the handle state for
+diagnostics and tests.</p>
+
 <h2 id="write">Write</h2>
 <pre><code>let changed = app
     .db()
@@ -50,17 +68,18 @@ moves long scans into <code>tokio::task::spawn_blocking</code>.</p>
 
 println!(&quot;{changed} row(s) updated&quot;);</code></pre>
 <p><code>with_write</code> hands out <code>&amp;mut Connection</code> on the
-single writer and returns the closure's value. Writes have no per-statement
-deadline, so a long migration or bulk update will hold the writer for its whole
-run; keep such work inside one explicit transaction rather than many small
-writes.</p>
+single writer and returns the closure's value.</p>
+<p>Writes have no per-statement deadline, so a long migration or bulk update will
+hold the writer for its whole run; keep such work inside one explicit transaction
+rather than many small writes.</p>
 <p>For a table outside the record path, wrap the SQL write with
-<code>App::write_other_model(table, value, action, write)</code>. The helper
-runs the action's <code>on_model_*</code> before/validate/execute hooks,
-awaits your <code>FnOnce() -&gt; Future&lt;Output = Result&lt;()&gt;&gt;</code>
-write, and fires the matching after-success/error slot. A before-hook error
-aborts without running the write; a write error is reported to
-<code>on_model_after_*_error</code> with <code>error.to_string()</code>.</p>
+<code>App::write_other_model(table, value, action, write)</code>.</p>
+<p>The helper runs the action's <code>on_model_*</code> before/validate/execute
+hooks, awaits your <code>FnOnce() -&gt; Future&lt;Output = Result&lt;()&gt;&gt;</code>
+write, and fires the matching after-success/error slot.</p>
+<p>A before-hook error aborts without running the write; a write error is reported
+to <code>on_model_after_*_error</code> with <code>error.to_string()</code>.</p>
+
 <h2 id="transactions">Transactions</h2>
 <pre><code>app.db()
     .transaction(|tx| {
@@ -71,13 +90,17 @@ aborts without running the write; a write error is reported to
     .await?;</code></pre>
 <p><code>transaction</code> locks the writer for the closure's duration, opens
 rusqlite's default (deferred) transaction and commits when the closure returns
-<code>Ok</code>. An <code>Err</code> is returned early and the transaction is
-dropped, which rolls it back. The closure is synchronous, so it cannot await;
-everything that must be atomic has to be expressed as statements inside it.
-Transactions do not nest: inside a scope the write lock is already held, so call
-<code>with_write</code> (which joins the scope) instead of opening a second
-transaction. Use a <a href="#scope">transaction scope</a> whenever work spans
-several async calls.</p>
+<code>Ok</code>.</p>
+<p>An <code>Err</code> is returned early and the transaction is dropped, which
+rolls it back.</p>
+<p>The closure is synchronous, so it cannot await; everything that must be atomic
+has to be expressed as statements inside it.</p>
+<p>Transactions do not nest: inside a scope the write lock is already held, so
+call <code>with_write</code> (which joins the scope) instead of opening a second
+transaction.</p>
+<p>Use a <a href="#scope">transaction scope</a> whenever work spans several async
+calls.</p>
+
 <h2 id="scope">Transaction scope</h2>
 <pre><code>let scope = app.db().begin_transaction_scope().await?;
 
@@ -92,29 +115,29 @@ let result = scope
     .await;
 result?;
 scope.commit()?;</code></pre>
-<p><code>begin_transaction_scope</code> opens a dedicated connection, applies
-the PRAGMAs and issues <code>BEGIN IMMEDIATE</code>. <code>run</code> installs
-that connection as a task-local override, so every <code>with_conn</code> and
-<code>with_write</code> awaited inside the future reuses the same transaction
-and sees its uncommitted rows. The override does not cross
-<code>tokio::spawn</code>: a spawned task falls back to the pool and writer.
-<code>commit</code> and <code>rollback</code> are synchronous and return
-<code>Result</code>. Use <code>app.db().in_transaction_scope()</code> to detect
-an active scope before issuing <code>BEGIN</code> yourself. Because the scope
-holds a SQLite write lock, keep it short and never await unrelated network or
-file I/O inside it. When collection rows change inside a scope, save with
-<code>save_collection_without_cache</code> and reload the cache after commit
-(see <a href="/ferrobase/docs/rust-collections/">Collections</a>).</p>
+<p><code>begin_transaction_scope</code> opens a dedicated connection, applies the
+PRAGMAs and issues <code>BEGIN IMMEDIATE</code>.</p>
+<p><code>run</code> installs that connection as a task-local override, so every
+<code>with_conn</code> and <code>with_write</code> awaited inside the future
+reuses the same transaction and sees its uncommitted rows.</p>
+<p>The override does not cross <code>tokio::spawn</code>: a spawned task falls
+back to the pool and writer.</p>
+<p><code>commit</code> and <code>rollback</code> are synchronous and return
+<code>Result</code>. Use <code>app.db().in_transaction_scope()</code> to detect an
+active scope before issuing <code>BEGIN</code> yourself.</p>
+<p>Because the scope holds a SQLite write lock, keep it short and never await
+unrelated network or file I/O inside it.</p>
+<p>When collection rows change inside a scope, save with
+<code>save_collection_without_cache</code> and reload the cache after commit (see
+<a href="/ferrobase/docs/rust-collections/">Collections</a>).</p>
+
 <h2 id="query">SQL and filter expressions</h2>
 <p>Production call sites still write SQL with bound parameters, which is what the
-record layer does internally. A dbx-style <code>ferrobase-dbx</code> crate now
-exists for expressions, parameters, quoting and placeholders; query execution,
-models and DDL are being added incrementally. It is not wired into the App yet,
-so treat the SQL below as the supported path until the migration lands. For filters
-that must match PocketBase's DSL, build the predicate with
-<code>ferrobase-filter</code> (the opaque <code>Expr</code> type is re-exported
-by <code>ferrobase_plugin_api</code>, but <code>parse</code> and the resolvers
-live in the filter crate):</p>
+record layer does internally.</p>
+<p>For filters that must match PocketBase's DSL, build the predicate with
+<code>ferrobase-filter</code> (the opaque <code>Expr</code> type is re-exported by
+<code>ferrobase_plugin_api</code>, but <code>parse</code> and the resolvers live in
+the filter crate):</p>
 <pre><code>use ferrobase_filter::SimpleResolver;
 
 let expr = ferrobase_filter::parse(&quot;title = &#x27;hello&#x27; &amp;&amp; views &gt; 3&quot;).unwrap();
@@ -122,22 +145,22 @@ let mut resolver = SimpleResolver::new().with_column(&quot;title&quot;, &quot;\&
 let (sql, params) = expr.to_sql(&amp;mut resolver).unwrap();
 // sql    = (&quot;title&quot; = ? AND &quot;views&quot; &gt; ?)
 // params = [serde_json::Value::String(&quot;hello&quot;), Number(3)]</code></pre>
-<p>Values are never interpolated: the renderer returns <code>?</code>
-placeholders and a parameter list of <code>serde_json::Value</code>, which you
-convert to <code>rusqlite</code> values yourself when binding. Collection rules
-are compiled by the same filter crate, so a plugin filter and an API rule share
-the syntax and the rendering.</p>
+<p>Values are never interpolated: the renderer returns <code>?</code> placeholders
+and a parameter list of <code>serde_json::Value</code>, which you convert to
+<code>rusqlite</code> values yourself when binding.</p>
+<p>Collection rules are compiled by the same filter crate, so a plugin filter and
+an API rule share the syntax and the rendering.</p>
+<p>A dbx-style <code>ferrobase-dbx</code> crate now exists for expressions,
+parameters, quoting and placeholders; query execution, models and DDL are being
+added incrementally.</p>
+<p>It is not wired into the App yet, so treat this SQL as the supported path until
+the migration lands. The typed plugin layer is described under
+<a href="#dbx">Typed dbx API</a>.</p>
+
 <h2 id="pragmas">Pragmas</h2>
 <div class="table-wrap"><table><thead><tr><th>Pragma</th><th>Value</th></tr></thead><tbody><tr><td><code>journal_mode</code></td><td><code>WAL</code></td></tr><tr><td><code>foreign_keys</code></td><td><code>ON</code></td></tr><tr><td><code>synchronous</code></td><td><code>NORMAL</code></td></tr><tr><td><code>temp_store</code></td><td><code>MEMORY</code></td></tr><tr><td><code>busy_timeout</code></td><td>The <code>--queryTimeout</code> budget in the app (30s by default)</td></tr></tbody></table></div>
-<p>Every connection (pool, writer and scope) is configured the same way, and
-the four math functions <code>radians</code>, <code>sin</code>, <code>cos</code>
-and <code>acos</code> are registered so <code>geoDistance</code> filters behave
-like PocketBase's. The CLI normalizes zero or negative
-<code>--queryTimeout</code> values to 30 seconds before configuration. Keep
-<code>data.db</code>, <code>auxiliary.db</code> and the storage directory on the
-same durable volume: WAL keeps <code>-wal</code>/<code>-shm</code> sidecar files
-next to the database, and a restore replaces the whole data directory. Set the
-budget with the global flag, then inspect rows through the SQL endpoint:</p>
+<p>Set the budget with the global flag, then inspect rows through the SQL
+endpoint:</p>
 <pre><code>ferrobase serve --http=127.0.0.1:8090 --queryTimeout=15
 
 curl -s -X POST http://127.0.0.1:8090/api/sql \
@@ -147,12 +170,23 @@ curl -s -X POST http://127.0.0.1:8090/api/sql \
 <p><code>/api/sql</code> is superuser-only and bypasses collection rules; it is
 useful for inspecting what a plugin write actually stored, not for application
 traffic.</p>
+<p>Every connection (pool, writer and scope) is configured the same way, and the
+four math functions <code>radians</code>, <code>sin</code>, <code>cos</code> and
+<code>acos</code> are registered so <code>geoDistance</code> filters behave like
+PocketBase's.</p>
+<p>The CLI normalizes zero or negative <code>--queryTimeout</code> values to 30
+seconds before configuration.</p>
+<p>Keep <code>data.db</code>, <code>auxiliary.db</code> and the storage directory
+on the same durable volume: WAL keeps <code>-wal</code>/<code>-shm</code> sidecar
+files next to the database, and a restore replaces the whole data directory.</p>
+
 <h2 id="errors">Errors</h2>
 <div class="table-wrap"><table><thead><tr><th>Variant</th><th>Meaning</th></tr></thead><tbody><tr><td><code>Error::QueryTimeout { timeout }</code></td><td>A read was interrupted by the query deadline</td></tr><tr><td><code>Error::Sqlite</code></td><td>Wrapped <code>rusqlite::Error</code> (constraint, syntax, busy)</td></tr><tr><td><code>Error::Closed</code></td><td>The handles were released, e.g. before a live restore</td></tr><tr><td><code>Error::Transaction</code></td><td>Locking or scope bookkeeping failed</td></tr><tr><td><code>Error::Pool</code></td><td>The read pool could not hand out a connection</td></tr></tbody></table></div>
 <p><code>Error::is_query_timeout()</code> and
-<code>Error::is_missing_table()</code> exist because the HTTP layer maps those
-two states to PocketBase's generic 400 (list) and 404 (single record) responses;
-a plugin should usually map them to an internal error instead.</p>
+<code>Error::is_missing_table()</code> exist because the HTTP layer maps those two
+states to PocketBase's generic 400 (list) and 404 (single record) responses.</p>
+<p>A plugin should usually map them to an internal error instead.</p>
+
 <h2 id="limits">Limits</h2>
 <ul>
   <li><strong>Query builder:</strong> the <code>ferrobase-dbx</code> scaffold provides expressions, params and placeholders, but there is no record model and no App-level builder; SQL and the filter renderer remain the supported path.</li>
@@ -161,15 +195,16 @@ a plugin should usually map them to an internal error instead.</p>
   <li><strong>Hooks:</strong> model hooks fire for records, collection writes, <code>_logs</code> request-activity rows and arbitrary tables written through <code>App::write_other_model</code> (ABI v3); raw SQL that bypasses the helper does not fire them.</li>
   <li><strong>Cancellation:</strong> the query deadline covers reads only; writes and transactions cannot be cancelled per statement.</li>
 </ul>
+
 <h2 id="dbx">Typed dbx API for plugins</h2>
 <p>Plugins should prefer the frozen
-<code>ferrobase_plugin_api::dbx</code> layer over hand-built SQL. It re-exports
-<code>Builder</code>, <code>SelectQuery</code>, <code>Query</code>,
-<code>DualBuilder</code>, <code>RawExpr</code>, <code>Model</code>/
-<code>ModelQuery</code>, DDL helpers, <code>Params</code>,
-<code>CancellationToken</code> and <code>DbxError</code>. Values are always
-bound as <code>?N</code> parameters; <code>RawExpr</code> is the explicit
-escape hatch for a pre-rendered <code>SqlExpr</code> from
-<code>ferrobase-filter</code>. See the
-<a href="/ferrobase/docs/rust-overview/">Rust overview</a> for the stable
-subset.</p>
+<code>ferrobase_plugin_api::dbx</code> layer over hand-built SQL.</p>
+<p>It re-exports <code>Builder</code>, <code>SelectQuery</code>, <code>Query</code>,
+<code>DualBuilder</code>, <code>RawExpr</code>, <code>Model</code>/<code>ModelQuery</code>,
+DDL helpers, <code>Params</code>, <code>CancellationToken</code> and
+<code>DbxError</code>.</p>
+<p>Values are always bound as <code>?N</code> parameters; <code>RawExpr</code> is
+the explicit escape hatch for a pre-rendered <code>SqlExpr</code> from
+<code>ferrobase-filter</code>.</p>
+<p>See the <a href="/ferrobase/docs/rust-overview/">Rust overview</a> for the
+stable subset.</p>

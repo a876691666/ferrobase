@@ -1,187 +1,138 @@
 <h1>Files upload and handling</h1>
-<p class="lede">A file field stores one or more generated filenames in the
-record; the bytes live outside the database, in the data directory or an S3
-bucket, and are served by the API. In PocketBase v0.42.3 stored files are
-public by default, and Ferrobase follows that model: a download needs no token
-unless the field itself is marked <code>protected</code>.</p>
-<h2 id="field-options">File field options</h2>
-<div class="table-wrap"><table><thead><tr><th>Option</th><th>Meaning</th><th>Default</th></tr></thead><tbody><tr><td><code>maxSize</code></td><td>Maximum size of a single file, in bytes</td><td>5 MiB (<code>5242880</code>)</td></tr><tr><td><code>maxSelect</code></td><td>How many files the field holds; <code>1</code> stores a plain string, more stores an array</td><td>1</td></tr><tr><td><code>mimeTypes</code></td><td>Allow-list checked against the <em>detected</em> content type</td><td>Empty, anything accepted</td></tr><tr><td><code>thumbs</code></td><td>Thumbnail sizes the API may serve for this field</td><td>Empty, only <code>100x100</code></td></tr><tr><td><code>protected</code></td><td>Require a short-lived file token to download</td><td><code>false</code></td></tr></tbody></table></div>
-<p><code>mimeTypes</code> entries are compared after normalizing case and
-parameters, and the aliases <code>image/jpg</code> and <code>image/jpeg</code>
-are treated as equal. Wildcards are not expanded: write the concrete types you
-accept. Detection reads the file's leading bytes (with the extension as a
-fallback), so renaming <code>payload.html</code> to <code>payload.png</code>
-does not pass an <code>image/png</code> rule.</p>
+<p class="lede">A file field stores generated filenames on the record; the bytes live outside the database, in the data directory or an S3 bucket, and the API serves them.</p>
+<p>Reach for it when a collection carries images or documents that clients upload and download. Stored files are public by default, as in PocketBase v0.42.3 — a download needs no token unless the field is marked <code>protected</code>.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#upload">Upload your first file</a> &mdash; one multipart <code>curl</code>.</li>
+  <li><a href="#field-options">File field options</a> &mdash; size, count, MIME, thumbnails.</li>
+  <li><a href="#protected">Protected files</a> &mdash; gating a field behind a token.</li>
+</ul>
+
 <h2 id="upload">Upload</h2>
-<p>File parts travel only in a <code>multipart/form-data</code> record create or
-update. The part name is the field name:</p>
+<p>File parts travel only in a <code>multipart/form-data</code> record create or update.</p>
 <pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/posts/records \
   -H &quot;Authorization: $TOKEN&quot; \
   -F &#x27;title=Hello&#x27; \
   -F &#x27;cover=@./cover.jpg&#x27; \
   -F &#x27;gallery=@./one.png&#x27; -F &#x27;gallery=@./two.png&#x27;</code></pre>
-<p>A JSON or urlencoded body can only keep names that already exist on the
-record or clear the field; a name that was never uploaded is rejected with
-<code>validation_invalid_file</code>, which is how PocketBase prevents clients
-from pointing a field at an arbitrary path. Zero-byte parts are valid, stored
-and served like any other file.</p>
-<p>Ordering and appending use the form modifiers: <code>field+</code> appends
-the new parts to the current ones, <code>+field</code> prepends them and
-<code>field-</code> removes the listed filenames. A single-value field keeps
-only the last surviving part, and parts that lose the selection are never
-persisted.</p>
-<p>An update that does not mention a file field keeps its current files, so a
-title-only <code>PATCH</code> never drops an upload. To keep a subset, submit
-the filenames you want to keep in the field and the rest are deleted; submit
-<code>[]</code> (or <code>&quot;&quot;</code> for a single-value field) to
-clear it. Validation and selection happen before any byte is written, so a
-failed upload leaves the record and the storage directory untouched.</p>
+<p>A part name is a field name, so <code>cover</code> and <code>gallery</code> above fill two different fields. A JSON or urlencoded body can only keep names that already exist on the record or clear the field; a name that was never uploaded is rejected with <code>validation_invalid_file</code>, which is how PocketBase prevents clients from pointing a field at an arbitrary path.</p>
+<p>Zero-byte parts are valid, stored and served like any other file.</p>
+
+<h2 id="field-options">File field options</h2>
+<p>Five options shape a file field. <code>maxSelect</code> also decides the JSON type: <code>1</code> stores a plain string, more stores an array.</p>
+<div class="table-wrap"><table><thead><tr><th>Option</th><th>Meaning</th><th>Default</th></tr></thead><tbody><tr><td><code>maxSize</code></td><td>Maximum size of a single file, in bytes</td><td>5 MiB (<code>5242880</code>)</td></tr><tr><td><code>maxSelect</code></td><td>How many files the field holds; <code>1</code> stores a plain string, more stores an array</td><td>1</td></tr><tr><td><code>mimeTypes</code></td><td>Allow-list checked against the <em>detected</em> content type</td><td>Empty, anything accepted</td></tr><tr><td><code>thumbs</code></td><td>Thumbnail sizes the API may serve for this field</td><td>Empty, only <code>100x100</code></td></tr><tr><td><code>protected</code></td><td>Require a short-lived file token to download</td><td><code>false</code></td></tr></tbody></table></div>
+<p><code>mimeTypes</code> entries are compared after normalizing case and parameters, and the aliases <code>image/jpg</code> and <code>image/jpeg</code> are treated as equal.</p>
+<p>Wildcards are not expanded: write the concrete types you accept. Detection reads the file's leading bytes (with the extension as a fallback), so renaming <code>payload.html</code> to <code>payload.png</code> does not pass an <code>image/png</code> rule.</p>
+
+<h3 id="ordering">Ordering and appending</h3>
+<p>Ordering and appending use the form modifiers: <code>field+</code> appends the new parts to the current ones, <code>+field</code> prepends them and <code>field-</code> removes the listed filenames.</p>
+<pre><code># Append two files without touching the existing ones
+curl -s -X PATCH http://127.0.0.1:8090/api/collections/posts/records/rec1 \
+  -H &quot;Authorization: $TOKEN&quot; \
+  -F &#x27;gallery+=@./three.png&#x27; -F &#x27;gallery+=@./four.png&#x27;</code></pre>
+<p>A single-value field keeps only the last surviving part, and parts that lose the selection are never persisted.</p>
+
+<h3 id="updates">Updates and clearing</h3>
+<p>An update that does not mention a file field keeps its current files, so a title-only <code>PATCH</code> never drops an upload.</p>
+<pre><code># Remove one file by name
+curl -s -X PATCH http://127.0.0.1:8090/api/collections/posts/records/rec1 \
+  -H &quot;Authorization: $TOKEN&quot; -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;gallery-&quot;: &quot;three_k3x9q0a1bc.png&quot;}&#x27;</code></pre>
+<p>To keep a subset, submit the filenames you want to keep in the field and the rest are deleted; submit <code>[]</code> (or <code>&quot;&quot;</code> for a single-value field) to clear it.</p>
+<p>Validation and selection happen before any byte is written, so a failed upload leaves the record and the storage directory untouched.</p>
+
+<h3 id="failures">Failures</h3>
+<p>Each rejected write answers with one validation code:</p>
 <div class="table-wrap"><table><thead><tr><th>Failure</th><th>Code</th></tr></thead><tbody><tr><td>File larger than <code>maxSize</code></td><td><code>validation_file_size_limit</code> with <code>file</code> and <code>maxSize</code></td></tr><tr><td>Content type not in <code>mimeTypes</code></td><td><code>validation_invalid_mime_type</code></td></tr><tr><td>More parts than <code>maxSelect</code></td><td><code>validation_too_many_files</code></td></tr><tr><td>Unknown filename in a JSON body</td><td><code>validation_invalid_file</code> with <code>invalidFiles</code></td></tr><tr><td>Required field cleared</td><td><code>validation_required</code></td></tr></tbody></table></div>
-<p>Record writes have a per-collection body limit instead of the global 32 MiB
-one: 32 MiB plus <code>maxSize &times; maxSelect</code> for every file field,
-plus the <code>maxSize</code> of every JSON and editor field. Exceeding it is a
-<code>413</code> with <code>Request entity too large.</code>, not a validation
-error.</p>
+
+<h3 id="body-limit">Body limit</h3>
+<p>Record writes have a per-collection body limit instead of the global 32 MiB one: 32 MiB plus <code>maxSize &times; maxSelect</code> for every file field, plus the <code>maxSize</code> of every JSON and editor field.</p>
+<p>Exceeding it is a <code>413</code> with <code>Request entity too large.</code>, not a validation error.</p>
+
 <h2 id="urls">File URLs</h2>
+<p>Every stored file is reachable through one path with three optional query parameters:</p>
 <pre><code>GET /api/files/{collection}/{recordId}/{filename}
 GET /api/files/{collection}/{recordId}/{filename}?thumb=100x300
 GET /api/files/{collection}/{recordId}/{filename}?download=1
 GET /api/files/{collection}/{recordId}/{filename}?token=&lt;file JWT&gt;</code></pre>
-<p>Filenames are generated on upload: the original name is reduced to a safe
-<code>snake_case</code> stem (at most 100 bytes, extension preserved and
-sanitized), and a 10-character random suffix is appended before the extension,
-so <code>My Photo.JPG</code> becomes <code>my_photo_k3x9q0a1bc.jpg</code>. The
-random part is what makes an unlisted URL unguessable; it is not an access
-control mechanism.</p>
-<p>The response content type comes from the stored metadata, with a few
-extension overrides so browsers render ambiguous types correctly
-(<code>.svg</code>, <code>.css</code>, <code>.js</code>,
-<code>.docx</code>, <code>.xlsx</code>, <code>.pptx</code>).
-<code>Content-Disposition</code> is <code>inline</code> for images, video,
-audio and PDF and <code>attachment</code> for everything else — and for any
-request with <code>?download=1</code>, which also uses the original filename.
-Every stored-file response carries a restrictive
-<code>Content-Security-Policy: default-src 'none'; ...; sandbox</code> and
-<code>X-Content-Type-Options: nosniff</code>, so an uploaded HTML or SVG file
-cannot execute script in the API origin even when it is displayed inline.</p>
-<p>There is no directory listing endpoint: the filenames are only discoverable
-through the record JSON (or a deliberately narrow <code>?fields=id,cover</code>
-projection), which is what keeps the random suffix useful. <code>?download=</code>
-accepts Go's boolean spellings (<code>1</code>, <code>t</code>,
-<code>true</code>, <code>0</code>, <code>false</code>); anything else is
-treated as false rather than rejected. Component names are validated before any
-filesystem access — at most 255 bytes per path segment, so a filename outside
-the generated grammar is a <code>404</code>, never a path traversal.</p>
+<p>Filenames are generated on upload: the original name is reduced to a safe <code>snake_case</code> stem (at most 100 bytes, extension preserved and sanitized), and a 10-character random suffix is appended before the extension, so <code>My Photo.JPG</code> becomes <code>my_photo_k3x9q0a1bc.jpg</code>.</p>
+<p>The random part is what makes an unlisted URL unguessable; it is not an access control mechanism.</p>
+<p>The response content type comes from the stored metadata, with a few extension overrides so browsers render ambiguous types correctly (<code>.svg</code>, <code>.css</code>, <code>.js</code>, <code>.docx</code>, <code>.xlsx</code>, <code>.pptx</code>).</p>
+<p><code>Content-Disposition</code> is <code>inline</code> for images, video, audio and PDF and <code>attachment</code> for everything else — and for any request with <code>?download=1</code>, which also uses the original filename.</p>
+<p>Every stored-file response carries a restrictive <code>Content-Security-Policy: default-src 'none'; ...; sandbox</code> and <code>X-Content-Type-Options: nosniff</code>, so an uploaded HTML or SVG file cannot execute script in the API origin even when it is displayed inline.</p>
+<p>There is no directory listing endpoint: the filenames are only discoverable through the record JSON (or a deliberately narrow <code>?fields=id,cover</code> projection), which is what keeps the random suffix useful. <code>?download=</code> accepts Go's boolean spellings (<code>1</code>, <code>t</code>, <code>true</code>, <code>0</code>, <code>false</code>); anything else is treated as false rather than rejected.</p>
+<p>Component names are validated before any filesystem access — at most 255 bytes per path segment, so a filename outside the generated grammar is a <code>404</code>, never a path traversal.</p>
+
 <h2 id="protected">Protected files and file tokens</h2>
-<p>Marking a field <code>protected: true</code> gates it behind a short-lived
-file token: the request bearer token is ignored, and access is decided by the
-record's <code>viewRule</code> evaluated as the token's owner.</p>
+<p>Marking a field <code>protected: true</code> gates it behind a short-lived file token. The request bearer token is ignored, and access is decided by the record's <code>viewRule</code> evaluated as the token's owner.</p>
 <pre><code>POST /api/files/token
 Authorization: &lt;auth token&gt;
 
 { &quot;token&quot;: &quot;&lt;file JWT&gt;&quot; }</code></pre>
-<p>The token is signed with the requesting record's <code>tokenKey</code> and
-its collection's <code>fileToken.secret</code>, and lives for
-<code>fileToken.duration</code> seconds (180 by default). Rotating the secret,
-changing the record's <code>tokenKey</code> (a password or email change does
-that) or deleting the record invalidates every token issued for it. The
-<code>exp</code> claim is enforced on read.</p>
-<p>The token identifies the <em>viewer</em>, not the file: any authenticated
-record can mint one, and the target record's <code>viewRule</code> is then
-evaluated as that viewer, with <code>@request.context</code> set to
-<code>protectedFile</code>. A <code>null</code> rule denies everyone but
-superusers, an empty rule makes the file public again, and a non-empty rule
-must match the record. Denials are reported as the generic <code>404</code>,
-never <code>403</code>, so a protected file's existence is not leaked. When the
-file lives on a view collection, authorization uses the view's rule and the
-bytes are resolved through the underlying base record, matching PocketBase's
-<code>FindRecordByViewFile</code>.</p>
+<h3 id="token-lifetime">Lifetime and invalidation</h3>
+<p>The token is signed with the requesting record's <code>tokenKey</code> and its collection's <code>fileToken.secret</code>, and lives for <code>fileToken.duration</code> seconds (180 by default).</p>
+<p>Rotating the secret, changing the record's <code>tokenKey</code> (a password or email change does that) or deleting the record invalidates every token issued for it. The <code>exp</code> claim is enforced on read.</p>
+<h3 id="token-viewer">The token identifies the viewer</h3>
+<p>The token identifies the <em>viewer</em>, not the file: any authenticated record can mint one, and the target record's <code>viewRule</code> is then evaluated as that viewer, with <code>@request.context</code> set to <code>protectedFile</code>.</p>
+<p>A <code>null</code> rule denies everyone but superusers, an empty rule makes the file public again, and a non-empty rule must match the record. Denials are reported as the generic <code>404</code>, never <code>403</code>, so a protected file's existence is not leaked.</p>
+<p>When the file lives on a view collection, authorization uses the view's rule and the bytes are resolved through the underlying base record, matching PocketBase's <code>FindRecordByViewFile</code>.</p>
+<p>Because the token is bound to the viewer's record rather than the file, a client can cache one for a few minutes and reuse it for a whole gallery, as long as the target records' <code>viewRule</code> admits that viewer.</p>
+
 <h2 id="thumbnails">Thumbnails</h2>
 <p><code>?thumb=</code> accepts PocketBase's six forms:</p>
 <div class="table-wrap"><table><thead><tr><th>Form</th><th>Result</th></tr></thead><tbody><tr><td><code>WxH</code></td><td>Crop to the box, anchored at the center</td></tr><tr><td><code>WxHt</code> / <code>WxHb</code></td><td>Crop anchored at the top / bottom</td></tr><tr><td><code>WxHf</code></td><td>Fit inside the box without cropping (never upscales)</td></tr><tr><td><code>0xH</code> / <code>Wx0</code></td><td>Resize to one dimension, preserving the aspect ratio</td></tr></tbody></table></div>
-<p>Only <code>100x100</code> plus the sizes listed in the field's
-<code>thumbs</code> are honoured; any other <code>thumb</code> value serves the
-original file, and so does a non-image file, a decode failure or a timeout — a
-thumbnail request never fails with <code>500</code>. Thumbnails are generated
-lazily on first request, written next to the original under
-<code>thumbs_&lt;filename&gt;/&lt;size&gt;_&lt;filename&gt;</code>, and served
-from there afterwards. Identical concurrent requests are coalesced, decodes are
-bounded by a semaphore, and sources above 100 megapixels are refused before
-decoding. Source formats are PNG, JPEG, GIF and WebP; the response
-<code>Last-Modified</code> is the thumbnail's own mtime.</p>
-<p>The encoded format follows the source: JPEG stays JPEG, GIF stays GIF, and
-everything else — PNG and WebP included — becomes PNG. A JPEG's EXIF orientation
-is applied before resizing, so portrait photos are not served sideways, and an
-animated GIF collapses to its first frame. The resampler, the PNG filters and
-the JPEG/GIF encoders are ports of the Go libraries PocketBase uses, and the
-differential fixtures compare encoded bytes, not just pixels.</p>
+<p>Only <code>100x100</code> plus the sizes listed in the field's <code>thumbs</code> are honoured; any other <code>thumb</code> value serves the original file.</p>
+<p>So does a non-image file, a decode failure or a timeout — a thumbnail request never fails with <code>500</code>.</p>
+<h3 id="thumb-storage">Generation and storage</h3>
+<p>Thumbnails are generated lazily on first request, written next to the original under <code>thumbs_&lt;filename&gt;/&lt;size&gt;_&lt;filename&gt;</code>, and served from there afterwards.</p>
+<p>Identical concurrent requests are coalesced, decodes are bounded by a semaphore, and sources above 100 megapixels are refused before decoding. Source formats are PNG, JPEG, GIF and WebP; the response <code>Last-Modified</code> is the thumbnail's own mtime.</p>
+<h3 id="thumb-encoding">Encoded format</h3>
+<p>The encoded format follows the source: JPEG stays JPEG, GIF stays GIF, and everything else — PNG and WebP included — becomes PNG.</p>
+<p>A JPEG's EXIF orientation is applied before resizing, so portrait photos are not served sideways, and an animated GIF collapses to its first frame.</p>
+<p>The resampler, the PNG filters and the JPEG/GIF encoders are ports of the Go libraries PocketBase uses, and the differential fixtures compare encoded bytes, not just pixels.</p>
+
 <h2 id="storage">Local and S3 storage</h2>
+<p>Local storage is the default; setting <code>settings.s3.enabled</code> moves the same file routes to a bucket.</p>
 <div class="table-wrap"><table><thead><tr><th>Setting</th><th>Behavior</th></tr></thead><tbody><tr><td>Local (default)</td><td><code>&lt;dataDir&gt;/storage/&lt;collectionId&gt;/&lt;recordId&gt;/&lt;filename&gt;</code>, with a <code>&lt;filename&gt;.attrs</code> JSON sidecar holding the content type, the original filename and metadata</td></tr><tr><td><code>settings.s3</code></td><td><code>enabled</code>, <code>bucket</code>, <code>region</code>, <code>endpoint</code>, <code>accessKey</code>, <code>secret</code>, <code>forcePathStyle</code></td></tr><tr><td>S3 protocol</td><td>AWS SigV4 signing, <code>PUT</code>/<code>GET</code>/<code>HEAD</code>/<code>DELETE</code>, multipart upload from 6 MiB, <code>ListObjectsV2</code> for directory deletes</td></tr><tr><td>Thumbnails</td><td>Stored as objects too, under the same per-record prefix</td></tr></tbody></table></div>
-<p>The S3 client is minimal on purpose: no SDK, no background sync, no CDN. Any
-read failure — a missing object, a <code>404</code> from the bucket, a transport
-error — collapses into the same API <code>404</code>, because the handler treats
-the object as absent rather than exposing bucket internals; only a backend that
-cannot be constructed at all (bad S3 settings) answers <code>500</code>.
-Enabling S3 takes effect on the next storage access — the backend is rebuilt
-when the settings snapshot changes — but existing objects are not migrated:
-switching backends is a deployment step, not a live move. The bucket must
-already exist; Ferrobase never creates it.</p>
-<p>Object keys are the same
-<code>&lt;collectionId&gt;/&lt;recordId&gt;/&lt;filename&gt;</code> paths the
-local backend uses, and requests are signed with SigV4 using
-<code>x-amz-content-sha256: UNSIGNED-PAYLOAD</code>, exactly as PocketBase
-signs them. Transient failures are not retried by default — one attempt per
-request, matching Go's client — but an operator can opt in with
-<code>FERROBASE_S3_MAX_ATTEMPTS</code>; when enabled, only idempotent calls
-(<code>GET</code>, <code>HEAD</code>, <code>PUT</code>, <code>DELETE</code>) are
-retried, and multipart uploads are aborted rather than left half-finished.
-<code>forcePathStyle</code> is what MinIO and most self-hosted gateways need.
-Deleting a record or collection lists the prefix and deletes every object in
-pagination order, so thumbnails and originals go together.</p>
+<p>The S3 client is minimal on purpose: no SDK, no background sync, no CDN. Any read failure — a missing object, a <code>404</code> from the bucket, a transport error — collapses into the same API <code>404</code>, because the handler treats the object as absent rather than exposing bucket internals; only a backend that cannot be constructed at all (bad S3 settings) answers <code>500</code>.</p>
+<p>Enabling S3 takes effect on the next storage access — the backend is rebuilt when the settings snapshot changes — but existing objects are not migrated: switching backends is a deployment step, not a live move. The bucket must already exist; Ferrobase never creates it.</p>
+<p>Object keys are the same <code>&lt;collectionId&gt;/&lt;recordId&gt;/&lt;filename&gt;</code> paths the local backend uses, and requests are signed with SigV4 using <code>x-amz-content-sha256: UNSIGNED-PAYLOAD</code>, exactly as PocketBase signs them.</p>
+<p>Transient failures are not retried by default — one attempt per request, matching Go's client — but an operator can opt in with <code>FERROBASE_S3_MAX_ATTEMPTS</code>; when enabled, only idempotent calls (<code>GET</code>, <code>HEAD</code>, <code>PUT</code>, <code>DELETE</code>) are retried, and multipart uploads are aborted rather than left half-finished.</p>
+<p><code>forcePathStyle</code> is what MinIO and most self-hosted gateways need. Deleting a record or collection lists the prefix and deletes every object in pagination order, so thumbnails and originals go together.</p>
+
 <h2 id="range">Range and caching</h2>
-<p>Downloads behave like Go's <code>http.ServeContent</code>: the response
-carries <code>Accept-Ranges: bytes</code>, <code>Last-Modified</code> and
-<code>Cache-Control: max-age=2592000, stale-while-revalidate=86400</code>, and
-<strong>no <code>ETag</code></strong> is ever emitted for stored files.
-Conditional requests therefore key on the modification date:
-<code>If-Modified-Since</code> (or <code>If-None-Match: *</code>) produces a
-bodyless <code>304</code> that keeps the metadata headers,
-<code>If-Match</code>/<code>If-Unmodified-Since</code> produce
-<code>412</code>, and an unsatisfiable range produces <code>416</code>.</p>
-<p><code>Range</code> supports open, suffix and bounded forms, a single range
-answers <code>206</code> with <code>Content-Range</code>, and multiple ranges
-answer a <code>multipart/byteranges</code> body. <code>If-Range</code> is
-honoured against the last modification date, and <code>HEAD</code> returns the
-full metadata without a body. Local files are opened and seeked; S3 objects are
-fetched with a single ranged <code>GET</code> positioned at the negotiated
-offset, so a large download streams without buffering the object in memory.</p>
+<p>Downloads behave like Go's <code>http.ServeContent</code>: the response carries <code>Accept-Ranges: bytes</code>, <code>Last-Modified</code> and <code>Cache-Control: max-age=2592000, stale-while-revalidate=86400</code>, and <strong>no <code>ETag</code></strong> is ever emitted for stored files.</p>
+<pre><code># A bounded range and a conditional revalidation
+curl -s -D - -o /dev/null \
+  -H &#x27;Range: bytes=0-1023&#x27; \
+  http://127.0.0.1:8090/api/files/posts/rec1/cover_k3x9q0a1bc.jpg
+
+curl -s -D - -o /dev/null \
+  -H &#x27;If-Modified-Since: Wed, 03 Dec 2025 10:00:00 GMT&#x27; \
+  http://127.0.0.1:8090/api/files/posts/rec1/cover_k3x9q0a1bc.jpg</code></pre>
+<p>Conditional requests therefore key on the modification date: <code>If-Modified-Since</code> (or <code>If-None-Match: *</code>) produces a bodyless <code>304</code> that keeps the metadata headers, <code>If-Match</code>/<code>If-Unmodified-Since</code> produce <code>412</code>, and an unsatisfiable range produces <code>416</code>.</p>
+<p><code>Range</code> supports open, suffix and bounded forms, a single range answers <code>206</code> with <code>Content-Range</code>, and multiple ranges answer a <code>multipart/byteranges</code> body.</p>
+<p><code>If-Range</code> is honoured against the last modification date, and <code>HEAD</code> returns the full metadata without a body. Local files are opened and seeked; S3 objects are fetched with a single ranged <code>GET</code> positioned at the negotiated offset, so a large download streams without buffering the object in memory.</p>
+
 <h2 id="cleanup">Replace, delete and cleanup</h2>
+<p>Every write that changes a file field also reconciles the bytes.</p>
 <div class="table-wrap"><table><thead><tr><th>Action</th><th>Effect on bytes</th></tr></thead><tbody><tr><td>PATCH with new parts</td><td>New files are stored; filenames no longer present in the field are deleted, including their thumbnails</td></tr><tr><td>PATCH with <code>field-</code> or <code>[]</code>/<code>&quot;&quot;</code></td><td>The listed or all filenames are removed and their blobs deleted</td></tr><tr><td>DELETE record</td><td>The record directory (files and thumbnails) is removed after the transaction commits</td></tr><tr><td>DELETE collection</td><td>The collection directory is removed after the metadata row and table are gone</td></tr><tr><td>Truncate collection</td><td>Rows are deleted with a raw <code>DELETE FROM</code>; blobs stay on disk</td></tr></tbody></table></div>
-<p>Cleanup is deferred until the transaction commits, so a rolled-back update or
-a failed cascade delete keeps its files. Nothing scans storage for orphans: a
-crash between the object write and the record commit, or a truncate, can leave
-bytes that no record references, and reclaiming them means deleting the
-collection directory or the bucket prefix yourself.</p>
+<p>Cleanup is deferred until the transaction commits, so a rolled-back update or a failed cascade delete keeps its files.</p>
+<p>Nothing scans storage for orphans: a crash between the object write and the record commit, or a truncate, can leave bytes that no record references, and reclaiming them means deleting the collection directory or the bucket prefix yourself.</p>
+
 <h2 id="records">Files, views and backups</h2>
-<p>A file field is serialized as the stored filename when <code>maxSelect</code>
-is 1 and as an array of filenames otherwise; an empty field is <code>&quot;&quot;</code>
-or <code>[]</code>. Clients build download URLs from those names, so a
-<code>fields</code> projection that omits the file field also removes the means
-to fetch it. Realtime payloads carry the same JSON, so a subscriber learns a new
-filename as soon as the record is broadcast.</p>
-<p>Batch requests accept multipart bodies, which is how several records with
-uploads are created in one transaction: if any request in the batch fails, every
-database change rolls back together (a blob already written stays behind, as
-noted above). A view collection can expose file fields selected by its query,
-but it is read-only — uploads still go to the base record, and downloads resolve
-through that record, with the view's <code>viewRule</code> deciding authorization
-for protected fields.</p>
-<p>A local backup is a zip archive of the data directory and contains the
-<code>storage/</code> tree next to <code>data.db</code>, so a restore brings the
-uploads back with the records. With S3 enabled the record files live in the
-bucket instead and are not part of that archive: back the bucket up with its own
-tooling and keep it and <code>data.db</code> in step when restoring.</p>
+<h3 id="json-values">File values in JSON</h3>
+<p>A file field is serialized as the stored filename when <code>maxSelect</code> is 1 and as an array of filenames otherwise; an empty field is <code>&quot;&quot;</code> or <code>[]</code>.</p>
+<p>Clients build download URLs from those names, so a <code>fields</code> projection that omits the file field also removes the means to fetch it. Realtime payloads carry the same JSON, so a subscriber learns a new filename as soon as the record is broadcast.</p>
+<h3 id="batch">Batch requests and views</h3>
+<p>Batch requests accept multipart bodies, which is how several records with uploads are created in one transaction: if any request in the batch fails, every database change rolls back together (a blob already written stays behind, as noted above).</p>
+<p>A view collection can expose file fields selected by its query, but it is read-only — uploads still go to the base record, and downloads resolve through that record, with the view's <code>viewRule</code> deciding authorization for protected fields.</p>
+<h3 id="backups">Backups</h3>
+<p>A local backup is a zip archive of the data directory and contains the <code>storage/</code> tree next to <code>data.db</code>, so a restore brings the uploads back with the records.</p>
+<p>With S3 enabled the record files live in the bucket instead and are not part of that archive: back the bucket up with its own tooling and keep it and <code>data.db</code> in step when restoring.</p>
+
 <h2 id="examples">Examples</h2>
+<p>Three end-to-end calls cover the daily work: append, remove by name, and fetch a protected thumbnail.</p>
 <pre><code># Append two files without touching the existing ones
 curl -s -X PATCH http://127.0.0.1:8090/api/collections/posts/records/rec1 \
   -H &quot;Authorization: $TOKEN&quot; \
@@ -197,6 +148,3 @@ TOKEN=$(curl -s -X POST http://127.0.0.1:8090/api/files/token \
   -H &quot;Authorization: $AUTH&quot; | jq -r .token)
 curl -s -o out.jpg \
   &quot;http://127.0.0.1:8090/api/files/posts/rec1/cover_k3x9q0a1bc.jpg?token=$TOKEN&amp;thumb=300x200f&quot;</code></pre>
-<p>Because the token is bound to the viewer's record rather than the file, a
-client can cache one for a few minutes and reuse it for a whole gallery, as
-long as the target records' <code>viewRule</code> admits that viewer.</p>

@@ -2,13 +2,34 @@
 <p class="lede">Request and application logs live in the auxiliary SQLite
 database and are exposed to superusers through a list, a detail view, hourly
 stats and a truncate call.</p>
+<p>Read them when you are debugging a failing request, auditing who called what,
+or charting an error rate over time.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#list">List the newest entries</a> &mdash; one request, one
+  page.</li>
+  <li><a href="#filters">Filter and sort</a> &mdash; the record DSL, applied to
+  log fields.</li>
+</ul>
+<pre><code>GET /api/logs?page=1&amp;perPage=50&amp;sort=-created
+Authorization: &lt;superuser token&gt;
+
+{
+  &quot;page&quot;: 1,
+  &quot;perPage&quot;: 50,
+  &quot;totalItems&quot;: 4,
+  &quot;totalPages&quot;: 1,
+  &quot;items&quot;: [ &hellip; ]
+}</code></pre>
+
 <h2 id="endpoints">Endpoints</h2>
+<p>Four routes cover the whole surface:</p>
 <div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/logs</code></td><td>Paginated, filterable log list</td></tr><tr><td>GET</td><td><code>/api/logs/{id}</code></td><td>One log entry</td></tr><tr><td>GET</td><td><code>/api/logs/stats</code></td><td>Hourly totals</td></tr><tr><td>DELETE</td><td><code>/api/logs</code></td><td>Truncate the log table</td></tr></tbody></table></div>
 <p>All four are superuser-only: a guest gets
 <code>401 The request requires valid record authorization token.</code> and a
 regular auth record gets
-<code>403 The authorized record is not allowed to perform this action.</code>
-The rows are read from <code>pb_data/auxiliary.db</code>, table
+<code>403 The authorized record is not allowed to perform this action.</code></p>
+<p>The rows are read from <code>pb_data/auxiliary.db</code>, table
 <code>_logs</code> &mdash; a separate database from <code>data.db</code>, so
 truncating logs never touches application data. The schema is:</p>
 <pre><code>CREATE TABLE IF NOT EXISTS `_logs` (
@@ -19,11 +40,13 @@ truncating logs never touches application data. The schema is:</p>
     `created` TEXT DEFAULT (strftime(&#x27;%Y-%m-%d %H:%M:%fZ&#x27;)) NOT NULL
 );</code></pre>
 <p>There is no <code>updated</code> column: a log row is immutable once written,
-so no entry ever carries an <code>updated</code> field. Rows are also written
-asynchronously through a batched writer (one transaction per flush, at most 200
-entries or roughly three seconds of batching), which is why a log for a request
-you just made may take a moment to appear. The queue is bounded at 1024 entries
-and drops new entries when it is full rather than blocking the request.</p>
+so no entry ever carries an <code>updated</code> field.</p>
+<p>Rows are written asynchronously through a batched writer (one transaction per
+flush, at most 200 entries or roughly three seconds of batching), which is why a
+log for a request you just made may take a moment to appear.</p>
+<p>The queue is bounded at 1024 entries and drops new entries when it is full
+rather than blocking the request.</p>
+
 <h2 id="model">Log entry shape</h2>
 <p>The list returns whole entries; the detail endpoint returns one. Both use the
 same object, which matches PocketBase's <code>Log</code> model:</p>
@@ -52,16 +75,20 @@ path. Request logs use these attributes:</p>
 <div class="table-wrap"><table><thead><tr><th>Attribute</th><th>Value</th></tr></thead><tbody><tr><td><code>type</code></td><td><code>&quot;request&quot;</code> for activity logs</td></tr><tr><td><code>method</code>, <code>url</code></td><td>Upper-case HTTP method and the request URI including the query string</td></tr><tr><td><code>status</code></td><td>Numeric response status</td></tr><tr><td><code>execTime</code></td><td>Handler duration in <strong>milliseconds</strong> as a float</td></tr><tr><td><code>auth</code></td><td>Authenticated collection name, or an empty string for a guest</td></tr><tr><td><code>authId</code></td><td>Only present when <code>settings.logs.logAuthId</code> is enabled</td></tr><tr><td><code>userIP</code>, <code>remoteIP</code></td><td>Both omitted when <code>settings.logs.logIP</code> is disabled</td></tr><tr><td><code>referer</code>, <code>userAgent</code></td><td>Truncated request headers, empty strings when absent</td></tr><tr><td><code>error</code>, <code>details</code></td><td>Only on failures: the public message and the internal detail (often <code>null</code>)</td></tr></tbody></table></div>
 <p>The <code>message</code> of a request log is <code>METHOD url</code> with the
 URI percent-decoded; the status is <em>not</em> part of the message. Successful
-requests (status 200&ndash;399) log at info, failures at error. Successful calls to
-<code>/api/logs*</code>, to <code>GET /api/realtime</code>, to the OAuth2 redirect
-and to static/UI files are skipped to avoid noise; their failures are still
-recorded, CORS preflights are never recorded, and <code>/api/health</code> is
-recorded like any other route.</p>
+requests (status 200&ndash;399) log at info, failures at error.</p>
+<p>Successful calls to <code>/api/logs*</code>, to <code>GET /api/realtime</code>,
+to the OAuth2 redirect and to static/UI files are skipped to avoid noise; their
+failures are still recorded.</p>
+<p>CORS preflights are never recorded, and <code>/api/health</code> is recorded
+like any other route.</p>
+
 <h2 id="list">List, filter, sort and paginate</h2>
 <pre><code>GET /api/logs?page=1&amp;perPage=50
   &amp;filter=level &gt;= 8 &amp;&amp; created &gt;= &quot;2026-01-01 00:00:00.000Z&quot;
   &amp;sort=-created</code></pre>
 <div class="table-wrap"><table><thead><tr><th>Parameter</th><th>Default</th><th>Notes</th></tr></thead><tbody><tr><td><code>page</code></td><td><code>1</code></td><td>Values <code>&le; 0</code> normalize to <code>1</code></td></tr><tr><td><code>perPage</code></td><td><code>30</code></td><td><code>&le; 0</code> becomes <code>30</code>; above <code>1000</code> is capped at <code>1000</code></td></tr><tr><td><code>filter</code></td><td><em>none</em></td><td>Full filter DSL, at most 3500 bytes</td></tr><tr><td><code>sort</code></td><td><em>natural</em></td><td>Comma separated, at most 8 fields</td></tr><tr><td><code>skipTotal</code></td><td><code>false</code></td><td>Skips the count queries and reports <code>-1</code> totals</td></tr></tbody></table></div>
+
+<h3 id="pagination">The page envelope</h3>
 <p>The envelope is the same pagination shape as the record API:</p>
 <pre><code>{
   &quot;page&quot;: 1,
@@ -120,26 +147,31 @@ failure, newest first:</p>
     }
   ]
 }</code></pre>
-<p>Note that only the failing entry carries <code>error</code> and
-<code>details</code>, and that <code>data</code> never contains the response
-body. The logged <code>url</code> is the full request URI, including the query
+<p>Only the failing entry carries <code>error</code> and <code>details</code>,
+and <code>data</code> never contains the response body.</p>
+<p>The logged <code>url</code> is the full request URI, including the query
 string, so a token passed in the query (for example a backup download
 <code>?token=</code>) does appear in the log &mdash; which is one more reason
 file tokens are short-lived.</p>
+
+<h3 id="skip-total">skipTotal</h3>
 <p><code>skipTotal=1</code> (or <code>true</code>, <code>t</code>,
 <code>TRUE</code>) leaves the counts unexecuted and returns
 <code>&quot;totalItems&quot;: -1</code> and <code>&quot;totalPages&quot;: -1</code>
-while still returning the requested page slice. An empty table answers
-<code>200</code> with <code>&quot;items&quot;: []</code>,
+while still returning the requested page slice.</p>
+<p>An empty table answers <code>200</code> with <code>&quot;items&quot;: []</code>,
 <code>&quot;totalItems&quot;: 0</code> and
 <code>&quot;totalPages&quot;: 0</code>.</p>
+
+<h3 id="pagination-parsing">Pagination errors</h3>
 <p>Pagination parameters are parsed with Go's <code>strconv</code> semantics, so
 a leading <code>+</code> is accepted and a non-numeric value is a
 <code>400</code>. That error uses the generic envelope
-<code>Something went wrong while processing your request.</code>; the precise
-parser message (for example
+<code>Something went wrong while processing your request.</code></p>
+<p>The precise parser message (for example
 <code>strconv.Atoi: parsing &quot;abc&quot;: invalid syntax</code>) is kept in the
 request log's <code>details</code> attribute instead of the response body.</p>
+
 <h2 id="filters">Filters</h2>
 <p>Log filters use the same expression language as record filters &mdash; the
 same comparison operators, <code>&amp;&amp;</code>, <code>||</code>, parentheses
@@ -163,56 +195,70 @@ filter=data.auth=&#x27;_superusers&#x27;
 filter=created&gt;=&quot;2026-11-30 00:00:00.000Z&quot;</code></pre>
 <p>A <code>data.*</code> path becomes a <code>json_extract</code> call, with
 numeric segments treated as array indexes
-(<code>data.items.0.id</code> reads <code>$.items[0].id</code>). Only
-alphanumeric characters, <code>_</code> and <code>:</code> are allowed in a path
-segment; anything else fails to resolve. The extracted value keeps its SQLite
-type, so <code>data.status=404</code> and <code>data.execTime&gt;500</code>
-compare numerically while <code>data.auth=&#x27;_superusers&#x27;</code> compares as
-text. An unknown identifier, an incomplete
-expression or unbalanced parentheses is a <code>400</code> with the generic
-envelope, while the readable parser text (for example
+(<code>data.items.0.id</code> reads <code>$.items[0].id</code>).</p>
+<p>Only alphanumeric characters, <code>_</code> and <code>:</code> are allowed in
+a path segment; anything else fails to resolve.</p>
+<p>The extracted value keeps its SQLite type, so <code>data.status=404</code> and
+<code>data.execTime&gt;500</code> compare numerically while
+<code>data.auth=&#x27;_superusers&#x27;</code> compares as text.</p>
+<p>An unknown identifier, an incomplete expression or unbalanced parentheses is a
+<code>400</code> with the generic envelope, while the readable parser text (for
+example
 <code>invalid left operand &quot;nope&quot; - failed to resolve field &quot;nope&quot;</code>)
-goes to the request log. A filter longer than 3500 bytes is rejected before
-parsing with the same generic envelope and
-<code>max filter length limit reached</code> as the logged detail.</p>
+goes to the request log.</p>
+<p>A filter longer than 3500 bytes is rejected before parsing with the same
+generic envelope and <code>max filter length limit reached</code> as the logged
+detail.</p>
+
+<h3 id="created">The created field</h3>
 <p><code>created</code> is stored and compared as text in PocketBase's UTC
 layout, <code>YYYY-MM-DD HH:MM:SS.mmmZ</code>, so a range filter should use that
-exact shape: <code>created&gt;=&quot;2026-11-30 00:00:00.000Z&quot;</code>. Because
-the values are zero-padded, lexicographic ordering is chronological, which is
-also why <code>sort=created</code> works. The timestamp is stamped when the
-request completes, not when the batch is flushed, so entries keep their true
-event order even when several share one write.</p>
+exact shape: <code>created&gt;=&quot;2026-11-30 00:00:00.000Z&quot;</code>.</p>
+<p>Because the values are zero-padded, lexicographic ordering is chronological,
+which is also why <code>sort=created</code> works.</p>
+<p>The timestamp is stamped when the request completes, not when the batch is
+flushed, so entries keep their true event order even when several share one
+write.</p>
+
 <h2 id="sort">Sorting</h2>
 <p>Sort fields are <code>id</code>, <code>created</code>, <code>level</code>,
 <code>message</code> and <code>data</code>, plus <code>@rowid</code> (the
 internal row order) and <code>@random</code>. Prefix a field with <code>-</code>
 for descending or <code>+</code> for ascending; surrounding whitespace is
-ignored, so <code>sort=%20level%20</code> works. Multiple fields are allowed and
-tie-break in the order given &mdash; <code>sort=-created,level</code> is the
-common combination. <code>@random</code> ignores the direction and shuffles.</p>
+ignored, so <code>sort=%20level%20</code> works.</p>
 <pre><code>GET /api/logs?sort=-created,level&amp;perPage=2
 GET /api/logs?sort=-@rowid        # what the dashboard uses
 GET /api/logs?sort=-level&amp;filter=(level&gt;=8)</code></pre>
+<p>Multiple fields are allowed and tie-break in the order given &mdash;
+<code>sort=-created,level</code> is the common combination.
+<code>@random</code> ignores the direction and shuffles.</p>
 <p>An unknown field fails the whole query, even when it is the second field:
 <code>sort=created,nope</code> is a <code>400</code> with
 <code>invalid sort field &quot;nope&quot;</code> in the request log. More than
 eight sort expressions is a <code>400</code> with
-<code>max sort expressions limit reached</code>. Omitting <code>sort</code> gives the
-natural order, <code>rowid</code> ascending &mdash; insertion order.</p>
+<code>max sort expressions limit reached</code>.</p>
+<p>Omitting <code>sort</code> gives the natural order, <code>rowid</code>
+ascending &mdash; insertion order.</p>
+
+<h3 id="rowid">@rowid versus created</h3>
 <p><code>@rowid</code> is the implicit SQLite row id, i.e. insert order. It is
 stable and cheap to sort, which is why the dashboard requests
-<code>sort=-@rowid</code> to show the newest rows first. It is not identical to
-<code>created</code> ordering, because <code>created</code> is stamped at event
-time while rows are inserted later in batches.</p>
+<code>sort=-@rowid</code> to show the newest rows first.</p>
+<p>It is not identical to <code>created</code> ordering, because
+<code>created</code> is stamped at event time while rows are inserted later in
+batches.</p>
+
 <h2 id="view">View one entry</h2>
 <pre><code>GET /api/logs/n0zfs6pjr0er00e
 Authorization: &lt;superuser token&gt;
 
 { &quot;id&quot;: &quot;n0zfs6pjr0er00e&quot;, &quot;created&quot;: &quot;&hellip;&quot;, &quot;level&quot;: 8,
   &quot;message&quot;: &quot;GET /api/nope&quot;, &quot;data&quot;: { &hellip; } }</code></pre>
-<p>The response is the bare entry, not an envelope. An id that does not exist
-answers <code>404 The requested resource wasn't found.</code>; the request log
-records <code>sql: no rows in result set</code> as the detail, matching Go.</p>
+<p>The response is the bare entry, not an envelope.</p>
+<p>An id that does not exist answers
+<code>404 The requested resource wasn't found.</code>; the request log records
+<code>sql: no rows in result set</code> as the detail, matching Go.</p>
+
 <h2 id="stats">Stats</h2>
 <pre><code>GET /api/logs/stats
 GET /api/logs/stats?filter=(level&gt;=8)
@@ -223,13 +269,16 @@ GET /api/logs/stats?filter=(level&gt;=8)
 <p>Stats group the matching rows into UTC hour buckets, ascending by date, with
 the hour zeroed (<code>HH:00:00.000Z</code>). The optional
 <code>filter</code> accepts the same DSL as the list, so a per-hour error rate
-is one query away. Only <code>GET</code> and <code>HEAD</code> are served
+is one query away.</p>
+<p>Only <code>GET</code> and <code>HEAD</code> are served
 (<code>OPTIONS</code> stays the CORS preflight <code>204</code>): any other
 method, including <code>DELETE</code>, is a <code>404</code> &mdash; checked
 before authentication, so a stray <code>DELETE /api/logs/stats</code> can never
-truncate the table. An invalid filter here answers
+truncate the table.</p>
+<p>An invalid filter here answers
 <code>400 Invalid filter format.</code>, which is a more specific message than
 the list endpoint's.</p>
+
 <h2 id="levels">Levels</h2>
 <p><code>level</code> stores Go's <code>slog</code> integer, so comparisons are
 numeric:</p>
@@ -237,9 +286,11 @@ numeric:</p>
 <p><code>level &gt;= 8</code> is therefore "errors only" and
 <code>level &gt;= 4</code> adds warnings. Levels are not validated on write, so
 a custom integer is possible; the four values above are what the dashboard
-switches on. <code>settings.logs.minLevel</code> drops anything below the
-configured level before it is queued, and the default <code>0</code> keeps info
-and above from being filtered out.</p>
+switches on.</p>
+<p><code>settings.logs.minLevel</code> drops anything below the configured level
+before it is queued, and the default <code>0</code> keeps info and above from
+being filtered out.</p>
+
 <h2 id="truncate">Truncate</h2>
 <pre><code>DELETE /api/logs
 Authorization: &lt;superuser token&gt;
@@ -247,10 +298,13 @@ Authorization: &lt;superuser token&gt;
 # 204 No Content</code></pre>
 <p>Truncate deletes every row and returns <code>204</code>. It is immediate and
 irreversible, and it does not vacuum the database file, so the space is reused
-by later inserts rather than returned to disk. Because the writer batches
-entries, a log queued just before the call may land after it &mdash; if you need
-a guaranteed empty table, truncate and then re-check the list. The list
-afterwards is <code>{&quot;items&quot;: [], &quot;page&quot;: 1, &quot;perPage&quot;: 30, &quot;totalItems&quot;: 0, &quot;totalPages&quot;: 0}</code>.</p>
+by later inserts rather than returned to disk.</p>
+<p>Because the writer batches entries, a log queued just before the call may land
+after it &mdash; if you need a guaranteed empty table, truncate and then re-check
+the list.</p>
+<p>The list afterwards is
+<code>{&quot;items&quot;: [], &quot;page&quot;: 1, &quot;perPage&quot;: 30, &quot;totalItems&quot;: 0, &quot;totalPages&quot;: 0}</code>.</p>
+
 <h2 id="retention">Retention and size limits</h2>
 <p>Retention is configuration, not an API call. <code>settings.logs</code>
 controls both what is written and what the cleanup job removes:</p>
@@ -258,11 +312,12 @@ controls both what is written and what the cleanup job removes:</p>
 <p>The <code>__pbLogsCleanup__</code> job runs every six hours
 (<code>0 */6 * * *</code>) and applies <code>maxDays</code> and
 <code>minLevel</code> to the existing table; it can also be triggered
-immediately with <code>POST /api/crons/__pbLogsCleanup__</code>. On the write
-side, a message is cut at 8000 bytes and a <code>data</code> payload above the
-configured cap drops attributes in key order until it fits, gaining
-<code>&quot;__pb_truncated__&quot;: true</code> so a truncated payload is
+immediately with <code>POST /api/crons/__pbLogsCleanup__</code>.</p>
+<p>On the write side, a message is cut at 8000 bytes and a <code>data</code>
+payload above the configured cap drops attributes in key order until it fits,
+gaining <code>&quot;__pb_truncated__&quot;: true</code> so a truncated payload is
 recognisable instead of silently incomplete.</p>
+
 <h2 id="errors">Errors</h2>
 <div class="table-wrap"><table><thead><tr><th>Status</th><th>Message</th><th>Cause</th></tr></thead><tbody><tr><td><code>400</code></td><td><code>Something went wrong while processing your request.</code></td><td>Bad <code>page</code>/<code>perPage</code>/<code>skipTotal</code>, unknown sort field, too many sort fields, invalid filter</td></tr><tr><td><code>400</code></td><td><code>Invalid filter format.</code></td><td>Invalid filter on <code>/api/logs/stats</code> only</td></tr><tr><td><code>401</code></td><td><code>The request requires valid record authorization token.</code></td><td>No token</td></tr><tr><td><code>403</code></td><td><code>The authorized record is not allowed to perform this action.</code></td><td>Non-superuser token</td></tr><tr><td><code>404</code></td><td><code>The requested resource wasn't found.</code></td><td>Unknown log id, or an unsupported method on a logs path</td></tr><tr><td><code>500</code></td><td><code>Failed to open logs database.</code></td><td>The auxiliary database could not be opened</td></tr><tr><td><code>500</code></td><td><code>Something went wrong while processing your request.</code></td><td>A read, count or truncate failed</td></tr></tbody></table></div>
 <pre><code>GET /api/logs?filter=level&gt;=
@@ -273,6 +328,7 @@ recognisable instead of silently incomplete.</p>
 <p>For these log errors the <code>data</code> object is empty; the actionable
 detail is written to the request log, which is why debugging a rejected filter
 usually means reading the log entry for the failed call.</p>
+
 <h2 id="examples">Examples</h2>
 <pre><code># the last 20 errors
 curl -sG http://127.0.0.1:8090/api/logs \

@@ -1,17 +1,15 @@
 <h1>Rust Filesystem</h1>
-<p class="lede"><code>ferrobase-files</code> is one <code>Storage</code> handle over
-two backends: the local <code>&lt;dataDir&gt;/storage</code> tree or an
-S3-compatible bucket. The API uses it for record files, and a plugin can use the
-same save, stream, thumbnail and delete surface without mounting a route.</p>
+<p class="lede"><code>ferrobase-files</code> is one <code>Storage</code> handle over two backends: the local <code>&lt;dataDir&gt;/storage</code> tree or an S3-compatible bucket.</p>
+<p>Use it when a plugin or an offline tool has to save, stream, thumbnail or delete record files without mounting a route. The API uses the same handle.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#save">Save your first file</a> &mdash; bytes in, a stored name out.</li>
+  <li><a href="#read">Read and stream</a> &mdash; buffered, ranged or metadata only.</li>
+  <li><a href="#errors">Errors</a> &mdash; the typed failures to map.</li>
+</ul>
+
 <h2 id="storage">Getting a storage handle</h2>
-<p><code>app.storage()</code> returns <code>Arc&lt;Storage&gt;</code> for the
-current settings snapshot. With <code>settings.s3.enabled</code> false it is a
-local store rooted at <code>&lt;dataDir&gt;/storage</code>; with it true the
-same handle talks to the configured bucket and validates the configuration
-eagerly. The backend is cached per snapshot and rebuilt after
-<code>save_settings</code>/<code>reload_settings</code>, so a settings change
-takes effect on the next call without a restart — and without migrating bytes
-that are already stored.</p>
+<p><code>app.storage()</code> returns <code>Arc&lt;Storage&gt;</code> for the current settings snapshot. In an async handler, use the <code>spawn_blocking</code> facade instead.</p>
 <pre><code>let storage = app.storage()?;              // Arc&lt;Storage&gt;, cheap to clone
 
 // In an async handler use the spawn_blocking facade instead.
@@ -20,22 +18,20 @@ let async_storage = app.async_storage()?;
 // Standalone use (tests, examples, an offline migration): the argument is the
 // data directory, not the storage subdirectory.
 let standalone = ferrobase_files::Storage::local(&quot;/srv/ferrobase/pb_data&quot;)?;</code></pre>
-<p>Files are addressed by a flat key made of the collection id, the record id
-and the stored filename, which is also the on-disk path:</p>
+<p>With <code>settings.s3.enabled</code> false the handle is a local store rooted at <code>&lt;dataDir&gt;/storage</code>; with it true the same handle talks to the configured bucket and validates the configuration eagerly.</p>
+<p>The backend is cached per snapshot and rebuilt after <code>save_settings</code>/<code>reload_settings</code>, so a settings change takes effect on the next call without a restart — and without migrating bytes that are already stored.</p>
+
+<h2 id="keys">File keys</h2>
+<p>Files are addressed by a flat key made of the collection id, the record id and the stored filename, which is also the on-disk path:</p>
 <pre><code>&lt;dataDir&gt;/storage/&lt;collectionId&gt;/&lt;recordId&gt;/&lt;filename&gt;
 &lt;dataDir&gt;/storage/&lt;collectionId&gt;/&lt;recordId&gt;/&lt;filename&gt;.attrs
 &lt;dataDir&gt;/storage/&lt;collectionId&gt;/&lt;recordId&gt;/thumbs_&lt;filename&gt;/&lt;size&gt;_&lt;filename&gt;</code></pre>
-<p>The <code>.attrs</code> sidecar is a small JSON document with the stored
-content type, free-form metadata (including the original upload name) and a
-base64 MD5 digest; size and modification time come from the filesystem or S3
-metadata, not from the sidecar. Its shape is byte-compatible with PocketBase's
-<code>fileblob</code> driver, so the same data directory can be served by either
-implementation, including its thumbnails. The helper functions
-<code>storage_root</code>, <code>record_key</code>, <code>file_key</code>,
-<code>thumbs_dir_key</code> and <code>thumb_key</code> build and validate those
-keys; prefer them over string concatenation, because they reject traversal,
-absolute paths, control characters and reserved names.</p>
+<p>The <code>.attrs</code> sidecar is a small JSON document with the stored content type, free-form metadata (including the original upload name) and a base64 MD5 digest; size and modification time come from the filesystem or S3 metadata, not from the sidecar.</p>
+<p>Its shape is byte-compatible with PocketBase's <code>fileblob</code> driver, so the same data directory can be served by either implementation, including its thumbnails.</p>
+<p>The helper functions <code>storage_root</code>, <code>record_key</code>, <code>file_key</code>, <code>thumbs_dir_key</code> and <code>thumb_key</code> build and validate those keys; prefer them over string concatenation, because they reject traversal, absolute paths, control characters and reserved names.</p>
+
 <h2 id="save">Save</h2>
+<p><code>Upload::new(bytes, original_name)</code> takes the bytes first. Pass the allowed types in <code>SaveOptions</code>:</p>
 <pre><code>use ferrobase_files::{SaveOptions, Upload};
 
 let stored = storage.save(
@@ -47,28 +43,16 @@ let stored = storage.save(
 
 println!(&quot;{} -&gt; {}&quot;, stored.original_name, stored.name);
 // original_name = &quot;My Photo.JPG&quot;, name = &quot;my_photo_k3x9q0a1bc.jpg&quot;</code></pre>
-<p><code>Upload::new(bytes, original_name)</code> takes the bytes first. The
-client-declared content type is only a hint
-(<code>Upload::with_content_type</code>): the stored type comes from magic
-bytes with the filename extension as a fallback, exactly like the record API.
-<code>StoredFile</code> carries the normalized <code>name</code> to persist in
-the record column, the <code>original_name</code>, <code>size</code>,
-<code>content_type</code> and the flat <code>key</code>.</p>
-<p><code>SaveOptions::default()</code> is not unlimited: it enforces
-PocketBase's 5 MiB default (<code>DEFAULT_MAX_FILE_SIZE</code>) and an empty
-MIME allow-list. Use <code>with_max_size</code> to raise the limit and
-<code>SaveOptions::unlimited()</code> only for trusted, non-user content. A
-zero-byte upload is valid and is stored as <code>text/plain</code>, matching
-PocketBase; size and MIME checks run before any byte reaches the backend.</p>
-<p>The filename is normalized on save: the stem becomes
-<code>snake_case</code> and is capped at 100 bytes, the extension is preserved
-and sanitized, and a 10-character random suffix is inserted before the extension
-so two uploads named <code>cover.jpg</code> never collide. The original client
-name is kept separately in the sidecar, truncated to 255 bytes. Local writes go
-to a temporary file inside the destination directory and are renamed into place,
-so a reader never observes a partial object; set <code>LocalOptions::fsync</code>
-in <code>Storage::local_with_options</code> to add crash durability at the cost
-of upload latency.</p>
+<p>The client-declared content type is only a hint (<code>Upload::with_content_type</code>): the stored type comes from magic bytes with the filename extension as a fallback, exactly like the record API.</p>
+<p><code>StoredFile</code> carries the normalized <code>name</code> to persist in the record column, the <code>original_name</code>, <code>size</code>, <code>content_type</code> and the flat <code>key</code>.</p>
+<h3 id="save-limits">Size and type limits</h3>
+<p><code>SaveOptions::default()</code> is not unlimited: it enforces PocketBase's 5 MiB default (<code>DEFAULT_MAX_FILE_SIZE</code>) and an empty MIME allow-list.</p>
+<p>Use <code>with_max_size</code> to raise the limit and <code>SaveOptions::unlimited()</code> only for trusted, non-user content.</p>
+<p>A zero-byte upload is valid and is stored as <code>text/plain</code>, matching PocketBase; size and MIME checks run before any byte reaches the backend.</p>
+<h3 id="save-name">Filename and durability</h3>
+<p>The filename is normalized on save: the stem becomes <code>snake_case</code> and is capped at 100 bytes, the extension is preserved and sanitized, and a 10-character random suffix is inserted before the extension so two uploads named <code>cover.jpg</code> never collide. The original client name is kept separately in the sidecar, truncated to 255 bytes.</p>
+<p>Local writes go to a temporary file inside the destination directory and are renamed into place, so a reader never observes a partial object; set <code>LocalOptions::fsync</code> in <code>Storage::local_with_options</code> to add crash durability at the cost of upload latency.</p>
+
 <h2 id="read">Read and stream</h2>
 <pre><code>use std::io::Read;
 
@@ -83,25 +67,12 @@ if storage.exists(&quot;posts_collection&quot;, &quot;rec1&quot;, &amp;stored.na
 let mut reader = storage.open(&quot;posts_collection&quot;, &quot;rec1&quot;, &amp;stored.name)?;
 let mut head = [0u8; 16];
 let read = reader.body.read(&amp;mut head)?;</code></pre>
-<p>Three read shapes exist because they have different costs.
-<code>read</code> buffers the whole object into <code>StoredFileData</code> and
-is the right call for small files and thumbnail inputs. <code>open</code> and
-<code>open_range</code> return a <code>StoredFileReader</code> whose
-<code>body</code> is a seekable <code>ObjectBody</code>: local storage hands out a
-real file handle, S3 starts a ranged stream, and neither backend buffers the
-whole file. <code>attributes</code> performs a metadata-only lookup for
-<code>HEAD</code>, <code>304</code> and <code>412</code> paths. Opening a remote
-object costs a metadata lookup plus a ranged <code>GET</code>, so do not use
-<code>open</code> when only the metadata will be sent.</p>
-<p><code>StoredFileReader</code> exposes <code>name</code>,
-<code>content_type</code>, <code>size</code>, <code>modified</code>,
-<code>original_name</code>, <code>len()</code>, <code>is_empty()</code> and
-<code>is_streaming()</code>; <code>is_streaming()</code> is true for local and S3
-streaming bodies and false only for buffered ones. The reader has no explicit
-close: dropping the body releases the handle, which is why a plugin should not
-keep one after the response is sent.
-<code>Storage::is_remote()</code> reports whether the handle is backed by S3, so
-code that would otherwise issue an extra metadata call can branch once.</p>
+<p>Three read shapes exist because they have different costs. <code>read</code> buffers the whole object into <code>StoredFileData</code> and is the right call for small files and thumbnail inputs.</p>
+<p><code>open</code> and <code>open_range</code> return a <code>StoredFileReader</code> whose <code>body</code> is a seekable <code>ObjectBody</code>: local storage hands out a real file handle, S3 starts a ranged stream, and neither backend buffers the whole file.</p>
+<p><code>attributes</code> performs a metadata-only lookup for <code>HEAD</code>, <code>304</code> and <code>412</code> paths. Opening a remote object costs a metadata lookup plus a ranged <code>GET</code>, so do not use <code>open</code> when only the metadata will be sent.</p>
+<p><code>StoredFileReader</code> exposes <code>name</code>, <code>content_type</code>, <code>size</code>, <code>modified</code>, <code>original_name</code>, <code>len()</code>, <code>is_empty()</code> and <code>is_streaming()</code>; <code>is_streaming()</code> is true for local and S3 streaming bodies and false only for buffered ones.</p>
+<p>The reader has no explicit close: dropping the body releases the handle, which is why a plugin should not keep one after the response is sent. <code>Storage::is_remote()</code> reports whether the handle is backed by S3, so code that would otherwise issue an extra metadata call can branch once.</p>
+
 <h2 id="delete">Delete and clean up</h2>
 <pre><code>// Deletes the file, its .attrs sidecar and every generated thumbnail.
 storage.delete(&quot;posts_collection&quot;, &quot;rec1&quot;, &amp;stored.name)?;
@@ -112,27 +83,18 @@ let removed = storage.delete_collection_dir(&quot;posts_collection&quot;)?;
 
 // Removes the record directory only when no file remains; true when it did.
 let was_removed = storage.delete_empty_record_dir(&quot;posts_collection&quot;, &quot;rec1&quot;)?;</code></pre>
-<p><code>delete</code> returns <code>StorageError::NotFound</code> for a file
-that does not exist; the record-file layer treats that as success. Deleting a
-missing record or collection directory is not an error and yields an empty key
-list. <code>list_record_files</code> lists only the originals (no
-<code>.attrs</code> and no <code>thumbs_*</code> entries), while
-<code>list(prefix)</code> returns every stored object under a prefix, sorted and
-without sidecars or temporary files. <code>copy(source_key, dest_key)</code>
-duplicates an object with its content type and metadata.</p>
-<p>There is no garbage collector. A failed upload after the bytes were written,
-a truncate or an external deletion can leave unreferenced objects; reclaiming
-them means deleting the record directory or the bucket prefix yourself, exactly
-as the API does when a record or collection is removed.</p>
+<p><code>delete</code> returns <code>StorageError::NotFound</code> for a file that does not exist; the record-file layer treats that as success. Deleting a missing record or collection directory is not an error and yields an empty key list.</p>
+<p><code>list_record_files</code> lists only the originals (no <code>.attrs</code> and no <code>thumbs_*</code> entries), while <code>list(prefix)</code> returns every stored object under a prefix, sorted and without sidecars or temporary files. <code>copy(source_key, dest_key)</code> duplicates an object with its content type and metadata.</p>
+<p>There is no garbage collector. A failed upload after the bytes were written, a truncate or an external deletion can leave unreferenced objects; reclaiming them means deleting the record directory or the bucket prefix yourself, exactly as the API does when a record or collection is removed.</p>
+
 <h2 id="validation">Upload validation</h2>
+<p>Five checks decide whether an upload is accepted.</p>
 <div class="table-wrap"><table><thead><tr><th>Check</th><th>Behavior</th></tr></thead><tbody><tr><td>Size</td><td><code>max_size</code> is checked first; default 5 MiB, <code>None</code> disables it</td></tr><tr><td>Content type</td><td>Detected from the bytes (first 4096 bytes) with the extension as fallback; the client hint is used only when detection yields <code>application/octet-stream</code></td></tr><tr><td>Allow-list</td><td><code>allowed_mime_types</code> compares normalized types and honours aliases such as <code>image/jpg</code> = <code>image/jpeg</code>; an empty list accepts everything</td></tr><tr><td>Name</td><td>Normalized, random-suffixed and validated as a single safe path component</td></tr><tr><td>Zero bytes</td><td>Accepted and stored as text, like PocketBase</td></tr></tbody></table></div>
-<p>A rejection is typed: <code>StorageError::TooLarge { size, max }</code> or
-<code>StorageError::MimeRejected { detected, allowed }</code>. The API maps them
-to <code>validation_file_size_limit</code> and
-<code>validation_invalid_mime_type</code>; a plugin can map them to whatever its
-own surface needs. Nothing is written before both checks pass, so a rejected
-upload leaves the record directory untouched.</p>
+<p>A rejection is typed: <code>StorageError::TooLarge { size, max }</code> or <code>StorageError::MimeRejected { detected, allowed }</code>. The API maps them to <code>validation_file_size_limit</code> and <code>validation_invalid_mime_type</code>; a plugin can map them to whatever its own surface needs.</p>
+<p>Nothing is written before both checks pass, so a rejected upload leaves the record directory untouched.</p>
+
 <h2 id="thumbs">Thumbnails</h2>
+<p><code>ThumbSize::parse</code> reads the size string and <code>ensure_thumb</code> generates on first use:</p>
 <pre><code>use ferrobase_files::{ThumbOptions, ThumbSize};
 
 let size = ThumbSize::parse(&quot;300x200f&quot;)?;
@@ -147,50 +109,23 @@ if let Some(thumb) = storage.ensure_thumb(
     println!(&quot;{} ({} bytes on disk, {} in memory)&quot;, thumb.name, thumb.size, bytes.data.len());
 }</code></pre>
 <div class="table-wrap"><table><thead><tr><th>Size</th><th>Result</th></tr></thead><tbody><tr><td><code>WxH</code></td><td>Resize and crop to the box, anchored at the center</td></tr><tr><td><code>WxHt</code> / <code>WxHb</code></td><td>Same crop, anchored at the top / bottom</td></tr><tr><td><code>WxHf</code></td><td>Fit inside the box without cropping; never upscales</td></tr><tr><td><code>0xH</code> / <code>Wx0</code></td><td>Resize to the given dimension, preserving the aspect ratio</td></tr></tbody></table></div>
-<p><code>ThumbSize::parse</code> accepts the same
-<code>^(\d+)x(\d+)(t|b|f)?$</code> grammar as PocketBase and rejects
-<code>0x0</code> or malformed input with
-<code>StorageError::InvalidThumbSize</code>. <code>ensure_thumb</code> is the
-lazy path: it returns <code>Ok(None)</code> for a content type outside the five
-thumbnailable image types above, generates the image on first use, stores it
-next to the original and returns the cached <code>ThumbFileInfo</code>
-afterwards.
-<code>read_thumb</code>, <code>open_thumb</code> and
-<code>open_thumb_range</code> never generate: they read what
-<code>ensure_thumb</code> already wrote and return
-<code>StorageError::NotFound</code> otherwise. <code>thumb_exists</code> checks
-the cache without generating either.</p>
+<p><code>ThumbSize::parse</code> accepts the same <code>^(\d+)x(\d+)(t|b|f)?$</code> grammar as PocketBase and rejects <code>0x0</code> or malformed input with <code>StorageError::InvalidThumbSize</code>.</p>
+<p><code>ensure_thumb</code> is the lazy path: it returns <code>Ok(None)</code> for a content type outside the five thumbnailable image types above, generates the image on first use, stores it next to the original and returns the cached <code>ThumbFileInfo</code> afterwards.</p>
+<p><code>read_thumb</code>, <code>open_thumb</code> and <code>open_thumb_range</code> never generate: they read what <code>ensure_thumb</code> already wrote and return <code>StorageError::NotFound</code> otherwise. <code>thumb_exists</code> checks the cache without generating either.</p>
 <div class="table-wrap"><table><thead><tr><th>Source type</th><th>Encoded thumbnail</th></tr></thead><tbody><tr><td><code>image/jpeg</code></td><td>JPEG, quality 95, 4:2:0</td></tr><tr><td><code>image/jpg</code> (alias)</td><td>PNG — only the exact <code>image/jpeg</code> string stays JPEG</td></tr><tr><td><code>image/gif</code></td><td>GIF (first frame of an animation)</td></tr><tr><td><code>image/png</code></td><td>PNG</td></tr><tr><td><code>image/webp</code></td><td>PNG — the Rust encoder cannot write WebP</td></tr></tbody></table></div>
-<p>Those five types are also the ones <code>ensure_thumb</code> accepts; TIFF and
-BMP sources return <code>None</code>, because they are not in the image
-allow-list used for thumbnail generation.
-<code>ThumbOptions</code> controls the decode budget
-(<code>max_source_pixels</code>, 100 megapixels by default),
-<code>jpeg_quality</code> (95) and <code>allow_upscale</code> (true, except for
-the <code>WxHf</code> form). A JPEG's EXIF orientation is applied before
-resizing, and the resampler plus the PNG/JPEG/GIF encoders reproduce Go's
-output byte for byte, including the architecture-specific FMA contraction in
-the bilinear weights. The API decides which sizes are servable with
-<code>is_servable_thumb_size(requested, field_thumbs)</code>: the default
-<code>100x100</code> plus every size configured on the file field.</p>
+<p>Those five types are also the ones <code>ensure_thumb</code> accepts; TIFF and BMP sources return <code>None</code>, because they are not in the image allow-list used for thumbnail generation.</p>
+<p><code>ThumbOptions</code> controls the decode budget (<code>max_source_pixels</code>, 100 megapixels by default), <code>jpeg_quality</code> (95) and <code>allow_upscale</code> (true, except for the <code>WxHf</code> form).</p>
+<p>A JPEG's EXIF orientation is applied before resizing, and the resampler plus the PNG/JPEG/GIF encoders reproduce Go's output byte for byte, including the architecture-specific FMA contraction in the bilinear weights.</p>
+<p>The API decides which sizes are servable with <code>is_servable_thumb_size(requested, field_thumbs)</code>: the default <code>100x100</code> plus every size configured on the file field.</p>
+
 <h2 id="backends">Local and S3</h2>
+<p>Local storage is the default; <code>settings.s3.enabled</code> switches the handle to a bucket.</p>
 <div class="table-wrap"><table><thead><tr><th>Aspect</th><th>Local (default)</th><th>S3 (<code>settings.s3.enabled</code>)</th></tr></thead><tbody><tr><td>Location</td><td><code>&lt;dataDir&gt;/storage</code></td><td>Bucket root, same keys</td></tr><tr><td>Configuration</td><td>None</td><td><code>bucket</code>, <code>region</code>, <code>accessKey</code>, <code>secret</code>, <code>endpoint</code> (empty derives the AWS regional host) and <code>forcePathStyle</code></td></tr><tr><td>Write</td><td>Temp file + rename; optional fsync</td><td>SigV4 <code>PUT</code>; multipart at 6 MiB, up to 5 concurrent parts</td></tr><tr><td>Read</td><td>File handle, seekable</td><td>Ranged <code>GET</code> stream; metadata via <code>HEAD</code></td></tr><tr><td>Missing key</td><td><code>NotFound</code></td><td><code>NotFound</code> (a missing bucket also looks like this)</td></tr></tbody></table></div>
-<p>S3 requests use <code>UNSIGNED-PAYLOAD</code>, a 10-second connect timeout
-and a 300-second request timeout. Transient failures are attempted once by
-default; set <code>FERROBASE_S3_MAX_ATTEMPTS</code> to opt into retries, which
-apply only to idempotent calls. <code>forcePathStyle</code> is what MinIO and
-most self-hosted gateways need. An endpoint may include or omit a scheme
-(<code>https</code> is assumed), but a path prefix, query or fragment is
-rejected; settings validation additionally requires a URL when S3 is enabled.
-The bucket must already exist — Ferrobase never creates it — and enabling S3
-does not copy existing local files. Deleting a record or collection lists the
-prefix and removes originals, sidecars and thumbnails together; S3
-<code>DELETE</code> is idempotent, so a missing object is not an error there.</p>
-<p>Protected files are an API policy, not a storage feature.
-<code>ferrobase-files</code> defines the
-<code>FileTokenSigner</code>/<code>FileTokenVerifier</code> boundary and the
-files API plugs in the auth crate's JWT implementation. A plugin that mints its
-own token can call the same signer:</p>
+<p>S3 requests use <code>UNSIGNED-PAYLOAD</code>, a 10-second connect timeout and a 300-second request timeout. Transient failures are attempted once by default; set <code>FERROBASE_S3_MAX_ATTEMPTS</code> to opt into retries, which apply only to idempotent calls.</p>
+<p><code>forcePathStyle</code> is what MinIO and most self-hosted gateways need. An endpoint may include or omit a scheme (<code>https</code> is assumed), but a path prefix, query or fragment is rejected; settings validation additionally requires a URL when S3 is enabled.</p>
+<p>The bucket must already exist — Ferrobase never creates it — and enabling S3 does not copy existing local files. Deleting a record or collection lists the prefix and removes originals, sidecars and thumbnails together; S3 <code>DELETE</code> is idempotent, so a missing object is not an error there.</p>
+<h3 id="protected">Protected files</h3>
+<p>Protected files are an API policy, not a storage feature. <code>ferrobase-files</code> defines the <code>FileTokenSigner</code>/<code>FileTokenVerifier</code> boundary and the files API plugs in the auth crate's JWT implementation. A plugin that mints its own token can call the same signer:</p>
 <pre><code>use std::time::Duration;
 
 let token = ferrobase_auth::file_token::sign_file_token(
@@ -201,27 +136,18 @@ let token = ferrobase_auth::file_token::sign_file_token(
     Duration::from_secs(180),
     ferrobase_auth::now_unix(),
 )?;</code></pre>
+
 <h2 id="object-store">Custom object stores</h2>
-<p>The backend boundary is the <code>ObjectStore</code> trait:
-<code>exists</code>, <code>attributes</code>, <code>read</code>,
-<code>open</code>, <code>open_range</code>, <code>write</code>,
-<code>delete</code>, <code>delete_prefix</code>, <code>list</code> and
-<code>copy</code>, with default <code>is_remote</code> and
-<code>is_empty_dir</code> helpers. Implementations must reject unsafe keys,
-return <code>NotFound</code> for missing objects and stream from
-<code>open</code> when the backend can. Wrap one with
-<code>Storage::with_object_store(Arc::new(store))</code>.</p>
+<p>The backend boundary is the <code>ObjectStore</code> trait: <code>exists</code>, <code>attributes</code>, <code>read</code>, <code>open</code>, <code>open_range</code>, <code>write</code>, <code>delete</code>, <code>delete_prefix</code>, <code>list</code> and <code>copy</code>, with default <code>is_remote</code> and <code>is_empty_dir</code> helpers.</p>
+<p>Implementations must reject unsafe keys, return <code>NotFound</code> for missing objects and stream from <code>open</code> when the backend can. Wrap one with <code>Storage::with_object_store(Arc::new(store))</code>.</p>
 <pre><code>use std::sync::Arc;
 use ferrobase_files::{ObjectStore, Storage};
 
 let storage = Storage::with_object_store(Arc::new(my_store));</code></pre>
 <div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong><code>App::storage</code> is not pluggable.</strong> It always chooses local or S3 from <code>settings.s3</code>. A custom <code>ObjectStore</code> is usable only through a <code>Storage</code> you construct and pass to your own code; it cannot replace the handle the API uses for record files.</p></div></div>
+
 <h2 id="async">Async handlers</h2>
-<p>Storage methods are blocking, which is fine for S3 because the backend
-starts its own runtime, but it still blocks the caller. Inside an axum handler
-use <code>app.async_storage()</code>: every call moves to
-<code>tokio::task::spawn_blocking</code>, so a slow upload or a bucket timeout
-never occupies a runtime worker.</p>
+<p>Storage methods are blocking, which is fine for S3 because the backend starts its own runtime, but it still blocks the caller. Inside an axum handler use <code>app.async_storage()</code>: every call moves to <code>tokio::task::spawn_blocking</code>, so a slow upload or a bucket timeout never occupies a runtime worker.</p>
 <pre><code>let storage = app.async_storage()?;
 
 let stored = storage
@@ -238,18 +164,14 @@ let reader = storage
     .await?;
 // Pump `reader.body` in bounded chunks; never read the whole file into a Vec
 // just to send it.</code></pre>
-<p><code>AsyncStorage</code> methods take owned <code>String</code>s and the
-same value types as their blocking counterparts, and return
-<code>StorageError::TaskJoin</code> when the blocking task panics or cannot be
-joined. <code>blocking()</code> and <code>shared()</code> expose the wrapped
-<code>Storage</code>/<code>Arc&lt;Storage&gt;</code> for code that is already
-off the runtime; calling them from an async context reintroduces the blocking
-behaviour.</p>
+<p><code>AsyncStorage</code> methods take owned <code>String</code>s and the same value types as their blocking counterparts, and return <code>StorageError::TaskJoin</code> when the blocking task panics or cannot be joined.</p>
+<p><code>blocking()</code> and <code>shared()</code> expose the wrapped <code>Storage</code>/<code>Arc&lt;Storage&gt;</code> for code that is already off the runtime; calling them from an async context reintroduces the blocking behaviour.</p>
+
 <h2 id="errors">Errors</h2>
+<p>Every failure is a <code>StorageError</code> variant:</p>
 <div class="table-wrap"><table><thead><tr><th>Variant</th><th>Meaning</th></tr></thead><tbody><tr><td><code>NotFound</code></td><td>File, thumbnail or backend object is missing</td></tr><tr><td><code>InvalidName</code></td><td>Unsafe key, filename or path component</td></tr><tr><td><code>TooLarge { size, max }</code></td><td>Upload exceeds <code>max_size</code></td></tr><tr><td><code>MimeRejected { detected, allowed }</code></td><td>Detected type is not in the allow-list</td></tr><tr><td><code>EmptyFile</code></td><td>Returned only by explicit emptiness checks; <code>save</code> accepts zero-byte uploads</td></tr><tr><td><code>InvalidThumbSize</code></td><td>Malformed <code>thumb</code> size string</td></tr><tr><td><code>Thumbnail</code></td><td>Decode, scale or encode failed</td></tr><tr><td><code>Backend</code></td><td>S3/object-store failure, message preserved</td></tr><tr><td><code>Io</code> / <code>Attrs</code></td><td>Filesystem failure / unreadable sidecar</td></tr><tr><td><code>TaskJoin</code></td><td>Async wrapper's blocking task failed</td></tr></tbody></table></div>
-<p><code>StorageError::is_not_found()</code> keeps callers from matching on the
-string form; the API uses it to collapse a missing object, a missing bucket and
-a missing local file into the same <code>404</code>.</p>
+<p><code>StorageError::is_not_found()</code> keeps callers from matching on the string form; the API uses it to collapse a missing object, a missing bucket and a missing local file into the same <code>404</code>.</p>
+
 <h2 id="limits">Limits</h2>
 <ul>
   <li><strong>No explicit close:</strong> storage and reader handles are released on drop; there is no close call. A <code>Storage</code> is cheap to clone because it wraps an <code>Arc</code> to the backend.</li>

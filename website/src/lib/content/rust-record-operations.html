@@ -1,25 +1,21 @@
 <h1>Rust Record operations</h1>
-<p class="lede">The <code>ferrobase_record::Record</code> type is the
-authoritative record model and the public <code>RecordService</code> provides
-find/save/delete plus atomic transactions, backed by the same pipeline as the
-REST endpoints. Compiled extensions use the
-<code>ferrobase_api::plugin_api</code> facade.</p>
-
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: implemented.</strong> <code>RecordService::{find_by_id, find_by_id_with_expand, save, delete, transaction}</code> is public in <code>ferrobase-api</code> and tested, and the <code>on_record_*</code> before/success/error hooks (plugin ABI v3) fire from the shared pipeline for both HTTP and the service. The five request-level <code>OnRecord*Request</code> hooks fire at the start of the HTTP REST handlers. <code>save</code> stores staged file bytes through the same select/validate/store pipeline as multipart HTTP; metadata-only staged files return <code>400</code>. See <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p></div></div>
-
-<h2 id="service">The record service</h2>
-<p><code>crates/ferrobase-record/</code> owns the authoritative record model:
-collection-backed schema fields, custom data, expand, the original snapshot,
-staged files with optional upload bytes and deterministic JSON. <code>crates/ferrobase-api/src/record_service.rs</code>
-adds the public facade and deliberately reuses the existing HTTP pipeline
-instead of reimplementing it:</p>
+<p class="lede">The <code>ferrobase_record::Record</code> type is the authoritative
+record model, and <code>RecordService</code> is its find/save/delete and
+transaction facade.</p>
+<p>Reach for it when Rust code must write records through the real pipeline —
+rules, validation, files, realtime — instead of raw SQL.</p>
+<p><strong>Quick Links</strong></p>
 <ul>
-  <li><strong>Create</strong> through <code>create_record_internal</code>, the same path internal/OAuth2 creates use.</li>
-  <li><strong>Update</strong> through the factored HTTP update core, so the collection rule, field preparation, validation, token-key rotation and realtime broadcast are identical.</li>
-  <li><strong>Delete</strong> through the factored HTTP delete core, including the relation cascade, lock retry and realtime effects.</li>
-  <li><strong>Read</strong> with <code>find_by_id</code> (raw point read) or <code>find_by_id_with_expand</code> for an explicit expand specification.</li>
+  <li><a href="#quick-start">Save, find and delete a record</a> — the shortest
+  working call.</li>
+  <li><a href="#transaction">Atomic multi-record writes</a> — one transaction is
+  the unit.</li>
 </ul>
+<p>Compiled extensions use the <code>ferrobase_api::plugin_api</code> facade.</p>
 
+<h2 id="quick-start">Quick start</h2>
+<p>Save a record, read it back by id, then delete it — all through the same
+pipeline as the REST endpoints.</p>
 <pre><code>use ferrobase_api::record_service::RecordAppExt;
 use ferrobase_record::Record;
 
@@ -32,6 +28,23 @@ assert!(!record.id().is_empty());
 let found = app.record_service().find_by_id(&amp;collection, record.id()).await?;
 app.record_service().delete(&amp;found.expect(&quot;saved record&quot;), None).await?;</code></pre>
 
+<h2 id="service">The record service</h2>
+<p><code>crates/ferrobase-record/</code> owns the authoritative record model:
+collection-backed schema fields, custom data, expand, the original snapshot,
+staged files with optional upload bytes and deterministic JSON.
+<code>crates/ferrobase-api/src/record_service.rs</code> adds the public facade and
+deliberately reuses the existing HTTP pipeline instead of reimplementing it:</p>
+<ul>
+  <li><strong>Create</strong> through <code>create_record_internal</code>, the
+  same path internal/OAuth2 creates use.</li>
+  <li><strong>Update</strong> through the factored HTTP update core, so the
+  collection rule, field preparation, validation, token-key rotation and
+  realtime broadcast are identical.</li>
+  <li><strong>Delete</strong> through the factored HTTP delete core, including
+  the relation cascade, lock retry and realtime effects.</li>
+  <li><strong>Read</strong> with <code>find_by_id</code> (raw point read) or
+  <code>find_by_id_with_expand</code> for an explicit expand specification.</li>
+</ul>
 <p>The record proxy sits on the same model; see
 <a href="/ferrobase/docs/rust-record-proxy/">Record proxy</a> for a
 <code>ProxyRecord</code> example and the exact field/expand semantics.</p>
@@ -40,11 +53,9 @@ app.record_service().delete(&amp;found.expect(&quot;saved record&quot;), None).a
 <p><code>RecordService::transaction</code> runs a future inside one
 <code>BEGIN IMMEDIATE</code> transaction. Every record operation awaited inside
 the future is routed through the same SQLite connection (the database layer's
-task-local transaction scope): <code>Ok</code> commits all writes,
-<code>Err</code> rolls back all of them, and nested record calls reuse the
-surrounding scope instead of opening a second transaction. A separate batch
-handle is not needed — one transaction is the unit.</p>
-
+task-local transaction scope), so <code>Ok</code> commits all writes and
+<code>Err</code> rolls back all of them; nested record calls reuse the
+surrounding scope instead of opening a second transaction.</p>
 <pre><code>let service = app.record_service();
 service
     .transaction(async {
@@ -52,17 +63,27 @@ service
         service.save(&amp;mut second, None).await
     })
     .await?;</code></pre>
-
-<p>The test
+<p>A separate batch handle is not needed — one transaction is the unit. The test
 <code>transaction_rolls_back_all_record_writes_on_error</code> asserts that a
 valid first insert followed by an invalid second save leaves zero rows.</p>
 
 <h2 id="files">Staged file uploads</h2>
 <p><code>ferrobase_record::StagedFile</code> holds the target field, original
 file name, size and optional content type; attach bytes with
-<code>with_bytes(...)</code> (which keeps <code>size</code> in sync). The record
-crate never interprets the bytes; <code>save</code> forwards them to the shared
+<code>with_bytes(...)</code>, which keeps <code>size</code> in sync. The record
+crate never interprets the bytes — <code>save</code> forwards them to the shared
 upload pipeline:</p>
+<pre><code>use ferrobase_record::{Record, StagedFile};
+
+let mut record = Record::new(collection);
+record.set(&quot;title&quot;, &quot;Quarterly report&quot;);
+record.stage_file(
+    StagedFile::new(&quot;document&quot;, &quot;report.pdf&quot;)
+        .with_content_type(&quot;application/pdf&quot;)
+        .with_bytes(std::fs::read(&quot;report.pdf&quot;)?),
+);
+let outcome = app.record_service().save(&amp;mut record, None).await?;
+assert_eq!(outcome.record.get_files(&quot;document&quot;).len(), 1);</code></pre>
 <ul>
   <li><strong>Create.</strong> <code>save</code> generates an id when the record
   has none, runs the same <code>apply_uploads</code> selection, validation and
@@ -80,31 +101,19 @@ upload pipeline:</p>
   envelope.</li>
 </ul>
 
-<pre><code>use ferrobase_record::{Record, StagedFile};
-
-let mut record = Record::new(collection);
-record.set(&quot;title&quot;, &quot;Quarterly report&quot;);
-record.stage_file(
-    StagedFile::new(&quot;document&quot;, &quot;report.pdf&quot;)
-        .with_content_type(&quot;application/pdf&quot;)
-        .with_bytes(std::fs::read(&quot;report.pdf&quot;)?),
-);
-let outcome = app.record_service().save(&amp;mut record, None).await?;
-assert_eq!(outcome.record.get_files(&quot;document&quot;).len(), 1);</code></pre>
-
 <h2 id="rules">Rules, errors and visibility</h2>
 <p><code>save</code> and <code>delete</code> enforce
 <code>createRule</code>/<code>updateRule</code>/<code>deleteRule</code> exactly
 like the HTTP handlers: a <code>nil</code> rule means superusers only and
 <code>""</code> is public. Pass the request's <code>AuthContext</code> as the
-actor to evaluate <code>{:auth.*}</code>; there is no HTTP request, so
-<code>@request.*</code> resolves to its default context. Errors use
-<code>ApiError</code>, which carries the same
-<code>status</code>/<code>message</code>/<code>data</code> envelope as the HTTP API.
-<code>find_by_id</code> bypasses <code>viewRule</code>; use HTTP when a read
-must be rule-scoped.</p>
+actor to evaluate <code>{:auth.*}</code>. There is no HTTP request, so
+<code>@request.*</code> resolves to its default context.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Point reads skip rules.</strong> <code>find_by_id</code> bypasses <code>viewRule</code>; use HTTP when a read must be rule-scoped.</p></div></div>
+<p>Errors use <code>ApiError</code>, which carries the same
+<code>status</code>/<code>message</code>/<code>data</code> envelope as the HTTP
+API.</p>
 
-<h2 id="limits">Remaining limits</h2>
+<h2 id="limits">Limits</h2>
 <ul>
   <li><strong>Use the API facade, not an internal path.</strong>
   <code>ferrobase_api::plugin_api</code> re-exports <code>Record</code>,
@@ -127,40 +136,34 @@ must be rule-scoped.</p>
   <code>on_record_*</code> slots exist and are in ABI v3, and the shared pipeline
   triggers them for HTTP create/update/delete and <code>RecordService</code>.
   The five request-level <code>OnRecord*Request</code> hooks fire at the start
-  of the HTTP REST handlers, before body/query/row work; they
-  do not fire for <code>RecordService</code> calls.</li>
+  of the HTTP REST handlers, before body/query/row work; they do not fire for
+  <code>RecordService</code> calls.</li>
   <li><strong>Transactions, not a batch handle.</strong> Use
   <code>RecordService::transaction</code> for multi-record atomicity. It owns
   <code>BEGIN IMMEDIATE</code> and commit/rollback; there is no separate public
   batch API. Use <code>app.db()</code> only for maintenance where you reproduce
   validation, rules, timestamps, files and realtime yourself.</li>
-  <li><strong>The HTTP read path hydrates through <code>Record</code>.</strong>
-  <code>row_to_record</code> decodes a SQL row and calls
-  <code>Record::from_data</code>; list/view/update/delete/expand convert with
-  <code>Record::to_api_map()</code> only at the HTTP boundary
-  (<code>1d8bf0f</code>). W23-T1..T6 made the create/update hooks and the auth
-  password/tokenKey merge Record-aware, so the remaining W23 residual is the
-  storage/validation/SQL boundary and post-hydration read processing (still
-  <code>Map&lt;String, Value&gt;</code>, including expand/visibility/fields);
-  it is an architectural boundary, and no byte-level purity is claimed.</li>
   <li><strong>Custom data is not persisted.</strong> <code>save</code> uses
   <code>Record::json</code>, which omits the custom (unknown field) map.</li>
 </ul>
 
-<h2 id="planned">What remains</h2>
+<h2 id="status">Status</h2>
 <p>RFC 0003 tracks the remaining path: the
 <strong>storage/validation/SQL boundary</strong> still assembles/merges
 <code>Map&lt;String, Value&gt;</code>, and post-hydration read processing
-(expand/visibility/fields) still runs on maps. The create/update hooks and the
-auth password/tokenKey merge became Record-aware in W23-T1..T6, and the HTTP
-read-path hydration has landed
-(<code>1d8bf0f</code>); the plugin facade and
-<code>RecordService::transaction</code> have landed, as have staged
-file uploads in <code>save</code> and the typed
-<code>RecordProxy</code> derive. The request-level
-<code>OnRecord*Request</code> hooks have landed on the
-HTTP path. The HTTP
-contract stays the invariant at every stage. See
+(expand/visibility/fields) still runs on maps. The HTTP read path hydrates
+through <code>Record</code> — <code>row_to_record</code> decodes a SQL row and
+calls <code>Record::from_data</code>, and list/view/update/delete/expand convert
+with <code>Record::to_api_map()</code> only at the HTTP boundary
+(<code>1d8bf0f</code>).</p>
+<p>The create/update hooks and the auth password/tokenKey merge became
+Record-aware in W23-T1..T6, so the remaining W23 residual is that architectural
+boundary; no byte-level purity is claimed.</p>
+<p id="planned">Landed: the plugin facade,
+<code>RecordService::transaction</code>, staged file uploads in <code>save</code>
+and the typed <code>RecordProxy</code> derive, plus the request-level
+<code>OnRecord*Request</code> hooks on the HTTP path. The HTTP contract stays the
+invariant at every stage. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003 — RecordService and the W23 proxy</a>
 and <a href="/ferrobase/docs/rust-database/">Database</a> for the direct-row
 dbx API.</p>
