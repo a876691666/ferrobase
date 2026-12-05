@@ -107,5 +107,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
       # Plain `--workspace` keeps doctests in the run; `--all-targets` would
-      # skip them.
-      - run: cargo test --workspace --locked
+      # skip them. `--no-fail-fast` runs every target so one red suite does not
+      # hide the others, and the log is kept for the annotation step below.
+      - name: Run the test suite
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee /tmp/tests.log
+      # Job logs need a GitHub login; annotations do not. A red run on a public
+      # repository is therefore undebuggable exactly when it matters, unless the
+      # failure names itself here.
+      - name: Surface failing tests
+        if: failure()
+        run: |
+          grep -E '^test .* FAILED$' /tmp/tests.log | head -40 | while IFS= read -r line; do
+            echo "::error title=failing test::$line"
+          done
+          grep -E '^(---- .* stdout ----|thread .* panicked)' /tmp/tests.log | head -10 | while IFS= read -r line; do
+            echo "::error title=panic::$line"
+          done
+          { echo '## Last 40 lines'; echo '```'; tail -40 /tmp/tests.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
