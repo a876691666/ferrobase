@@ -3474,44 +3474,27 @@ impl JsonParser<'_> {
             return 0;
         }
 
-        let value_len;
-        let token;
-        match bytes[n] {
+        let (value_len, token) = match bytes[n] {
             b'"' => {
                 n += 1;
                 self.inspected += 1;
-                value_len = self.consume_string(&bytes[n..]);
-                token = JSON_TOK_STRING;
+                (self.consume_string(&bytes[n..]), JSON_TOK_STRING)
             }
             b'[' => {
                 n += 1;
                 self.inspected += 1;
-                value_len = self.consume_array(&bytes[n..], level + 1);
-                token = JSON_TOK_ARRAY;
+                (self.consume_array(&bytes[n..], level + 1), JSON_TOK_ARRAY)
             }
             b'{' => {
                 n += 1;
                 self.inspected += 1;
-                value_len = self.consume_object(&bytes[n..], level + 1);
-                token = JSON_TOK_OBJECT;
+                (self.consume_object(&bytes[n..], level + 1), JSON_TOK_OBJECT)
             }
-            b't' => {
-                value_len = self.consume_const(&bytes[n..], b"true");
-                token = JSON_TOK_TRUE;
-            }
-            b'f' => {
-                value_len = self.consume_const(&bytes[n..], b"false");
-                token = JSON_TOK_FALSE;
-            }
-            b'n' => {
-                value_len = self.consume_const(&bytes[n..], b"null");
-                token = JSON_TOK_NULL;
-            }
-            _ => {
-                value_len = self.consume_number(&bytes[n..]);
-                token = JSON_TOK_NUMBER;
-            }
-        }
+            b't' => (self.consume_const(&bytes[n..], b"true"), JSON_TOK_TRUE),
+            b'f' => (self.consume_const(&bytes[n..], b"false"), JSON_TOK_FALSE),
+            b'n' => (self.consume_const(&bytes[n..], b"null"), JSON_TOK_NULL),
+            _ => (self.consume_number(&bytes[n..]), JSON_TOK_NUMBER),
+        };
         if level == 0 {
             self.first_token = token;
         }

@@ -79,7 +79,11 @@ impl Nrgba {
     /// Returns `true` when every pixel is fully opaque (Go's
     /// `(*image.NRGBA).Opaque`).
     pub fn is_opaque(&self) -> bool {
-        self.pixels.chunks_exact(4).all(|pixel| pixel[3] == 0xff)
+        self.pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == 0xff)
     }
 
     fn pixel(&self, x: usize, y: usize) -> &[u8] {
