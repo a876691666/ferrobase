@@ -2,9 +2,13 @@
 // Read-only tests for the single heading extractor (website/src/lib/toc.js):
 // the docs "On this page" map, the linter's `--ids` inventory and the search
 // index all derive from it, so its behaviour is pinned here. The content
-// linter's corpus-level invariants (one title per page, no page the build never
-// renders) and its narrow version pattern are pinned here too, since the linter
-// is a script and this is the read-only harness that already reads the corpus.
+// linter's own checks are pinned here too, because the linter is a script and
+// this is the read-only harness that already reads the corpus: one title per
+// page, no heading that cannot be linked, no page the build never renders, no
+// version number on the first screen, and rule 11's line warning. The
+// fixture-driven tests point the linter at a throwaway corpus through
+// FERROBASE_CONTENT_DIR, so a rule no page currently violates is still proven
+// to fire.
 //
 // Why this exists: the TOC used to render above the page's own <h1>, and its
 // logic lived inside a .svelte component, so the only way to check it was
@@ -365,6 +369,108 @@ test('a dead page fails a full run but not a run that names its own files', () =
   const narrow = runLint({ pages, files, args: ['live.html'] });
   assert.equal(narrow.status, 0, `a subset run must not report another file\n${narrow.stderr}`);
   assert.doesNotMatch(narrow.stderr, /orphan/);
+});
+
+test('an h1 without an id is the page title, never a missing anchor', () => {
+  // On purpose: all 41 docs pages have an id-less <h1> (it is the page title,
+  // not a TOC entry), so a rule that flagged h1 would red the whole corpus.
+  const run = runLint({
+    pages: [{ name: 'title', slug: 'title' }],
+    files: {
+      title: '<h1>Title without an id</h1>\n<p>Intro.</p>\n<pre>x</pre>\n<h2 id="s">S</h2>\n'
+    }
+  });
+  assert.equal(run.status, 0, `h1 is not an anchor\n${run.stderr}`);
+  assert.doesNotMatch(run.stderr, /has no id/);
+});
+
+test('an h2–h6 without an id fails the run and names the heading and the loss', () => {
+  // headings() only collects headings that have an id, so an id-less section is
+  // in neither "On this page" nor the search index — with no error anywhere
+  // else. This is the positive test for that rule.
+  const run = runLint({
+    pages: [{ name: 'nohead', slug: 'nohead' }],
+    files: {
+      nohead: [
+        '<h1>Title without an id</h1>',
+        '<p>Intro.</p>',
+        '<pre>x</pre>',
+        '<h2>Vanishing section</h2>',
+        '<h2 id="kept">Kept</h2>',
+        '<h3 class="x">No id three</h3>',
+        '<h4>No id four</h4>',
+        '<h5>No id five</h5>',
+        '<h6>No id six</h6>'
+      ].join('\n')
+    }
+  });
+  assert.equal(run.status, 1, `an id-less section must fail the run\n${run.stderr}`);
+  const cases = [
+    [2, 'Vanishing section'],
+    [3, 'No id three'],
+    [4, 'No id four'],
+    [5, 'No id five'],
+    [6, 'No id six']
+  ];
+  for (const [level, label] of cases) {
+    assert.match(
+      run.stderr,
+      new RegExp(`nohead\\.html: <h${level}> "${label}" has no id, so it cannot be linked to`),
+      `level ${level} must be reported and named`
+    );
+  }
+  // The message says where the section goes and why nothing else complains.
+  assert.match(run.stderr, /cannot be linked to/);
+  assert.match(run.stderr, /headings\(\) only collects headings with ids/);
+  assert.match(run.stderr, /vanishes from On this page/);
+  assert.match(run.stderr, /search index/);
+  assert.match(run.stderr, /no error at all/);
+  assert.match(run.stderr, /the reader silently loses a section of the map/);
+  assert.doesNotMatch(run.stderr, /<h1>/, 'the page title is not an anchor');
+  assert.doesNotMatch(run.stderr, /"Kept"/, 'a heading with an id is not reported');
+});
+
+test('a quoted id-less heading decodes its entities, like the TOC would', () => {
+  // The message quotes the heading it is complaining about. It must read the way
+  // the TOC would read it, so the reporter and the reader agree on which
+  // section is missing from the map.
+  const run = runLint({
+    pages: [{ name: 'ent', slug: 'ent' }],
+    files: {
+      ent: '<h1>T</h1>\n<p>Intro.</p>\n<pre>x</pre>\n<h2>Foo &amp; Bar &mdash; baz</h2>\n'
+    }
+  });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /"Foo & Bar \u2014 baz" has no id/, `expected a decoded label\n${run.stderr}`);
+  assert.doesNotMatch(run.stderr, /&amp;|&mdash;/, 'the message must not leak raw entities');
+});
+
+test('the missing-id check reads ids the way headings() does', () => {
+  // Attribute order, single quotes and upper-case tags are all legal, and a
+  // commented-out heading never renders. `data-id` is not an id (it silently
+  // dropped `<h2 data-id=…>` from the search index before), so it must be
+  // reported like any other id-less heading.
+  const run = runLint({
+    pages: [{ name: 'shapes', slug: 'shapes' }],
+    files: {
+      shapes: [
+        '<h1>T</h1>',
+        '<p>Intro.</p>',
+        '<pre>x</pre>',
+        '<h2 class="x" id="after-class">After class</h2>',
+        "<h3 id='single'>Single-quoted id</h3>",
+        '<H4 id="upper">Upper-case tag</H4>',
+        '<!-- <h2>Draft in a comment</h2> -->',
+        '<h2 data-id="trap">data-id is not an id</h2>'
+      ].join('\n')
+    }
+  });
+  assert.equal(run.status, 1, `the data-id decoy must fail the run\n${run.stderr}`);
+  assert.match(run.stderr, /<h2> "data-id is not an id" has no id, so it cannot be linked to/);
+  assert.doesNotMatch(run.stderr, /After class/, 'an id after another attribute is an id');
+  assert.doesNotMatch(run.stderr, /Single-quoted id/, 'a single-quoted id is an id');
+  assert.doesNotMatch(run.stderr, /Upper-case tag/, 'an upper-case tag with an id is fine');
+  assert.doesNotMatch(run.stderr, /Draft in a comment/, 'a commented-out heading never renders');
 });
 
 // --- the checks the linter drives ---------------------------------------------

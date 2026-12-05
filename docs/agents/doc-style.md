@@ -117,11 +117,12 @@
 | Supabase Database | Overview / Fundamentals / Basics / Intermediate / Access and security / … |
 | PocketBase | 单页，但**每个条目只有一段 + 一个片段** |
 
-我们的问题根因：**一个主题只有一页，所有深度都堆在同一页**。`rust-event-hooks` 746 行、
+我们的问题根因：**一个主题只有一页，所有深度都堆在同一页**。`rust-event-hooks` 曾 746 行、
 `api-records` 曾 1014 行、`api-collections` 曾 963 行。句子改短只是缓解，切页才是解法。
 
-> 2026-12-05 已切：`api-records` 738 + `api-records-auth` 299，`api-collections` 564 +
-> `api-collections-config` 429。切分只搬小节、**heading id 一个都不改**，所以新页上的锚点名
+> 2026-12-05 已切：`api-records` 678 + `api-records-auth` 300 + `api-records-batch` 92，
+> `api-collections` 564 + `api-collections-config` 429，`rust-event-hooks` 415 +
+> `rust-event-hooks-reference` 349（行数按 `wc -l`，与 `lineCount()` 同口径）。切分只搬小节、**heading id 一个都不改**，所以新页上的锚点名
 > 与旧页一致；但**锚点所在的页面变了**——`/docs/api-records/#auth`、`/docs/api-collections/#import`
 > 这类旧地址不会再命中，得改成新页地址。站内目前没有指向这些锚点的跨页链接（2026-12-05 已核），
 > 所以这次没有加跳转桩；如果以后有外部链接进站，要在旧页放 `<div id="…">` 锚点桩。
@@ -147,8 +148,10 @@
     Overview 只保留 at-a-glance + 卡片网格 + Quick Links。切页要加一条 `pages.json`
     条目（`slug` / `title` / `description` / `breadcrumb` / `name`）并在 `site.js` 的
     侧栏数组里加一行；`pages.js` 不再需要手改——它由 `pages.json` + `import.meta.glob` 派生。
-12. **API 参考页的 alert 上限是 2**。`api-collections` 现在有 10 个、`api-records` 6 个——
-    这些多半是把「注意」当成段落用。真警告才留 alert，其余写成正文或 `## Limits` 条目。
+12. **API 参考页的 alert 上限是 2**。超过这个数的页面多半是把「注意」当成段落用：
+    真警告才留 alert，其余写成正文或 `## Limits` 条目。上限由机器检查，本文不记数——
+    数会随页面改动过期，见下节「哪些规则已经有机器检查」的 `alert ≤2（rule 5/12）` 一行，
+    跑 `npm run site:lint` 即知现状。
 
 ## 哪些规则已经有机器检查
 
@@ -165,6 +168,7 @@
 | 一段 ≤100 词（rule 2） | 最长的 `<p>` | error |
 | alert ≤2（rule 5/12） | `<div class="alert alert-">` 的个数 | error |
 | rule 9 Quick Links | canonical 形状、恰好两条、每条带 `&mdash;`、指向一个锚点（可以是别的页） | error |
+| 标题必须可链接 | `<h2>`–`<h6>` 缺 `id`（`<h1>` 除外：标题不是锚点） | error |
 | 死页 | 内容目录里的 `.html` 没有出现在 `pages.json` | error |
 | rule 11 | 页面超过 700 行 | **warning**（规则要求"评估切分"，不是"必须切"，所以不阻断） |
 
@@ -193,8 +197,9 @@ rule 8（保留全部事实）、rule 3/4（每节结构、正文不写字段表
 | `api-rules-and-filters` | 257 | 127 | 2 |
 | `rust-record-operations` | 243 | 108 | 1 |
 
-全站 39 页里 **17 页首屏 >120 词**、**17 页仍有 >100 词段落**。
-（`api-collections` 的 5 个框是全站最多的，仍超过第 12 条的上限 2。）
+当时全站 39 页里，**17 页首屏 >120 词**、**17 页仍有 >100 词段落**——这是 2026-12-05
+切页与压缩**之前**的口径快照，不是现状。
+（当时 `api-collections` 的 5 个框是全站最多的，超过第 12 条的上限 2。）
 
 ---
 
@@ -229,7 +234,10 @@ print(f'{len(bad)} 页超标', bad)
 PY
 ```
 
-2026-12-05 的收尾状态：**39 页，超标 0 页**。
+2026-12-05 收尾时为 **39 页，超标 0 页**。
+
+2026-12-05 复核（站点当前状态）：**41 个文档页**（`pages.json` 条目数；
+内容目录共 43 个 `.html`，`landing` / `not-found` 是站点壳页，不属文档页），**超标 0 页**。
 
 # 改写时的零丢失要求
 

@@ -25,7 +25,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { firstScreen, headings, lineCount, titleCount, versions } from '../../website/src/lib/toc.js';
+import {
+  decodeEntities,
+  firstScreen,
+  headings,
+  lineCount,
+  stripComments,
+  titleCount,
+  versions
+} from '../../website/src/lib/toc.js';
 
 const ROOT = process.cwd();
 // Overridable so the positive tests can drive this linter over a throwaway
@@ -86,6 +94,48 @@ const warn = (file, message) => warnings.push(`${file}: ${message}`);
 const words = (text) => (text.match(/[A-Za-z]{2,}/g) ?? []).length;
 const strip = (html) => html.replace(/<[^>]+>/g, ' ');
 
+// Every `<h2>`-`<h6>` that carries no id is a section a reader can never link
+// to — and, because headings() only collects headings that have an id, one that
+// silently disappears from both "On this page" and the search index. The
+// extractor cannot report them by construction (it drops them at every level),
+// so this asks the complement question: it reads tag names, while what a
+// heading *means* (label, entities, duplicate ids, level filter) stays in the
+// shared extractor. h1 is exempt on purpose: it is the page title, never a TOC
+// entry, and every docs page carries one without an id.
+const TAG_TOKEN = /<\/?([a-z][a-z0-9]*)\b[^>]*>/gi;
+const ANCHOR_HEADING = /^h[2-6]$/;
+const HAS_ID = /\sid\s*=\s*["'][^"']+["']/i;
+
+const headingsWithoutId = (body) => {
+  const source = stripComments(body);
+  const missing = [];
+  let open = null;
+  for (const match of source.matchAll(TAG_TOKEN)) {
+    const name = match[1].toLowerCase();
+    if (match[0].startsWith('</')) {
+      if (!open || open.name !== name) continue;
+      if (open.missing) {
+        // Tags vanish rather than becoming spaces: `headings()` strips them with
+        // `` too, so a quoted label reads the same in the message and in the TOC.
+        const label = decodeEntities(source.slice(open.after, match.index).replace(/<[^>]+>/g, ''))
+          .replace(/\s+/g, ' ')
+          .trim();
+        missing.push({ level: open.level, label });
+      }
+      open = null;
+      continue;
+    }
+    if (!/^h[1-6]$/.test(name)) continue;
+    open = {
+      name,
+      level: Number(name.slice(1)),
+      after: match.index + match[0].length,
+      missing: ANCHOR_HEADING.test(name) && !HAS_ID.test(match[0])
+    };
+  }
+  return missing;
+};
+
 // Corpus-level, so it is not skipped by `--ids` — but only on a run that names
 // no files. A lane that names its own files must not fail on a page outside its
 // boundary (AGENTS.md §3); the parent's full run is where this fires.
@@ -131,7 +181,9 @@ for (const file of files) {
   // are anchors too. headings() cannot serve this sweep — it drops repeats by
   // contract (the TOC keys on id), so a duplicate check fed from it could never
   // fire. This scan is an id inventory, not another heading extractor.
-  const ids = [...body.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+  // `\s` before `id`, not `\b`: `data-id="x"` is not an id here either, and the
+  // id-less-heading check below uses the same rule.
+  const ids = [...body.matchAll(/\sid\s*=\s*["']([^"']+)["']/g)].map((m) => m[1]);
   const duplicates = [...new Set(ids.filter((id, index) => ids.indexOf(id) !== index))];
   if (duplicates.length) note(file, `duplicate id ${duplicates.join(', ')}`);
 
@@ -145,6 +197,17 @@ for (const file of files) {
   const titles = titleCount(body);
   if (titles === 0) note(file, 'no <h1>');
   else if (titles > 1) note(file, `${titles} <h1> elements; a page has exactly one`);
+
+  // A section the TOC and the search index both lose without an error: an
+  // id-less h2-h6 never reaches headings(), so nothing downstream can notice.
+  for (const { level, label } of headingsWithoutId(body)) {
+    note(
+      file,
+      `<h${level}>${label ? ` "${label}"` : ''} has no id, so it cannot be linked to and headings() only collects headings ` +
+        'with ids, so this section vanishes from On this page and from the search index with ' +
+        'no error at all — the page looks fine and the reader silently loses a section of the map'
+    );
+  }
 
   // The first screen is what a reader sees before scrolling (everything before
   // the first example, or before the first section on a page without one). It
@@ -210,7 +273,7 @@ for (const file of files) {
 report();
 
 console.error(
-  `OK: ${files.length} content page(s) pass anchors, headings, first screen, paragraphs, alerts and Quick Links shape` +
+  `OK: ${files.length} content page(s) pass anchors, headings and their ids, first screen, paragraphs, alerts and Quick Links shape` +
     `${warnings.length ? `, with ${warnings.length} warning(s)` : ''}.`
 );
 process.exit(process.exitCode ?? 0);

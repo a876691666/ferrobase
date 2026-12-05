@@ -27,7 +27,7 @@ const AT_A_GLANCE = /^(?:\s*(?:<p\b[^>]*>[\s\S]*?<\/p>|<ul\b[^>]*>[\s\S]*?<\/ul>
 // `\sid` (not `\bid`) so `data-id="trap"` is never mistaken for an id;
 // `["']` so a single-quoted attribute still parses; `i` so `<H2>` does too.
 const HEADING =
-  /<h([1-6])\b[^>]*?\sid\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/h\1>/gi;
+  /<h([1-6])\b[^>]*?\sid\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/h\1\s*>/gi;
 
 // `<h1>` opening tags, everywhere in the body, with or without an id. The TOC
 // never lists them, but "how many titles does this page have" is still a
@@ -94,6 +94,21 @@ const ENTITY = new RegExp(
   'g'
 );
 
+/**
+ * Decode the entities the content corpus actually writes, in one pass.
+ *
+ * Exported because a caller that needs to quote a heading (the linter's
+ * "this heading has no id" message) would otherwise have to carry a second
+ * table — which is how the three divergent copies started in the first place.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+export function decodeEntities(text) {
+  const source = typeof text === 'string' ? text : '';
+  return source.replace(ENTITY, (entity) => ENTITIES[entity] ?? entity);
+}
+
 // Under four entries a list is noise: the page is already scannable.
 export const MIN_TOC_ENTRIES = 4;
 
@@ -148,8 +163,7 @@ export function headings(html, levels = DEFAULT_LEVELS) {
   for (const match of source.matchAll(HEADING)) {
     const level = Number(match[1]);
     if (!allowed.has(level)) continue;
-    let label = match[3].replace(/<[^>]+>/g, '');
-    label = label.replace(ENTITY, (entity) => ENTITIES[entity]);
+    let label = decodeEntities(match[3].replace(/<[^>]+>/g, ''));
     // Collapse the source's line breaks: a heading wrapped across lines would
     // otherwise put a newline into the label, which reads fine in the page but
     // lands verbatim in the search index JSON.
