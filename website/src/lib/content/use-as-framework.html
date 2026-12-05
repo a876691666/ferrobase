@@ -192,7 +192,14 @@ version. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p>
 <h2 id="pieces">The extension pieces</h2>
 <p>Four pieces cover most extensions. They compose: a plugin can install its
-hooks, register migrations and contribute HTTP routes.</p>
+hooks, register migrations and contribute HTTP routes. Routes have the same
+declarative form as hooks — <code>#[route]</code> on a single handler function
+and <code>#[controller]</code> on an <code>impl</code> to group methods under
+one prefix, both producing a <code>RouteEntry</code> that installs through the
+same <code>Selector</code>. <code>InstallCtx</code> installs hooks and routes
+together in one pass; see
+<a href="/ferrobase/docs/rust-routing/">Routing</a> for the syntax and
+assembly.</p>
 <div class="table-wrap"><table><thead><tr><th>Piece</th><th>What it does</th></tr></thead><tbody>
 <tr><td><code>Plugin</code></td><td>Registers state and installs its <code>#[hook]</code> module during bootstrap through a typed <code>register</code> step.</td></tr>
 <tr><td><code>#[hook]</code> / <code>Hook&lt;Event&gt;</code> / <code>AsyncHook&lt;Event&gt;</code></td><td><code>#[hook]</code> declarations for <code>AppHooks</code> slots, plus the low-level typed handler lists; ordered by priority, scoped by tag, first error stops the chain.</td></tr>

@@ -240,7 +240,7 @@
   {
     "slug": "rust-routing",
     "title": "Rust Routing",
-    "description": "The Ferrobase ServerBuilder host lifecycle (OnServe), RouteTable/RouteContext/Response APIs and the remaining plugin RouteSpec work.",
+    "description": "Declarative #[route] and #[controller] handlers, #[middleware], Selector-based assembly, conflict detection, and the ServerBuilder host lifecycle in Ferrobase.",
     "breadcrumb": "Extend with Rust - Routing",
     "name": "rust-routing"
   },
