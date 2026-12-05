@@ -123,4 +123,83 @@
       });
     });
   }
+
+  // --- docs navigation ------------------------------------------------------
+  //
+  // Drawers are native <details>, so opening them needs no JavaScript. These
+  // three behaviours are what the static markup cannot express:
+  //
+  // 1. opening a drawer writes its anchor into the URL — the same thing
+  //    PocketBase's Accordion component does on expand;
+  // 2. landing on an anchor that sits inside a closed drawer opens it first
+  //    (the search index links straight to section ids);
+  // 3. the right-hand outline marks the section currently being read.
+
+  document.querySelectorAll("details.drawer[data-anchor]").forEach(function (drawer) {
+    drawer.addEventListener("toggle", function () {
+      if (!drawer.open) return;
+      var anchor = drawer.getAttribute("data-anchor");
+      if (!anchor || !window.history || !window.history.replaceState) return;
+      window.history.replaceState(null, "", "#" + anchor);
+    });
+  });
+
+  function revealTarget() {
+    var hash = window.location.hash.slice(1);
+    if (!hash) return;
+    var target = document.getElementById(hash);
+    if (!target) return;
+    var drawer = target.closest ? target.closest("details.drawer") : null;
+    if (drawer && !drawer.open) drawer.open = true;
+    // A drawer opened in this task has no layout during it; the scroll target
+    // only exists on the next one.
+    window.setTimeout(function () {
+      target.scrollIntoView({ block: "start" });
+    }, 0);
+  }
+  revealTarget();
+  window.addEventListener("hashchange", revealTarget);
+
+  var outlineLinks = Array.prototype.slice.call(
+    document.querySelectorAll(".page-outline .outline-link")
+  );
+  if (outlineLinks.length) {
+    var linkById = {};
+    outlineLinks.forEach(function (link) {
+      var id = (link.getAttribute("href") || "").replace(/^#/, "");
+      if (id) linkById[id] = link;
+    });
+    var outlineTargets = Object.keys(linkById)
+      .map(function (id) {
+        return document.getElementById(id);
+      })
+      .filter(Boolean);
+    var currentId = "";
+    var ticking = false;
+
+    var highlight = function () {
+      ticking = false;
+      var nextId = outlineTargets.length ? outlineTargets[0].id : "";
+      for (var i = 0; i < outlineTargets.length; i += 1) {
+        var target = outlineTargets[i];
+        // A heading inside a closed drawer has no box; ignoring it keeps the
+        // highlight on the drawer's own summary row.
+        if (!target.getClientRects().length) continue;
+        if (target.getBoundingClientRect().top <= 96) nextId = target.id;
+      }
+      if (nextId === currentId) return;
+      currentId = nextId;
+      outlineLinks.forEach(function (link) {
+        link.classList.toggle("current", link === linkById[currentId]);
+      });
+    };
+    var schedule = function () {
+      if (ticking) return;
+      ticking = true;
+      window.requestAnimationFrame(highlight);
+    };
+    window.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    highlight();
+  }
 })();

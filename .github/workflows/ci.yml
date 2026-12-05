@@ -122,7 +122,10 @@ jobs:
           grep -E '^test .* FAILED$' /tmp/tests.log | head -40 | while IFS= read -r line; do
             echo "::error title=failing test::$line"
           done
-          grep -E '^(---- .* stdout ----|thread .* panicked)' /tmp/tests.log | head -10 | while IFS= read -r line; do
+          # A panic's *message* is the line after the location, and that is the
+          # part that says why. Emitting only the location is what left a red CI
+          # undiagnosable from the public annotations.
+          awk '/panicked at /{show=3} show>0{print; show--}' /tmp/tests.log | head -30 | while IFS= read -r line; do
             echo "::error title=panic::$line"
           done
           { echo '## Last 40 lines'; echo '```'; tail -40 /tmp/tests.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

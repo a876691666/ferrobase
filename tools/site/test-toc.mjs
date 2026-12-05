@@ -29,14 +29,19 @@ import { fileURLToPath } from 'node:url';
 
 import {
   MIN_TOC_ENTRIES,
+  drawerBlocks,
+  drawerConfigProblems,
   firstScreen,
   headings,
   lineCount,
+  outlineFor,
+  requestMethods,
   splitArticle,
   tableOfContents,
   titleCount,
   versions
 } from '../../website/src/lib/toc.js';
+import { drawerSections } from '../../website/src/lib/site.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
@@ -603,18 +608,69 @@ test('<4 entries still renders no TOC; 4 entries does', () => {
 
 // --- component wiring -------------------------------------------------------
 
-test('the component renders head, then the TOC, then the rest, using the shared threshold', () => {
+test('the component renders the split head, then drawer blocks, using the shared helpers', () => {
   const source = fs.readFileSync(COMPONENT, 'utf8');
   const headAt = source.indexOf('{@html parts.head}');
-  const tocAt = source.indexOf('<nav class="page-toc"');
-  const restAt = source.indexOf('{@html parts.rest}');
+  const blocksAt = source.indexOf('{#each blocks as block}');
   assert.ok(headAt >= 0, 'DocsArticle must render the split head');
-  assert.ok(tocAt >= 0, 'DocsArticle must still render the TOC nav');
-  assert.ok(restAt >= 0, 'DocsArticle must render the split rest');
-  assert.ok(headAt < tocAt, 'the h1 must come before the TOC');
-  assert.ok(tocAt < restAt, 'the TOC must come before the rest of the body');
-  assert.match(source, /tableOfContents\(pageData\.body\)/, 'component uses the tested threshold');
+  assert.ok(blocksAt >= 0, 'DocsArticle must render the drawer blocks');
+  assert.ok(headAt < blocksAt, 'the h1 must come before the folded body');
+  assert.match(source, /import \{[^}]*\bdrawerBlocks\b[^}]*\bsplitArticle\b[^}]*\} from ['"]\$lib\/toc\.js['"]/);
+  assert.match(source, /import \{[^}]*\boutlineFor\b[^}]*\} from ['"]\$lib\/toc\.js['"]/);
+  assert.match(source, /import \{ drawerSections \} from ['"]\$lib\/site\.js['"]/);
   assert.match(source, /splitArticle\(pageData\.body\)/, 'component uses the tested splitter');
+  assert.match(source, /drawerSections\[pageData\.slug\]/, 'the whitelist is keyed by the page slug');
+  assert.match(source, /drawerBlocks\(parts\.rest, sections\)/, 'the rest of the body is what gets folded');
+  assert.match(source, /outlineFor\(pageData\.body, sections\)/, 'the rail is derived from the whole body');
+  assert.ok(!source.includes('tableOfContents('), 'the inline TOC helper is no longer used by the component');
+  assert.ok(!source.includes('page-toc'), 'the inline TOC card is gone');
+});
+
+test('a drawer is <details data-anchor> with the heading in the summary and the body after it', () => {
+  const source = fs.readFileSync(COMPONENT, 'utf8');
+  assert.match(source, /<details class="drawer" data-anchor=\{block\.id\}>/);
+  assert.match(source, /<summary class="drawer-summary">/);
+  assert.match(source, /\{@html block\.headingHtml\}/, 'the original heading element is the summary');
+  assert.match(source, /\{#each block\.methods as method\}/, 'one pill per inferred method');
+  assert.match(source, /<span class="drawer-method">\{method\}<\/span>/);
+  assert.match(source, /<div class="drawer-body">\{@html block\.bodyHtml\}<\/div>/);
+  assert.match(source, /<OutlineRail \{outline\} \/>/, 'the rail is rendered in the right-hand column');
+  assert.match(source, /class="docs-grid"/, 'the article + rail grid wraps the page');
+});
+
+const CSS = path.join(ROOT, 'website/static/assets/site.css');
+
+test('the docs grid is article + a 200px rail, single column under 1080px', () => {
+  const css = fs.readFileSync(CSS, 'utf8');
+  const grid = /(?:^|\n)\.docs-grid \{([\s\S]*?)\}/.exec(css);
+  assert.ok(grid, 'site.css must lay out .docs-grid');
+  assert.match(grid[1], /grid-template-columns: minmax\(0, 1fr\) 200px/, 'article flexes, rail is 200px');
+  assert.match(css, /(?:^|\n)\.docs-main \{[\s\S]*?min-width: 0/, 'the article column may shrink');
+  const narrow = /@media \(max-width: 1080px\) \{([\s\S]*?)\n\}/.exec(css);
+  assert.ok(narrow, 'a 1080px breakpoint exists');
+  assert.match(narrow[1], /(?:^|\n)  \.docs-grid \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\);/, 'the rail folds under the article');
+  assert.match(narrow[1], /\.docs-grid > \.page-outline \{\s*order: -1;/, 'the mobile outline drawer sits at the top');
+});
+
+test('drawer styles use the site tokens and cover focus and reduced motion', () => {
+  const css = fs.readFileSync(CSS, 'utf8');
+  for (const selector of ['.drawer-summary', '.drawer-body', '.drawer-method']) {
+    assert.ok(css.includes(selector), `site.css must style ${selector}`);
+  }
+  const summary = /(?:^|\n)\.drawer-summary \{([\s\S]*?)\}/.exec(css);
+  assert.ok(summary, 'the summary row is styled');
+  assert.match(summary[1], /cursor: pointer/, 'the row reads as clickable');
+  assert.ok(css.includes('list-style: none'), 'the native marker is replaced');
+  assert.match(css, /\.drawer-summary:focus-visible/, 'the summary has a focus-visible treatment');
+  assert.ok(css.includes(':focus-visible'), 'keyboard focus is visible');
+  assert.ok(css.includes('prefers-reduced-motion'), 'motion respects the reader preference');
+  assert.match(css, /\.drawer-method \{[\s\S]*?var\(--accent-soft\)[\s\S]*?var\(--accent\)/, 'the pill follows the accent tokens');
+  assert.match(css, /\.drawer \{[\s\S]*?var\(--line\)[\s\S]*?var\(--base\)/, 'the drawer follows the line/base tokens');
+});
+
+test('the inline TOC card styles are gone', () => {
+  const css = fs.readFileSync(CSS, 'utf8');
+  assert.ok(!css.includes('.page-toc'), 'the inline card and its CSS were replaced by the rail');
 });
 
 // --- the linter's corpus-level invariants ------------------------------------
@@ -691,6 +747,207 @@ test('the rendered TOC entry count matches the threshold contract per page', () 
       assert.deepEqual(rendered, [], `${page.name}.html: under threshold renders nothing`);
     }
   }
+});
+
+// --- drawers -----------------------------------------------------------------
+
+const DRAWER_FIXTURE = `<h1 id="title">Title</h1>
+<p>Lede.</p>
+<h2 id="alpha">Alpha</h2>
+<p>Alpha intro.</p>
+<pre><code>GET /api/things</code></pre>
+<h3 id="alpha-one">One</h3>
+<p>One body.</p>
+<h3 id="alpha-two">Two</h3>
+<p>Two body.</p>
+<h2 id="beta">Beta</h2>
+<p>Beta intro.</p>
+<pre><code>curl -s -X PATCH "http://127.0.0.1:8090/api/things/1" -d '{}'</code></pre>
+<h3 id="beta-one">Beta one</h3>
+<p>Beta one body.</p>
+<h2 id="gamma">Gamma</h2>
+<p>Gamma body.</p>`;
+
+const reconstruct = (blocks) =>
+  blocks.map((block) => (block.kind === 'html' ? block.html : block.headingHtml + block.bodyHtml)).join('');
+
+test('drawerBlocks: a folded h2 swallows its own subsections into one drawer', () => {
+  const blocks = drawerBlocks(DRAWER_FIXTURE, ['alpha']);
+  const drawers = blocks.filter((block) => block.kind === 'drawer');
+  assert.equal(drawers.length, 1);
+  assert.equal(drawers[0].id, 'alpha');
+  assert.equal(drawers[0].level, 2);
+  assert.match(drawers[0].bodyHtml, /<h3 id="alpha-one">/);
+  assert.match(drawers[0].bodyHtml, /Two body/);
+  assert.ok(!drawers[0].bodyHtml.includes('Beta'), 'the drawer stops at the next h2');
+});
+
+test('drawerBlocks: a folded h3 splits its parent and leaves the siblings as prose', () => {
+  const blocks = drawerBlocks(DRAWER_FIXTURE, ['beta-one']);
+  const drawers = blocks.filter((block) => block.kind === 'drawer');
+  assert.equal(drawers.length, 1);
+  assert.equal(drawers[0].id, 'beta-one');
+  assert.equal(drawers[0].level, 3);
+  const raw = blocks.filter((block) => block.kind === 'html').map((block) => block.html).join('');
+  assert.match(raw, /<h2 id="beta">/, 'the h2 stays in the article');
+  assert.match(raw, /<h3 id="alpha-one">/, 'unfolded siblings stay in the article');
+});
+
+test('drawerBlocks: no whitelist, no drawers, and the body is untouched', () => {
+  const blocks = drawerBlocks(DRAWER_FIXTURE);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].html, DRAWER_FIXTURE);
+  assert.deepEqual(drawerBlocks(''), []);
+  assert.deepEqual(drawerBlocks(undefined), []);
+});
+
+test('drawerBlocks: the blocks rebuild the body byte for byte', () => {
+  assert.equal(reconstruct(drawerBlocks(DRAWER_FIXTURE, ['alpha'])), DRAWER_FIXTURE);
+  assert.equal(reconstruct(drawerBlocks(DRAWER_FIXTURE, ['alpha', 'beta-one'])), DRAWER_FIXTURE);
+  assert.equal(reconstruct(drawerBlocks(DRAWER_FIXTURE, ['missing'])), DRAWER_FIXTURE);
+});
+
+test('drawerBlocks: the summary keeps the original heading element, id and all', () => {
+  const drawer = drawerBlocks(DRAWER_FIXTURE, ['alpha']).find((block) => block.kind === 'drawer');
+  assert.equal(drawer.headingHtml, '<h2 id="alpha">Alpha</h2>');
+  assert.equal(headings(drawer.headingHtml).length, 1, 'the heading is still a heading');
+});
+
+// --- the method badge --------------------------------------------------------
+
+test('requestMethods: the three request shapes in the corpus', () => {
+  assert.deepEqual(requestMethods('<pre><code>GET /api/collections/posts</code></pre>'), ['GET']);
+  assert.deepEqual(
+    requestMethods('<pre><code>curl -s -X PATCH "http://127.0.0.1:8090/api/x" \\\n  -d &#x27;{}&#x27;</code></pre>'),
+    ['PATCH']
+  );
+  assert.deepEqual(
+    requestMethods('<pre><code>curl -s "http://127.0.0.1:8090/api/collections?page=1"</code></pre>'),
+    ['GET'],
+    'a curl with no explicit method is a GET'
+  );
+});
+
+test('requestMethods: a method named at the start of the section, not mid-sentence', () => {
+  assert.deepEqual(requestMethods('<p>\n<code>GET</code> on the collection describes the login form.</p>'), ['GET']);
+  assert.deepEqual(
+    requestMethods('<p>These routes answer <code>404</code> for any method except <code>OPTIONS</code>, which CORS answers.</p>'),
+    [],
+    'a mid-sentence mention is not the section method'
+  );
+  assert.deepEqual(requestMethods('<p>No request example here.</p>'), []);
+});
+
+test('requestMethods: several methods come back in document order, deduplicated', () => {
+  const html =
+    '<pre><code>PATCH /api/x</code></pre><pre><code>DELETE /api/x</code></pre><pre><code>PATCH /api/x</code></pre>';
+  assert.deepEqual(requestMethods(html), ['PATCH', 'DELETE']);
+});
+
+// --- the outline rail --------------------------------------------------------
+
+test('outlineFor: a folded h2 is one entry and hides its children', () => {
+  const outline = outlineFor(DRAWER_FIXTURE, ['alpha']);
+  assert.deepEqual(
+    outline.map((item) => item.id),
+    ['alpha', 'beta', 'beta-one', 'gamma']
+  );
+  assert.equal(outline[0].folded, true);
+  assert.equal(outline[1].folded, false);
+});
+
+test('outlineFor: a folded h3 is listed at its own level and marked', () => {
+  const outline = outlineFor(DRAWER_FIXTURE, ['beta-one']);
+  const entry = outline.find((item) => item.id === 'beta-one');
+  assert.deepEqual(entry, { level: 3, id: 'beta-one', label: 'Beta one', folded: true });
+  assert.deepEqual(
+    outline.map((item) => item.id),
+    ['alpha', 'alpha-one', 'alpha-two', 'beta', 'beta-one', 'gamma']
+  );
+});
+
+test('outlineFor: under four entries there is no rail', () => {
+  const small = '<h1 id="t">T</h1><h2 id="a">A</h2><h3 id="b">B</h3><h2 id="c">C</h2>';
+  assert.equal(MIN_TOC_ENTRIES, 4);
+  assert.deepEqual(outlineFor(small), []);
+  assert.equal(outlineFor(DRAWER_FIXTURE).length, 6);
+});
+
+test('outlineFor: entries carry the rail labels, never raw markup', () => {
+  const outline = outlineFor('<h1 id="t">T</h1><h2 id="a">Foo &amp; <code>Bar</code></h2><h2 id="b">B</h2><h2 id="c">C</h2><h2 id="d">D</h2>');
+  assert.equal(outline[0].label, 'Foo & Bar');
+});
+
+// --- the whitelist -----------------------------------------------------------
+
+const PAGES = [{ slug: 'alpha' }, { slug: 'beta' }];
+
+test('drawerConfigProblems: a slug pages.json does not have', () => {
+  const problems = drawerConfigProblems({ missing: ['x'] }, PAGES, {});
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /missing/);
+  assert.match(problems[0], /pages\.json/);
+});
+
+test('drawerConfigProblems: an anchor that no longer exists', () => {
+  const problems = drawerConfigProblems({ alpha: ['alpha', 'gone'] }, PAGES, { alpha: DRAWER_FIXTURE });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /#gone is not a heading id/);
+});
+
+test('drawerConfigProblems: the same anchor twice, and a parent with its child', () => {
+  const twice = drawerConfigProblems({ alpha: ['alpha', 'alpha'] }, PAGES, { alpha: DRAWER_FIXTURE });
+  assert.equal(twice.length, 1);
+  assert.match(twice[0], /listed twice/);
+
+  const nested = drawerConfigProblems({ alpha: ['alpha', 'alpha-one'] }, PAGES, { alpha: DRAWER_FIXTURE });
+  assert.equal(nested.length, 1);
+  assert.match(nested[0], /#alpha-one is inside the folded #alpha/);
+});
+
+test('the real whitelist is valid against the real corpus', () => {
+  const pages = JSON.parse(fs.readFileSync(path.join(CONTENT, 'pages.json'), 'utf8'));
+  const bodies = Object.fromEntries(
+    pages.map((page) => [page.slug, fs.readFileSync(path.join(CONTENT, `${page.name}.html`), 'utf8')])
+  );
+  assert.deepEqual(drawerConfigProblems(drawerSections, pages, bodies), []);
+  assert.ok(Object.keys(drawerSections).length >= 10, 'the curated pages are listed');
+});
+
+test('every whitelisted page folds losslessly and each anchor becomes exactly one drawer', () => {
+  const pages = JSON.parse(fs.readFileSync(path.join(CONTENT, 'pages.json'), 'utf8'));
+  for (const [slug, anchors] of Object.entries(drawerSections)) {
+    const page = pages.find((candidate) => candidate.slug === slug);
+    assert.ok(page, `${slug} is a page`);
+    const body = fs.readFileSync(path.join(CONTENT, `${page.name}.html`), 'utf8');
+    const blocks = drawerBlocks(body, anchors);
+    assert.equal(reconstruct(blocks), body, `${slug}: blocks rebuild the body`);
+    const ids = blocks.filter((block) => block.kind === 'drawer').map((block) => block.id);
+    assert.deepEqual(ids.sort(), [...anchors].sort(), `${slug}: every anchor is a drawer, once`);
+    for (const entry of outlineFor(body, anchors)) {
+      assert.ok(headings(body, ALL_LEVELS).some((heading) => heading.id === entry.id), `${slug}: outline entry #${entry.id} resolves`);
+    }
+  }
+});
+
+test('the method badge on the real pages is the one their examples show', () => {
+  const body = (name) => fs.readFileSync(path.join(CONTENT, `${name}.html`), 'utf8');
+  const drawers = (name) =>
+    Object.fromEntries(
+      drawerBlocks(body(name), drawerSections[name]).filter((block) => block.kind === 'drawer').map((block) => [block.id, block.methods])
+    );
+  const records = drawers('api-records');
+  assert.deepEqual(records.list, ['GET']);
+  assert.deepEqual(records.create, ['POST']);
+  assert.deepEqual(records.update, ['PATCH']);
+  assert.deepEqual(records.delete, ['DELETE']);
+  assert.deepEqual(records.files, [], 'a group of upload variants has no single method');
+  assert.deepEqual(
+    records.authentication,
+    [],
+    'methods shown under its child h3s are not the section own method'
+  );
+  assert.deepEqual(drawers('rust-event-hooks').declaring, [], 'no method on a hooks page');
 });
 
 // --- runner -----------------------------------------------------------------

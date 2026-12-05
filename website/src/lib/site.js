@@ -55,3 +55,58 @@ export const rustItems = [
   ['rust-testing', 'Testing'],
   ['rust-miscellaneous', 'Miscellaneous']
 ];
+
+// Sections rendered as drawers (collapsed until opened), by page slug.
+//
+// Curation, not detection: a section belongs here when its content is a set of
+// self-contained items — an endpoint, a method cluster, a hook family. Coherent
+// explanations and reference tables stay open even when the page is long; see
+// docs/adr/0010-docs-outline-and-drawers.md. `npm run site:test` fails when an
+// anchor below stops existing, so a renamed heading cannot silently un-fold.
+//
+// An anchor may be an `h2` or an `h3` (api-records folds `#update`/`#delete`
+// out of `#crud` so one drawer is one endpoint). A parent and its child must
+// not both be listed.
+export const drawerSections = {
+  'api-records': ['list', 'view', 'create', 'update', 'delete', 'files', 'authentication'],
+  'api-collections': [
+    'list',
+    'view',
+    'create',
+    'update',
+    'delete',
+    'truncate',
+    'collection-types',
+    'field-types'
+  ],
+  'api-collections-config': ['import', 'meta', 'auth-options'],
+  'api-settings': ['keys'],
+  'api-records-auth': [
+    'auth-with-password',
+    'auth-refresh',
+    'auth-methods',
+    'auth-verification',
+    'auth-password-reset',
+    'auth-email-change',
+    'auth-otp',
+    'auth-oauth2',
+    'auth-impersonate',
+    'auth-sdk'
+  ],
+  authentication: ['oauth2', 'email-flows', 'tokens'],
+  'files-handling': ['field-options', 'protected', 'thumbnails'],
+  'rust-event-hooks': [
+    'declaring',
+    'construction',
+    'with-instance',
+    'assembly',
+    'selector',
+    'install-ctx',
+    'install-report',
+    'ctx',
+    'multi-slot',
+    'low-level'
+  ],
+  'rust-testing': ['hooks'],
+  'rust-routing': ['declarative-routes', 'assembly']
+};
