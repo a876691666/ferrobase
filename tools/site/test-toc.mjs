@@ -1,34 +1,45 @@
 #!/usr/bin/env node
 // Read-only tests for the single heading extractor (website/src/lib/toc.js):
 // the docs "On this page" map, the linter's `--ids` inventory and the search
-// index all derive from it, so its behaviour is pinned here.
+// index all derive from it, so its behaviour is pinned here. The content
+// linter's corpus-level invariants (one title per page, no page the build never
+// renders) and its narrow version pattern are pinned here too, since the linter
+// is a script and this is the read-only harness that already reads the corpus.
 //
 // Why this exists: the TOC used to render above the page's own <h1>, and its
 // logic lived inside a .svelte component, so the only way to check it was
 // `npm run site:build` — which writes .svelte-kit/ and build/ and therefore
 // cannot run while parallel lanes share this checkout. These tests import the
-// plain module and read the component source; nothing is built, nothing is
-// written.
+// plain module, read the component source and run the linter as a read-only
+// child process; nothing is built, nothing is written.
 //
 // Usage: node tools/site/test-toc.mjs
 // Exit codes: 0 all pass, 1 a test failed.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
   MIN_TOC_ENTRIES,
+  firstScreen,
   headings,
+  lineCount,
   splitArticle,
-  tableOfContents
+  tableOfContents,
+  titleCount,
+  versions
 } from '../../website/src/lib/toc.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
 const COMPONENT = path.join(ROOT, 'website/src/lib/components/DocsArticle.svelte');
 const CONTENT = path.join(ROOT, 'website/src/lib/content');
+const LINT = path.join(ROOT, 'tools/site/lint-content.mjs');
+const ALL_LEVELS = [1, 2, 3, 4, 5, 6];
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
@@ -177,19 +188,93 @@ test('a heading without an id is skipped at every level', () => {
   assert.deepEqual(headings('<h2 class="x">x</h2>', [1, 2, 3, 4, 5, 6]), []);
 });
 
-test('the heading extractor exists once: the other consumers import it', () => {
-  // The consolidation is the point of this test file: a second extractor is how
-  // prepare.mjs drifted (id-first assumption) and how lint-content.mjs drifted
-  // (no label, no entity decode). Assert the copies stay deleted.
+test('entities decode in exactly one pass: &amp;lt; comes out as &lt;', () => {
+  // The table used to be applied as one split().join() per entry, so a
+  // replacement was re-scanned by later passes: `&amp;lt;` became `&lt;` on the
+  // `&amp;` pass and then `<` on the `&lt;` pass, inventing a tag the page never
+  // had. Each entity must be consumed once, and inserted text never re-read.
+  const html = [
+    '<h2 id="escaped">&amp;lt; is entity text, not a tag</h2>',
+    '<h3 id="doubled">&amp;amp; stays an ampersand entity</h3>',
+    '<h4 id="once">&lt;tag&gt; still decodes once</h4>'
+  ].join('\n');
+  assert.deepEqual(
+    headings(html, [2, 3, 4]).map((item) => item.label),
+    ['&lt; is entity text, not a tag', '&amp; stays an ampersand entity', '<tag> still decodes once']
+  );
+});
+
+test('titleCount counts h1 tags with or without an id', () => {
+  // The linter needs the count, not just "is there a title": a page with two
+  // <h1>s is an error. Both spellings of "no title" and the `h10` decoy are here
+  // because `/<h1\b/` is easy to get wrong in either direction.
+  assert.equal(titleCount(''), 0);
+  assert.equal(titleCount(undefined), 0);
+  assert.equal(titleCount('<p>no title</p><h2 id="s">S</h2>'), 0);
+  assert.equal(titleCount('<h1 id="a">One</h1>'), 1);
+  assert.equal(titleCount('<h1>One</h1><p>x</p><H1 id="b">Two</H1>'), 2, 'tag case does not matter');
+  assert.equal(titleCount('<h10>not a heading</h10>'), 0, 'h10 is not h1');
+});
+
+// Source with comments and quoted string literals removed. Used only by the
+// extractor lock below, so it can afford to be a heuristic: what survives is the
+// *code* — including a regex literal, which is what a second extractor needs.
+// Stripping comments first matters because the previous version of that lock
+// failed on a comment that merely mentioned `<h(`, and stripping literals after
+// that keeps error messages (`'no <h1>'`) from tripping it. It can only ever be
+// lenient (a regex that happens to contain a quote fragment gets mangled); it is
+// never stricter than the code it reads.
+const codeOnly = (source) =>
+  source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/[^\n]*/g, '$1')
+    .replace(/'(?:[^'\\\n]|\\.)*'/g, "''")
+    .replace(/"(?:[^"\\\n]|\\.)*"/g, '""')
+    .replace(/`(?:[^`\\]|\\.)*`/g, '``');
+
+test('the linter inventory is the shared extractor, not a copy (behavioural)', () => {
+  // The lock against a second extractor is behavioural, not textual: run the
+  // linter's `--ids` path over the corpus and compare it, page by page, with
+  // headings(..., ALL_LEVELS) computed here. A copy with different rules
+  // diverges — prepare.mjs's old `/<h([23]) id="/` required id to be the first
+  // attribute, so `<h2 class="x" id="y">` silently vanished — while a comment
+  // that merely mentions `<h(` does not, which is where the old source-grep lock
+  // was both porous and brittle.
+  const pages = JSON.parse(fs.readFileSync(path.join(CONTENT, 'pages.json'), 'utf8'));
+  const run = spawnSync(process.execPath, [LINT, '--ids'], { cwd: ROOT, encoding: 'utf8' });
+  const rows = run.stdout.trimEnd().split('\n').filter(Boolean).map((line) => line.split('\t'));
+  assert.equal(rows.length, pages.length, `one inventory row per page\n${run.stderr}`);
+  const inventory = new Map(rows.map(([file, count, ids]) => [file, { count: Number(count), ids }]));
+  for (const page of pages) {
+    const file = `${page.name}.html`;
+    const body = fs.readFileSync(path.join(CONTENT, file), 'utf8');
+    const expected = headings(body, ALL_LEVELS);
+    const row = inventory.get(file);
+    assert.ok(row, `${file} missing from the linter inventory`);
+    assert.equal(
+      row.ids,
+      expected.map((item) => `${item.level}:${item.id}`).join(' '),
+      `${file}: the linter inventory must equal headings()`
+    );
+    assert.equal(row.count, expected.length, `${file}: the linter count must equal headings().length`);
+  }
+});
+
+test('the other consumers import the shared extractor instead of re-implementing it', () => {
+  // prepare.mjs cannot be driven behaviourally from here: importing it writes
+  // `static/sitemap.xml` and `static/assets/search-index.js`, which is outside
+  // this lane's boundary and a side effect a read-only test must not have. So
+  // its lock stays source-level, but narrowed: comments and literals are removed
+  // first, and what is left must not contain a heading tag at all — a regex
+  // literal or a `new RegExp` pattern would.
   for (const file of ['tools/site/lint-content.mjs', 'website/tools/prepare.mjs']) {
     const source = fs.readFileSync(path.join(ROOT, file), 'utf8');
-    assert.ok(!/<h\(/.test(source), `${file} must not carry its own heading regex`);
-    assert.ok(!/matchAll\(\s*\/\s*<h/.test(source), `${file} must iterate via headings()`);
     assert.match(source, /from ['"][^'"]*toc\.js['"]/, `${file} must import the shared extractor`);
+    assert.ok(!codeOnly(source).includes('<h'), `${file} must not carry its own heading pattern`);
   }
   // prepare.mjs also used to own an entity table (and decoded `&#39;` only).
-  const prepare = fs.readFileSync(path.join(ROOT, 'website/tools/prepare.mjs'), 'utf8');
-  assert.ok(!/replace\(\s*\/&/.test(prepare), 'prepare.mjs must not decode entities itself');
+  const prepare = codeOnly(fs.readFileSync(path.join(ROOT, 'website/tools/prepare.mjs'), 'utf8'));
+  assert.ok(!/replace\(\s*\/\s*&/.test(prepare), 'prepare.mjs must not decode entities itself');
 });
 
 // --- splitArticle() ---------------------------------------------------------
@@ -210,6 +295,111 @@ test('headings: attribute order, quote style, tag case and a data-id decoy', () 
 test('headings: a label wrapped across source lines collapses to one line', () => {
   const html = '<h2 id="wraped">Token\n  lifetimes and\n  templates</h2>';
   assert.equal(headings(html)[0].label, 'Token lifetimes and templates');
+});
+
+// --- the linter's own checks, driven over a throwaway corpus -------------------
+
+// A rule no page currently violates has no way to prove it still fires. These
+// tests build a tiny corpus, point the linter at it, and assert on the exit code
+// and the message, so rule 11's warning cannot rot green.
+function runLint({ pages, files, args = [] }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ferrobase-lint-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'pages.json'), JSON.stringify(pages));
+    for (const [name, body] of Object.entries(files)) {
+      fs.writeFileSync(path.join(dir, `${name}.html`), body);
+    }
+    const run = spawnSync(process.execPath, [LINT, ...args], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      env: { ...process.env, FERROBASE_CONTENT_DIR: dir }
+    });
+    return { status: run.status, stderr: run.stderr, stdout: run.stdout };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const longBody = (extra = '') =>
+  `<h1 id="t">T</h1>\n<p class="lede">D.</p>\n<p><strong>Quick Links</strong></p>\n` +
+  '<ul><li><a href="#t">A</a> &mdash; a.</li><li><a href="#t">B</a> &mdash; b.</li></ul>\n' +
+  '<h2 id="t2">S</h2>\n<pre><code>x</code></pre>\n' +
+  extra +
+  '\n'.repeat(706);
+
+test('rule 11 over 700 lines is a warning and does not change the exit code', () => {
+  const run = runLint({ pages: [{ name: 'long', slug: 'long' }], files: { long: longBody() } });
+  assert.equal(run.status, 0, `a long page must not fail the run\n${run.stderr}`);
+  assert.match(run.stderr, /lines > 700/);
+});
+
+test('two h1 elements fail the run', () => {
+  const run = runLint({
+    pages: [{ name: 'two', slug: 'two' }],
+    files: { two: '<h1 id="a">A</h1>\n<h1 id="b">B</h1>\n<h2 id="c">C</h2>\n<pre>x</pre>\n' }
+  });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /2 <h1> elements/);
+});
+
+test('a version number in the first screen fails the run', () => {
+  const run = runLint({
+    pages: [{ name: 'v', slug: 'v' }],
+    files: { v: '<h1 id="t">T</h1>\n<p>Matches PocketBase v0.42.3 today.</p>\n<pre>x</pre>\n<h2 id="s">S</h2>\n' }
+  });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /version number "v0.42\.3" in first screen/);
+});
+
+test('a dead page fails a full run but not a run that names its own files', () => {
+  const pages = [{ name: 'live', slug: 'live' }];
+  const files = {
+    live: '<h1 id="t">T</h1>\n<pre>x</pre>\n<h2 id="s">S</h2>\n',
+    orphan: '<h1 id="t">T</h1>\n<pre>x</pre>\n'
+  };
+  const full = runLint({ pages, files });
+  assert.equal(full.status, 1);
+  assert.match(full.stderr, /orphan\.html: not named in pages\.json/);
+
+  // A lane that names its own files must stay inside its own boundary.
+  const narrow = runLint({ pages, files, args: ['live.html'] });
+  assert.equal(narrow.status, 0, `a subset run must not report another file\n${narrow.stderr}`);
+  assert.doesNotMatch(narrow.stderr, /orphan/);
+});
+
+// --- the checks the linter drives ---------------------------------------------
+
+test('lineCount matches wc -l, so a reported count can be checked in the shell', () => {
+  assert.equal(lineCount('a\nb\n'), 2, 'two newlines is two lines');
+  assert.equal(lineCount('a\nb'), 1, 'an unterminated last line is not counted by wc -l');
+  assert.equal(lineCount(''), 0);
+});
+
+test('firstScreen stops at the example, and at the first section when there is none', () => {
+  assert.equal(firstScreen('<h1>T</h1><p>intro</p><pre>x</pre><p>body</p>'), '<h1>T</h1><p>intro</p>');
+  assert.equal(
+    firstScreen('<h1>T</h1><p>intro</p><h2 id="s">S</h2><p>body</p>'),
+    '<h1>T</h1><p>intro</p>',
+    'a page with no example still has a first screen: everything before its first section'
+  );
+  assert.equal(
+    firstScreen('<h1>T</h1><pre class="x">code</pre><h2 id="s">S</h2>'),
+    '<h1>T</h1>',
+    'the example tag may carry attributes'
+  );
+});
+
+test('titleCount ignores a commented-out title', () => {
+  assert.equal(titleCount('<h1>T</h1><!-- <h1>draft</h1> -->'), 1);
+  assert.equal(titleCount('<!-- <h1>a</h1><h1>b</h1> -->'), 0);
+});
+
+test('versions catches a sentence-final version and refuses dates and IPs', () => {
+  assert.deepEqual(versions('requires v0.42.3.'), ['v0.42.3'], 'a trailing full stop does not hide it');
+  assert.deepEqual(versions('as of 0.42.3, we'), ['0.42.3']);
+  assert.deepEqual(versions('built 2026.12.05'), [], 'a date is not a version');
+  assert.deepEqual(versions('bound to 127.0.0.1'), [], 'an IPv4 address is not a version');
+  assert.deepEqual(versions('1.2.3.4'), [], 'four components is not the three-component shape');
 });
 
 test('splitArticle: one h1 — head holds the title and its opening paragraph', () => {
@@ -321,6 +511,39 @@ test('the component renders head, then the TOC, then the rest, using the shared 
   assert.match(source, /splitArticle\(pageData\.body\)/, 'component uses the tested splitter');
 });
 
+// --- the linter's corpus-level invariants ------------------------------------
+//
+// The linter is a script, not a module: it reads the real content directory and
+// exits. These two invariants are checked here as well so a failure names the
+// page instead of only a FAIL line, and so the rules are held by a test that
+// runs before the linter is wired into a gate.
+
+test('every content .html is either a docs page or the route-level allowlist', () => {
+  // A `.html` that `pages.json` never names is never rendered (pages.js resolves
+  // a body by the entry's name), so it is a page the build does not have.
+  // `landing` and `not-found` are route-level markup, not documented pages.
+  const pages = JSON.parse(fs.readFileSync(path.join(CONTENT, 'pages.json'), 'utf8'));
+  const named = new Set(pages.map((page) => `${page.name}.html`));
+  const routeLevel = new Set(['landing.html', 'not-found.html']);
+  for (const file of routeLevel) {
+    assert.ok(fs.existsSync(path.join(CONTENT, file)), `${file} is route-level markup and must exist`);
+  }
+  const unlisted = fs
+    .readdirSync(CONTENT)
+    .filter((file) => file.endsWith('.html') && !named.has(file) && !routeLevel.has(file));
+  assert.deepEqual(unlisted, [], 'a .html absent from pages.json is a page the build never renders');
+});
+
+test("the linter's version pattern is narrow: prose numbers are not versions", () => {
+  // collections.html's first screen says "14 field types" and "Three collection
+  // types"; its body carries v0.42.3 after the first <pre>. A version pattern
+  // that widened to any dotted number, or a first screen that ran past <pre>,
+  // would flag it. The page lints clean today, and must keep doing so.
+  const run = spawnSync(process.execPath, [LINT, 'collections.html'], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(run.status, 0, `lint exit ${run.status}\n${run.stderr}`);
+  assert.ok(!/^FAIL/m.test(run.stderr), run.stderr);
+});
+
 // --- the real corpus --------------------------------------------------------
 
 test('every docs body splits losslessly; no page puts its h1 in the TOC', () => {
@@ -328,6 +551,9 @@ test('every docs body splits losslessly; no page puts its h1 in the TOC', () => 
   assert.ok(pages.length > 0, 'pages.json names the documented pages');
   for (const page of pages) {
     const body = fs.readFileSync(path.join(CONTENT, `${page.name}.html`), 'utf8');
+    // One title per page: more than one <h1> is a linter error, so the corpus
+    // must not start out violating it.
+    assert.equal(titleCount(body), 1, `${page.name}.html: exactly one <h1>`);
     const { head, rest } = splitArticle(body);
     assert.equal(head + rest, body, `${page.name}.html: split must be lossless`);
     const close = /<\/h1\s*>/i.exec(body);

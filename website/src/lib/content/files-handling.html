@@ -1,6 +1,6 @@
 <h1>Files upload and handling</h1>
 <p class="lede">A file field stores generated filenames on the record; the bytes live outside the database, in the data directory or an S3 bucket, and the API serves them.</p>
-<p>Reach for it when a collection carries images or documents that clients upload and download. Stored files are public by default, as in PocketBase v0.42.3 — a download needs no token unless the field is marked <code>protected</code>.</p>
+<p>Reach for it when a collection carries images or documents that clients upload and download. Stored files are public by default, as in PocketBase — a download needs no token unless the field is marked <code>protected</code>.</p>
 <p><strong>Quick Links</strong></p>
 <ul>
   <li><a href="#upload">Upload your first file</a> &mdash; one multipart <code>curl</code>.</li>
@@ -63,6 +63,8 @@ GET /api/files/{collection}/{recordId}/{filename}?token=&lt;file JWT&gt;</code><
 <p>Component names are validated before any filesystem access — at most 255 bytes per path segment, so a filename outside the generated grammar is a <code>404</code>, never a path traversal.</p>
 
 <h2 id="protected">Protected files and file tokens</h2>
+<p>Public-by-default downloads match PocketBase v0.42.3 byte for byte, including
+the <code>?</code> handling below; the difference is only where the bytes live.</p>
 <p>Marking a field <code>protected: true</code> gates it behind a short-lived file token. The request bearer token is ignored, and access is decided by the record's <code>viewRule</code> evaluated as the token's owner.</p>
 <pre><code>POST /api/files/token
 Authorization: &lt;auth token&gt;

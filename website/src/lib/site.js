@@ -38,6 +38,7 @@ export const apiItems = [
 export const rustItems = [
   ['rust-overview', 'Overview'],
   ['rust-event-hooks', 'Event hooks'],
+  ['rust-event-hooks-reference', 'Event hooks ref'],
   ['rust-database', 'Database'],
   ['rust-record-operations', 'Record operations'],
   ['rust-record-proxy', 'Record proxy'],

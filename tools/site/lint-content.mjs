@@ -13,21 +13,45 @@
 //   node tools/site/lint-content.mjs api-health.html    # only the named files
 //   node tools/site/lint-content.mjs --ids api-records.html   # print heading ids
 //
-// Exit codes: 0 clean, 1 problems, 2 usage error.
+// The corpus-level check (a content `.html` that `pages.json` never names) runs
+// on every invocation, including `--ids` and a run that names a subset: a page
+// the build does not render is invisible to any per-file check. The per-file
+// checks run only on the selected files.
+//
+// Exit codes: 0 clean or warnings only, 1 problems, 2 usage error.
+// A warning never changes the exit code: rule 11 asks a page over 700 lines to
+// be evaluated for splitting, not to be split.
 
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { hasTitle, headings } from '../../website/src/lib/toc.js';
+import { firstScreen, headings, lineCount, titleCount, versions } from '../../website/src/lib/toc.js';
 
 const ROOT = process.cwd();
-const CONTENT = path.join(ROOT, 'website/src/lib/content');
+// Overridable so the positive tests can drive this linter over a throwaway
+// corpus: a rule that no page currently violates has no way to prove it still
+// fires, and a check nobody can prove is a check that silently rots.
+const CONTENT = process.env.FERROBASE_CONTENT_DIR
+  ? path.resolve(process.env.FERROBASE_CONTENT_DIR)
+  : path.join(ROOT, 'website/src/lib/content');
 const FIRST_SCREEN_WORDS = 120;
 const PARAGRAPH_WORDS = 100;
 const MAX_ALERTS = 2;
 const QUICK_LINK_ENTRIES = 2;
 // `--ids` inventories the whole outline, not only the TOC's levels 2-3.
 const ALL_LEVELS = [1, 2, 3, 4, 5, 6];
+// Rule 11: a page over this many lines must be *evaluated* for splitting, so
+// this is a warning, not a failure. Splitting is a content decision, not
+// something a linter can make.
+const MAX_PAGE_LINES = 700;
+// The only `.html` files under the content directory that are not documented
+// pages. `landing` and `not-found` are route-level markup: a Svelte route
+// renders each file directly, so there is nothing for `pages.json` to name and
+// no article body to lint. Every other `.html` file must be reachable from
+// `pages.json`, because that is the only page map the build reads —
+// `pages.js` resolves a body by the entry's `name` — so a file nobody names is
+// never rendered: a page the site does not have.
+const NON_PAGE_FILES = new Set(['landing', 'not-found']);
 
 const argv = process.argv.slice(2);
 const idsMode = argv.includes('--ids');
@@ -54,11 +78,38 @@ const files = names.length
     })
   : all.sort();
 
+const problems = [];
+const warnings = [];
+const note = (file, message) => problems.push(`${file}: ${message}`);
+const warn = (file, message) => warnings.push(`${file}: ${message}`);
+
 const words = (text) => (text.match(/[A-Za-z]{2,}/g) ?? []).length;
 const strip = (html) => html.replace(/<[^>]+>/g, ' ');
 
-const problems = [];
-const note = (file, message) => problems.push(`${file}: ${message}`);
+// Corpus-level, so it is not skipped by `--ids` — but only on a run that names
+// no files. A lane that names its own files must not fail on a page outside its
+// boundary (AGENTS.md §3); the parent's full run is where this fires.
+if (names.length === 0)
+for (const file of fs.readdirSync(CONTENT).filter((f) => f.endsWith('.html')).sort()) {
+  if (all.includes(file)) continue;
+  if (NON_PAGE_FILES.has(file.replace(/\.html$/, ''))) continue;
+  note(file, 'not named in pages.json, so the build never renders this page');
+}
+
+// Warnings print on every path — clean, failing or `--ids` — and a run with only
+// warnings still exits 0.
+const report = () => {
+  for (const warning of warnings) console.error(`WARN ${warning}`);
+  if (!problems.length) return;
+  for (const problem of problems) console.error(`FAIL ${problem}`);
+  // The dead-page check reports on a file that was not checked, so count the
+  // files a problem actually names rather than the files selected.
+  const problemFiles = new Set(problems.map((problem) => problem.slice(0, problem.indexOf(':'))));
+  console.error(
+    `\n${problems.length} problem(s) in ${problemFiles.size} file(s), ${warnings.length} warning(s).`
+  );
+  process.exit(process.exitCode ?? 1);
+};
 
 if (idsMode) {
   for (const file of files) {
@@ -66,6 +117,9 @@ if (idsMode) {
     const ids = headings(body, ALL_LEVELS).map((h) => `${h.level}:${h.id}`);
     console.log(`${file}\t${ids.length}\t${ids.join(' ')}`);
   }
+  report();
+  // `--ids` prints a machine-readable inventory; keep stderr quiet in that mode
+  // once there is nothing to report.
   process.exit(process.exitCode ?? 0);
 }
 
@@ -86,12 +140,39 @@ for (const file of files) {
     if (!idSet.has(match[1])) note(file, `dangling anchor #${match[1]}`);
   }
 
-  if (!hasTitle(body)) note(file, 'no <h1>');
+  // One title per page. The count comes from the shared extractor's module so
+  // this check never grows a heading pattern of its own.
+  const titles = titleCount(body);
+  if (titles === 0) note(file, 'no <h1>');
+  else if (titles > 1) note(file, `${titles} <h1> elements; a page has exactly one`);
 
-  const pre = body.indexOf('<pre>');
-  const firstScreen = words(strip(pre > 0 ? body.slice(0, pre) : body));
-  if (firstScreen > FIRST_SCREEN_WORDS) {
-    note(file, `first screen ${firstScreen} words > ${FIRST_SCREEN_WORDS}`);
+  // The first screen is what a reader sees before scrolling (everything before
+  // the first example, or before the first section on a page without one). It
+  // carries two rules: the word budget, and no version number (rule 10 — a
+  // version belongs in the body, not in the opening).
+  const opening = firstScreen(body);
+  const found = [...new Set(versions(opening))];
+  if (found.length) {
+    note(
+      file,
+      `version number ${found.map((version) => `"${version}"`).join(', ')} in first screen ` +
+        '(rule 10: name it later in the page instead)'
+    );
+  }
+
+  const firstScreenWords = words(strip(opening));
+  if (firstScreenWords > FIRST_SCREEN_WORDS) {
+    note(file, `first screen ${firstScreenWords} words > ${FIRST_SCREEN_WORDS}`);
+  }
+
+  // Rule 11 is a warning: "must evaluate splitting" is not "must split".
+  const lines = lineCount(body);
+  if (lines > MAX_PAGE_LINES) {
+    warn(
+      file,
+      `${lines} lines > ${MAX_PAGE_LINES} ` +
+        '(rule 11: evaluate splitting; a warning never fails the run)'
+    );
   }
 
   let longest = 0;
@@ -126,11 +207,10 @@ for (const file of files) {
   }
 }
 
-if (problems.length) {
-  for (const problem of problems) console.error(`FAIL ${problem}`);
-  console.error(`\n${problems.length} problem(s) in ${files.length} file(s).`);
-  process.exit(process.exitCode ?? 1);
-}
+report();
 
-console.error(`OK: ${files.length} content page(s) pass anchors, headings, first screen, paragraphs, alerts and Quick Links shape.`);
+console.error(
+  `OK: ${files.length} content page(s) pass anchors, headings, first screen, paragraphs, alerts and Quick Links shape` +
+    `${warnings.length ? `, with ${warnings.length} warning(s)` : ''}.`
+);
 process.exit(process.exitCode ?? 0);

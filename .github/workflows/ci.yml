@@ -73,6 +73,12 @@ jobs:
           cache: npm
           cache-dependency-path: website/package-lock.json
       - run: npm ci --prefix website
+      # The documented rules that have a machine check run before the build:
+      # a rule nobody executes is a rule that rots. `site:lint` is read-only, so
+      # it costs seconds and fails on Anchors, Quick Links shape, first-screen
+      # limits and dead pages.
+      - run: npm run site:test
+      - run: npm run site:lint
       - run: npm run build --prefix website
 
   clippy:

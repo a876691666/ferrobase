@@ -175,6 +175,13 @@
     "name": "rust-event-hooks"
   },
   {
+    "slug": "rust-event-hooks-reference",
+    "title": "Rust Event hooks — reference",
+    "description": "Every Ferrobase hook slot, the Trigger, event payloads, firing order, error and limit behaviour in one reference page.",
+    "breadcrumb": "Extend with Rust - Event hooks reference",
+    "name": "rust-event-hooks-reference"
+  },
+  {
     "slug": "rust-database",
     "title": "Rust Database",
     "description": "Read pool, serialized writer and transactions through app.db() in Ferrobase.",

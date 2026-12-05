@@ -150,6 +150,28 @@
 12. **API 参考页的 alert 上限是 2**。`api-collections` 现在有 10 个、`api-records` 6 个——
     这些多半是把「注意」当成段落用。真警告才留 alert，其余写成正文或 `## Limits` 条目。
 
+## 哪些规则已经有机器检查
+
+规则只写在文档里就会腐烂。下面这些由 `npm run site:lint` 执行（只读，秒级），
+`npm run site:test` 覆盖抽取与切分逻辑本身；CI 的 `website` job 两个都跑。
+
+| 规则 | 检查什么 | 失败方式 |
+|---|---|---|
+| 锚点完整 | 每个 `href="#…"` 都能在本页找到同名 id | error |
+| id 唯一 | 同一个 id 不出现两次 | error |
+| 一个页面一个标题 | 多于一个 `<h1>` | error |
+| rule 10 | 第一屏（到第一个 `<pre>` 为止）出现 `v1.2.3` / `1.2.3` | error |
+| 首屏 ≤120 词 | 到第一个 `<pre>` 为止 | error |
+| 一段 ≤100 词（rule 2） | 最长的 `<p>` | error |
+| alert ≤2（rule 5/12） | `<div class="alert alert-">` 的个数 | error |
+| rule 9 Quick Links | canonical 形状、恰好两条、每条带 `&mdash;`、指向一个锚点（可以是别的页） | error |
+| 死页 | 内容目录里的 `.html` 没有出现在 `pages.json` | error |
+| rule 11 | 页面超过 700 行 | **warning**（规则要求"评估切分"，不是"必须切"，所以不阻断） |
+
+没有机器检查、只能靠人眼的：rule 1/6/7（示例在前、第二人称、先命名再解释）、
+rule 8（保留全部事实）、rule 3/4（每节结构、正文不写字段表），以及 rule 9 里
+"第一条是最短上手路径"这类判断。
+
 ## 站点实测待办（2026-12-05，同口径）
 
 首屏词数 / 最长段落 / alert 框：

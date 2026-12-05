@@ -29,8 +29,29 @@ const AT_A_GLANCE = /^(?:\s*(?:<p\b[^>]*>[\s\S]*?<\/p>|<ul\b[^>]*>[\s\S]*?<\/ul>
 const HEADING =
   /<h([1-6])\b[^>]*?\sid\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/h\1>/gi;
 
-// The levels the TOC lists, and the ones the search index mirrors.
-const TITLE = /<h1\b/i;
+// `<h1>` opening tags, everywhere in the body, with or without an id. The TOC
+// never lists them, but "how many titles does this page have" is still a
+// property of the body, and the linter needs it without growing a heading
+// pattern of its own.
+const TITLES = /<h1\b/gi;
+
+// A commented-out heading is not an anchor and a commented-out `<h1>` is not a
+// second title. Both the TOC and the title count read through this, so a draft
+// block park in a comment cannot leak into either.
+const COMMENTS = /<!--[\s\S]*?-->/g;
+
+// See `versions()` for what this does and does not match.
+const VERSION = /(?<![\w.])v?\d+\.\d+\.\d+(?!\.?\d)/gi;
+
+/**
+ * The body with HTML comments removed.
+ *
+ * @param {string} html
+ * @returns {string}
+ */
+export function stripComments(html) {
+  return (typeof html === 'string' ? html : '').replace(COMMENTS, '');
+}
 
 const DEFAULT_LEVELS = [2, 3];
 
@@ -57,8 +78,41 @@ const ENTITIES = {
   '&times;': '\u00d7'
 };
 
+// One pass, never one pass per entity. The previous loop ran a `split().join()`
+// per table entry, so a replacement was re-scanned by the passes after it:
+// `&amp;lt;` (an entity written as text) decoded to `&lt;` on the `&amp;` pass and
+// then to `<` on the `&lt;` pass, inventing markup the page never had. A single
+// alternation matches each entity exactly once, and the inserted text is not
+// re-scanned — so `&amp;lt;` stays `&lt;`. Longest key first is defensive only
+// (no key here is a prefix of another); keys are escaped so the table cannot
+// turn into a broken regex.
+const ENTITY = new RegExp(
+  Object.keys(ENTITIES)
+    .sort((a, b) => b.length - a.length)
+    .map((entity) => entity.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|'),
+  'g'
+);
+
 // Under four entries a list is noise: the page is already scannable.
 export const MIN_TOC_ENTRIES = 4;
+
+/**
+ * How many page titles does this body carry?
+ *
+ * Deliberately separate from `headings()`: a title is `<h1>API Health</h1>`
+ * without an id on many pages, and `headings()` skips id-less headings because
+ * they cannot be link targets. The linter still needs to count titles (one per
+ * page; more is an error), and it must ask here rather than carry a heading
+ * pattern of its own. This replaced a boolean `hasTitle()` helper: one question,
+ * one answer, and the linter's "exactly one" rule needs the count anyway.
+ *
+ * @param {string} html
+ * @returns {number}
+ */
+export function titleCount(html) {
+  return stripComments(html).match(TITLES)?.length ?? 0;
+}
 
 /**
  * Headings in document order, filtered by level.
@@ -74,8 +128,9 @@ export const MIN_TOC_ENTRIES = 4;
  *   sit anywhere in the opening tag after a space (`<h2 class="x" id="y">`), in
  *   either quote style; `data-id` is not an id.
  * - Inner tags are stripped, then the entities the rendered HTML uses are
- *   decoded (`<code>Foo &amp; Bar</code>` -> `Foo & Bar`), including both
- *   `&#39;` and `&#x27;`.
+ *   decoded in a single pass (`<code>Foo &amp; Bar</code>` -> `Foo & Bar`),
+ *   including both `&#39;` and `&#x27;`. A single pass matters for escaped
+ *   entity text: `&amp;lt;` decodes to the literal `&lt;`, not to `<`.
  * - Duplicate ids: the first occurrence wins and later ones are dropped. Heading
  *   ids are unique in the current corpus (checked across every docs page in
  *   pages.json), and dropping repeats keeps the id-keyed render list in
@@ -85,23 +140,8 @@ export const MIN_TOC_ENTRIES = 4;
  * @param {number[]} [levels] heading levels to include, e.g. `[2, 3]`
  * @returns {{ level: number, id: string, label: string }[]}
  */
-/**
- * Does this body carry a page title at all?
- *
- * Deliberately separate from `headings()`: the title is `<h1>API Health</h1>`
- * without an id on many pages, and `headings()` skips id-less headings because
- * they cannot be link targets. The linter still needs to know the title exists,
- * and it must ask here rather than carry a fourth heading pattern of its own.
- *
- * @param {string} html
- * @returns {boolean}
- */
-export function hasTitle(html) {
-  return TITLE.test(typeof html === 'string' ? html : '');
-}
-
 export function headings(html, levels = DEFAULT_LEVELS) {
-  const source = typeof html === 'string' ? html : '';
+  const source = stripComments(html);
   const allowed = new Set(levels);
   const items = [];
   const seen = new Set();
@@ -109,9 +149,7 @@ export function headings(html, levels = DEFAULT_LEVELS) {
     const level = Number(match[1]);
     if (!allowed.has(level)) continue;
     let label = match[3].replace(/<[^>]+>/g, '');
-    for (const [entity, char] of Object.entries(ENTITIES)) {
-      label = label.split(entity).join(char);
-    }
+    label = label.replace(ENTITY, (entity) => ENTITIES[entity]);
     // Collapse the source's line breaks: a heading wrapped across lines would
     // otherwise put a newline into the label, which reads fine in the page but
     // lands verbatim in the search index JSON.
@@ -122,6 +160,67 @@ export function headings(html, levels = DEFAULT_LEVELS) {
     items.push({ level, id, label });
   }
   return items;
+}
+
+/**
+ * Lines in a body, with `wc -l` semantics: count the newlines.
+ *
+ * Matching the shell on purpose — every reported count can be checked with
+ * `wc -l file`. A file whose last line has no trailing newline counts one less
+ * than an editor shows, and that is the number both tools agree on.
+ *
+ * @param {string} html
+ * @returns {number}
+ */
+export function lineCount(html) {
+  return (typeof html === 'string' ? html.match(/\n/g) : null)?.length ?? 0;
+}
+
+/**
+ * The first screen: what a reader sees before scrolling.
+ *
+ * That is everything before the first example. On a page with no example the
+ * intro still ends at its first section, so the slice stops at the first `<h2>`
+ * rather than swallowing the whole page — otherwise the "no version number on
+ * the first screen, move it to a later section" rule would have no remedy at
+ * all on such a page.
+ *
+ * @param {string} html
+ * @returns {string}
+ */
+export function firstScreen(html) {
+  const text = stripComments(html);
+  const example = /<pre\b/i.exec(text);
+  if (example) return text.slice(0, example.index);
+  const section = /<h[2-6]\b/i.exec(text);
+  return section ? text.slice(0, section.index) : text;
+}
+
+/**
+ * Version numbers in a string.
+ *
+ * Shape is `v?MAJOR.MINOR.PATCH`. Three deliberate exclusions:
+ * - a date (`2026.12.05`) has the same shape and is not a version;
+ * - an IPv4 address (`127.0.0.1`) is four components, and the third-component
+ *   lookahead rejects it;
+ * - `v1.2` two-part shorthand is not matched at all, which is why the rule is
+ *   about three-component version numbers only.
+ *
+ * A sentence-final version (`requires v0.42.3.`) DOES match: the trailing
+ * lookahead only rejects a following digit or a following dotted digit, not a
+ * full stop that ends the sentence.
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function versions(text) {
+  const source = typeof text === 'string' ? text : '';
+  const found = [];
+  for (const match of source.matchAll(VERSION)) {
+    if (/^\d{4}\.\d{2}\.\d{2}$/.test(match[0])) continue;
+    found.push(match[0]);
+  }
+  return found;
 }
 
 /**
