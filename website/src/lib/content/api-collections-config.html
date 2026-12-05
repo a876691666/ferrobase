@@ -1,0 +1,429 @@
+<h1>API Collections — schema config</h1>
+<p class="lede">The configuration surface of a collection: import and reconcile a schema,
+inspect the meta endpoints and set the rules and auth options.</p>
+<p>Reach for it when a deployment seeds the schema, when a rule or auth option
+changes, or when a view query needs a dry run before it is saved.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#import">Import a schema</a> &mdash; one transaction, matched by
+      name and id.</li>
+  <li><a href="#rules">Set the five rules</a> &mdash; who may list, view, create,
+      update and delete.</li>
+</ul>
+<h2 id="import">Import</h2>
+<p><code>PUT /api/collections/import</code> applies a whole schema
+configuration in one transaction. It is the programmatic equivalent of a
+dashboard export/import and is how a deployment seeds or reconciles its
+schema.</p>
+<pre><code>curl -s -i -X PUT http://127.0.0.1:8090/api/collections/import \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot; \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{
+    &quot;collections&quot;: [
+      { &quot;name&quot;: &quot;posts&quot;, &quot;type&quot;: &quot;base&quot;,
+        &quot;fields&quot;: [{ &quot;name&quot;: &quot;title&quot;, &quot;type&quot;: &quot;text&quot; }] },
+      { &quot;name&quot;: &quot;posts_public&quot;, &quot;type&quot;: &quot;view&quot;,
+        &quot;viewQuery&quot;: &quot;SELECT id, title FROM posts WHERE title != &#x27;&#x27;&quot; }
+    ],
+    &quot;deleteMissing&quot;: false
+  }&#x27;
+
+HTTP/1.1 204 No Content</code></pre>
+<p>The body must be a JSON object with a non-empty <code>collections</code>
+array of objects; anything else answers <code>400</code> with
+<code>An error occurred while loading the submitted data.</code>, or
+<code>An error occurred while validating the submitted data.</code> with
+<code>data.collections</code> when the array is missing or empty.
+<code>deleteMissing</code> must be a boolean; a missing or <code>null</code>
+value means <code>false</code>.</p>
+<p>There is no <code>?dryRun</code> parameter: a
+<code>dryRun</code> query flag is ignored and the import still runs.</p>
+<h3 id="import-matching">Matching and merging</h3>
+<p>Each entry is matched against the existing schema by <code>id</code> first
+and then by <code>name</code>. A match is merged: the stored model is deep
+copied and the payload is unmarshalled on top of it, so omitted keys keep their
+stored values. An unmatched entry creates a new collection, generating the id
+when none was supplied.</p>
+<p>Fields follow the same idea but with one twist: unless
+<code>deleteMissing</code> is set, fields that the payload omits are restored
+from the stored collection. A field with the same name and type reuses its old
+id, so an import that only changes rules never drops a column. With
+<code>deleteMissing: true</code> only system fields survive an omitted
+<code>fields</code> key, which means the import can drop user columns and their
+data.</p>
+<h3 id="import-delete-missing">deleteMissing semantics</h3>
+<p><code>deleteMissing: true</code> removes every non-system collection that is
+not part of the payload. The deletes run before the saves inside the same
+transaction, so a name or id freed by a delete can be reused by an imported
+collection in the same request. System collections are never deleted, even when
+they are absent from the payload.</p>
+<pre><code>curl -s -X PUT http://127.0.0.1:8090/api/collections/import \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot; \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{
+    &quot;collections&quot;: [
+      { &quot;name&quot;: &quot;posts&quot;, &quot;type&quot;: &quot;base&quot;,
+        &quot;fields&quot;: [{ &quot;name&quot;: &quot;title&quot;, &quot;type&quot;: &quot;text&quot; }] }
+    ],
+    &quot;deleteMissing&quot;: true
+  }&#x27;
+
+# 204 No Content — every other non-system collection is gone, including its
+# table, records and rules; unlike the standalone DELETE, this path does not
+# remove the collection's upload directory</code></pre>
+<p>Use <code>deleteMissing: true</code> only for a full-schema import. A
+configuration excerpt sent with the flag set will delete every collection it
+does not mention. Omitting <code>fields</code> on an entry while the flag is set
+keeps only the system fields, which drops the user columns and their values.</p>
+<h3 id="import-transaction">One transaction, views last</h3>
+<p>The entire import — deletes, row upserts, table syncs, index creation and
+view creation — runs inside one transaction.</p>
+<p>A failure rolls the writes back
+and reloads the collections cache from the committed state, with one
+exception: when the very first save failed there is no
+completion callback to undo the cache publication, so the uncommitted row can
+stay visible through <code>GET /api/collections/{name}</code> until the next
+collection save (a <code>PATCH</code> or <code>DELETE</code> of that phantom
+entry answers <code>404</code>).</p>
+<p>View collections are saved after the base and
+auth collections because their query may reference collections created by the
+same request; after the commit, every view is re-derived from the new schema
+and the ones whose fields changed are resaved.</p>
+<h3 id="import-errors">Import errors</h3>
+<p>Failures use one envelope with a rendered detail string, because the raw
+validation error is serialised into the message rather than into
+<code>data</code>:</p>
+<pre><code>{
+  &quot;status&quot;: 400,
+  &quot;message&quot;: &quot;Failed to import collections.&quot;,
+  &quot;data&quot;: {
+    &quot;collections&quot;: {
+      &quot;code&quot;: &quot;validation_collections_import_failure&quot;,
+      &quot;message&quot;: &quot;Data validations failed for collection \&quot;posts\&quot; (pbc_1125843985):\n{\n  \&quot;fields\&quot;: {\n    \&quot;2\&quot;: {\n      \&quot;collectionId\&quot;: \&quot;The relation collection doesn&#x27;t exist.\&quot;\n    }\n  }\n}&quot;
+    }
+  }
+}</code></pre>
+<p>Database-level failures keep the driver's wording
+(<code>SQL logic error: no such column: nope (1)</code>) inside the same
+<code>data.collections.message</code> field, with the raw error prefixed by
+<code>Failed to import the collections configuration. Raw error:</code>. An
+index-name collision that only surfaces while creating indexes is reported as
+<code>Failed to import collections.</code> with the usual dotted
+<code>data</code>, because that path goes through the regular API error
+renderer.</p>
+
+<h2 id="meta">Meta endpoints</h2>
+<p>These three routes are helpers for the dashboard: they do not modify stored
+data (the dry-run creates and drops a temporary probe view, then samples up to
+ten rows), they require a superuser token and they answer <code>404</code> for
+any method other than the one each section below documents, except <code>OPTIONS</code>, which
+the CORS layer answers with <code>204</code>.</p>
+<h3 id="meta-scaffolds">meta/scaffolds</h3>
+<pre><code>curl -s http://127.0.0.1:8090/api/collections/meta/scaffolds \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot;
+
+{
+  &quot;base&quot;: { &quot;id&quot;: &quot;&quot;, &quot;type&quot;: &quot;base&quot;, &quot;name&quot;: &quot;&quot;,
+            &quot;fields&quot;: [ { &quot;name&quot;: &quot;id&quot;, &quot;type&quot;: &quot;text&quot;,
+                          &quot;primaryKey&quot;: true, &quot;required&quot;: true,
+                          &quot;min&quot;: 15, &quot;max&quot;: 15, ... } ],
+            &quot;indexes&quot;: [], &quot;listRule&quot;: null, ... },
+  &quot;auth&quot;: { &quot;id&quot;: &quot;&quot;, &quot;type&quot;: &quot;auth&quot;, &quot;name&quot;: &quot;&quot;,
+            &quot;fields&quot;: [ ... ], &quot;indexes&quot;: [
+              &quot;CREATE UNIQUE INDEX `idx_tokenKey_4f9k2m1x0a` ON `` (`tokenKey`)&quot;,
+              &quot;CREATE UNIQUE INDEX `idx_email_4f9k2m1x0a` ON `` (`email`) WHERE `email` != &#x27;&#x27;&quot;
+            ],
+            &quot;authRule&quot;: &quot;&quot;, &quot;passwordAuth&quot;: { &quot;enabled&quot;: true,
+              &quot;identityFields&quot;: [&quot;email&quot;] }, ... },
+  &quot;view&quot;: { &quot;id&quot;: &quot;&quot;, &quot;type&quot;: &quot;view&quot;, &quot;name&quot;: &quot;&quot;,
+            &quot;fields&quot;: [], &quot;indexes&quot;: [], &quot;viewQuery&quot;: &quot;&quot;,
+            &quot;createRule&quot;: null, &quot;updateRule&quot;: null,
+            &quot;deleteRule&quot;: null, ... }
+}</code></pre>
+<p>Returns ready-to-edit templates with the collection id cleared. The auth
+template's two index names carry a random 10-character suffix, regenerated per
+request, so two scaffolds created from two responses cannot collide on
+<code>idx_tokenKey_...</code>. The empty <code>id</code> means the client never sends the scaffold's
+placeholder back.</p>
+<h3 id="meta-oauth2-providers">meta/oauth2-providers</h3>
+<pre><code>curl -s http://127.0.0.1:8090/api/collections/meta/oauth2-providers \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot;
+
+[
+  { &quot;name&quot;: &quot;apple&quot;, &quot;displayName&quot;: &quot;Apple&quot;, &quot;logo&quot;: &quot;&lt;svg ...&gt;&lt;/svg&gt;&quot; },
+  { &quot;name&quot;: &quot;google&quot;, &quot;displayName&quot;: &quot;Google&quot;, &quot;logo&quot;: &quot;&lt;svg ...&gt;&lt;/svg&gt;&quot; },
+  ...
+]</code></pre>
+<p>Returns the 32 supported providers, sorted by name, each with
+<code>name</code>, <code>displayName</code> and an inline SVG
+<code>logo</code>. The list is metadata only: it does not include client ids or
+secrets, and it is not filtered by which providers an auth collection has
+configured.</p>
+<h3 id="meta-dry-run-view">meta/dry-run-view</h3>
+<pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/meta/dry-run-view \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot; \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;query&quot;: &quot;SELECT id, title, 1 as rank FROM posts&quot;}&#x27;
+
+{
+  &quot;fields&quot;: [
+    { &quot;name&quot;: &quot;id&quot;, &quot;type&quot;: &quot;text&quot;, &quot;system&quot;: true, ... },
+    { &quot;name&quot;: &quot;title&quot;, &quot;type&quot;: &quot;text&quot;, ... },
+    { &quot;name&quot;: &quot;rank&quot;, &quot;type&quot;: &quot;number&quot;, ... }
+  ],
+  &quot;sample&quot;: [
+    { &quot;collectionId&quot;: &quot;pbc_...&quot;, &quot;collectionName&quot;: &quot;temp_view_...&quot;,
+      &quot;id&quot;: &quot;rec1&quot;, &quot;title&quot;: &quot;Hello&quot;, &quot;rank&quot;: 1 }
+  ]
+}</code></pre>
+<p>Executes a candidate view query and returns the fields it would produce plus
+up to ten sample records. The derived <code>id</code> field is
+<code>system: true</code>, and every sample record is prefixed with the
+temporary probe collection's <code>collectionId</code> and
+<code>collectionName</code> (both vary per request).</p>
+<p>A missing or <code>null</code>
+<code>query</code>, or a non-string value, fails request binding with
+<code>400</code> and the generic
+<code>An error occurred while loading the submitted data.</code> with empty
+<code>data</code>; a present but blank string gives <code>data.query</code> with
+<code>validation_required</code>, and a value over 5000 characters gives
+<code>validation_length_too_long</code>.</p>
+<p>The derivation is the same code path
+the collection create/update uses, so the preview and the stored schema cannot
+disagree. Errors answer <code>400</code> with
+<code>Invalid view query. Raw error: </code> followed by the parser or SQLite
+message. See <a href='#view-query'>View queries and dry-run</a>.</p>
+
+<h2 id="schema-sync">Schema sync</h2>
+<p>Every collection save drives a physical synchronisation in the same
+transaction as the row write. The operations, in order:</p>
+<div class="table-wrap"><table><thead><tr><th>Situation</th><th>Action</th></tr></thead><tbody><tr><td>Create</td><td><code>CREATE TABLE</code> with one column per field, then the collection's indexes</td></tr><tr><td>Rename</td><td><code>ALTER TABLE ... RENAME TO</code> plus the index table names</td></tr><tr><td>New field</td><td><code>ADD COLUMN</code> (through a temporary name, then renamed)</td></tr><tr><td>Removed field</td><td><code>DROP COLUMN</code>, and its values are gone</td></tr><tr><td>Field rename</td><td>rename through a temporary name, so two fields can swap names</td></tr><tr><td>Single ↔ multiple</td><td>value normalisation for <code>select</code>/<code>file</code>/<code>relation</code> when <code>maxSelect</code> crosses 1</td></tr><tr><td>Index change</td><td>drop and recreate the affected indexes</td></tr><tr><td>Delete</td><td><code>DROP TABLE</code> (or <code>DROP VIEW</code>)</td></tr><tr><td>View save</td><td><code>DROP VIEW</code> + <code>CREATE VIEW</code> from the normalised query, then derived fields</td></tr></tbody></table></div>
+<p>All of it is transactional. A failure at any step — an index over a missing
+column, a duplicate index name, a table name that collides with an internal
+table such as <code>_migrations</code> — rolls the row and the DDL back
+together.</p>
+<p>The sync helper is nesting-aware: when a collection is saved inside
+an already open transaction (the import endpoint, or a batch), it uses a
+<code>SAVEPOINT</code> instead of a second <code>BEGIN</code>, keeping the
+outer transaction in control of the commit.</p>
+<h3 id="column-mapping">Column mapping</h3>
+<p>Field types map onto SQLite declared types like this, so an existing
+database file stays byte-compatible:</p>
+<div class="table-wrap"><table><thead><tr><th>Field type</th><th>Column declaration</th></tr></thead><tbody><tr><td><code>text</code> (primary key)</td><td><code>TEXT PRIMARY KEY DEFAULT (&#x27;r&#x27;||lower(hex(randomblob(7)))) NOT NULL</code></td></tr><tr><td><code>text</code>, <code>email</code>, <code>url</code>, <code>date</code>, <code>autodate</code>, <code>editor</code>, <code>password</code></td><td><code>TEXT DEFAULT &#x27;&#x27; NOT NULL</code></td></tr><tr><td><code>number</code></td><td><code>NUMERIC DEFAULT 0 NOT NULL</code></td></tr><tr><td><code>bool</code></td><td><code>BOOLEAN DEFAULT FALSE NOT NULL</code></td></tr><tr><td><code>select</code>, <code>file</code>, <code>relation</code> with <code>maxSelect &gt; 1</code></td><td><code>JSON DEFAULT &#x27;[]&#x27; NOT NULL</code></td></tr><tr><td><code>select</code>, <code>file</code>, <code>relation</code> with <code>maxSelect &lt;= 1</code></td><td><code>TEXT DEFAULT &#x27;&#x27; NOT NULL</code></td></tr><tr><td><code>json</code></td><td><code>JSON DEFAULT NULL</code></td></tr><tr><td><code>geoPoint</code></td><td><code>JSON DEFAULT &#x27;{&quot;lon&quot;:0,&quot;lat&quot;:0}&#x27; NOT NULL</code></td></tr></tbody></table></div>
+<p>Because the defaults are part of the declaration, a newly added column is
+immediately readable by every query: text columns start as an empty string,
+numbers as <code>0</code>, booleans as false, multi-value columns as an empty
+JSON array. Only <code>json</code> is nullable, which is why an
+<code>IsNull</code>-style filter is only meaningful for that type.</p>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Dropping a field is destructive and immediate. There is no soft-delete or undo: take a backup (see <a href='/ferrobase/docs/api-backups/'>API Backups</a>) or copy the column through a migration before removing it from <code>fields</code>.</p></div></div>
+
+<h2 id="indexes">Indexes</h2>
+<p><code>indexes</code> is an array of raw <code>CREATE [UNIQUE] INDEX</code>
+statements. Ferrobase parses each one, validates it and executes it verbatim,
+so anything SQLite accepts as a single-column or expression index works:
+partial predicates, <code>COLLATE NOCASE</code>, <code>lower(email)</code>,
+multi-column lists and <code>ASC</code>/<code>DESC</code> modifiers.</p>
+<pre><code>{
+  &quot;indexes&quot;: [
+    &quot;CREATE UNIQUE INDEX `idx_posts_slug` ON `posts` (`slug`)&quot;,
+    &quot;CREATE INDEX `idx_posts_published` ON `posts` (`published`, `created` DESC)&quot;,
+    &quot;CREATE UNIQUE INDEX `idx_users_email` ON `users` (`email`) WHERE `email` != &#x27;&#x27;&quot;
+  ]
+}</code></pre>
+<p>The table name inside the statement is normalised to the collection's
+current name on every save, so an index string may be copied between
+collections. Validation rules:</p>
+<ul>
+  <li>An unparsable statement yields <code>validation_invalid_index_expression</code>
+      at <code>indexes.&lt;i&gt;</code>.</li>
+  <li>A name already used inside the same collection yields
+      <code>validation_duplicated_index_name</code>; the same definition under a
+      different name yields <code>validation_duplicated_index_definition</code>.</li>
+  <li>Index names are unique across the whole database. A name already taken by
+      another collection's table yields an <code>indexes.&lt;i&gt;</code> error;
+      only the collection being updated and its previous name are exempt.</li>
+  <li>View collections reject any index with
+      <code>validation_indexes_not_supported</code>.</li>
+</ul>
+<p>Only one index error is reported per request: validation stops at the first
+failing statement. Auth collections always carry the two
+generated unique indexes on <code>tokenKey</code> and <code>email</code>; the
+dashboard also relies on a unique index existing on every password-identity
+field.</p>
+
+<h2 id="rules">API rules</h2>
+<p>Five rules decide who may read and write records through the API. The same
+three-valued convention applies to all of them:</p>
+<div class="table-wrap"><table><thead><tr><th>Value</th><th>Meaning</th></tr></thead><tbody><tr><td><code>null</code></td><td>Denied for everyone except superusers</td></tr><tr><td><code>""</code></td><td>Allowed for everyone, including guests</td></tr><tr><td><code>"expression"</code></td><td>Allowed when the filter expression evaluates truthy for the record being accessed</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Rule</th><th>Guards</th></tr></thead><tbody><tr><td><code>listRule</code></td><td><code>GET .../records</code>; the expression is added as a SQL constraint, so it also shapes the returned page</td></tr><tr><td><code>viewRule</code></td><td><code>GET .../records/{id}</code>; a denied record is <code>404</code>, not <code>403</code></td></tr><tr><td><code>createRule</code></td><td><code>POST .../records</code></td></tr><tr><td><code>updateRule</code></td><td><code>PATCH .../records/{id}</code>; evaluated against the stored record</td></tr><tr><td><code>deleteRule</code></td><td><code>DELETE .../records/{id}</code></td></tr></tbody></table></div>
+<p>A <code>null</code> <code>listRule</code> also hides a collection's records
+from joins and back-relation expansion performed by other collections, so a
+private collection cannot be enumerated through a relation. Superusers bypass
+all five rules, including the <code>null</code> case.</p>
+<h3 id="rule-validation">Rule validation</h3>
+<p>Rules are parsed as filter expressions at collection-save time, against the
+collection's own fields plus the macros <code>@request.auth.*</code>,
+<code>@request.body.*</code> and <code>@collection.*</code>. A parse error is
+reported per rule with <code>validation_invalid_rule</code> and the message
+<code>Invalid rule. Raw error: ...</code>. Two extra constraints:</p>
+<ul>
+  <li>A <code>null</code> rule is valid, an empty-string rule is valid, but a
+      <code>manageRule</code> that is present yet blank yields
+      <code>validation_nil_or_not_empty_required</code> — omit the key to leave
+      management disabled.</li>
+  <li>View collections must have <code>createRule</code>,
+      <code>updateRule</code> and <code>deleteRule</code> null; a non-null value
+      yields <code>validation_nil</code> and is not further parsed.</li>
+</ul>
+<h3 id="auth-rules">Auth rules</h3>
+<p>Auth collections add two more expressions, both validated like the five
+above: <code>authRule</code> is an extra record constraint checked before a
+token is issued (<code>""</code> allows any record of the collection,
+<code>null</code> disables the collection's authentication entirely), and
+<code>manageRule</code> grants its matching records management rights over the
+other auth records of the same collection.</p>
+<p>When MFA is enabled, its
+<code>mfa.rule</code> is validated as well and is exposed at
+<code>data.mfa.rule</code>.</p>
+
+<h2 id="auth-options">Auth options</h2>
+<p>An <code>auth</code> collection carries fifteen option keys. All of them are
+optional on create; omitted keys get the defaults below. A brand-new auth
+collection starts with every
+<code>mappedFields</code> value empty — the dashboard fills them when an OAuth2
+provider is configured.</p>
+<pre><code>&quot;authRule&quot;: &quot;&quot;,
+&quot;manageRule&quot;: null,
+&quot;authAlert&quot;: { &quot;enabled&quot;: true, &quot;emailTemplate&quot;: { &quot;subject&quot;: &quot;...&quot;, &quot;body&quot;: &quot;...&quot; } },
+&quot;oauth2&quot;: {
+  &quot;enabled&quot;: false,
+  &quot;mappedFields&quot;: { &quot;id&quot;: &quot;&quot;, &quot;name&quot;: &quot;&quot;, &quot;username&quot;: &quot;&quot;, &quot;avatarURL&quot;: &quot;&quot; },
+  &quot;providers&quot;: []
+},
+&quot;passwordAuth&quot;: { &quot;enabled&quot;: true, &quot;identityFields&quot;: [&quot;email&quot;] },
+&quot;mfa&quot;: { &quot;enabled&quot;: false, &quot;duration&quot;: 600, &quot;rule&quot;: &quot;&quot; },
+&quot;otp&quot;: { &quot;enabled&quot;: false, &quot;duration&quot;: 180, &quot;length&quot;: 8,
+          &quot;emailTemplate&quot;: { &quot;subject&quot;: &quot;OTP for {APP_NAME}&quot;, &quot;body&quot;: &quot;...&quot; } },
+&quot;authToken&quot;: { &quot;duration&quot;: 432000 },
+&quot;passwordResetToken&quot;: { &quot;duration&quot;: 1800 },
+&quot;emailChangeToken&quot;: { &quot;duration&quot;: 1800 },
+&quot;verificationToken&quot;: { &quot;duration&quot;: 86400 },
+&quot;fileToken&quot;: { &quot;duration&quot;: 180 },
+&quot;verificationTemplate&quot;: { &quot;subject&quot;: &quot;...&quot;, &quot;body&quot;: &quot;...&quot; },
+&quot;resetPasswordTemplate&quot;: { &quot;subject&quot;: &quot;...&quot;, &quot;body&quot;: &quot;...&quot; },
+&quot;confirmEmailChangeTemplate&quot;: { &quot;subject&quot;: &quot;...&quot;, &quot;body&quot;: &quot;...&quot; }</code></pre>
+<h3 id="auth-tokens-templates">Token lifetimes and templates</h3>
+<div class="table-wrap"><table><thead><tr><th>Option</th><th>Default</th><th>Range</th><th>Used by</th></tr></thead><tbody><tr><td><code>authToken.duration</code></td><td>432000 s (5 days)</td><td>10 – 94,670,856</td><td>Issued auth tokens; also the refresh window</td></tr><tr><td><code>passwordResetToken.duration</code></td><td>1800 s</td><td>10 – 94,670,856</td><td><code>request-password-reset</code> / <code>confirm-password-reset</code></td></tr><tr><td><code>emailChangeToken.duration</code></td><td>1800 s</td><td>10 – 94,670,856</td><td>Email-change confirmation links</td></tr><tr><td><code>verificationToken.duration</code></td><td>86400 s (1 day)</td><td>10 – 94,670,856</td><td>Email verification links</td></tr><tr><td><code>fileToken.duration</code></td><td>180 s</td><td>10 – 94,670,856</td><td>Short-lived <code>/api/files/token</code> grants for <code>protected</code> files</td></tr></tbody></table></div>
+<p>Every token entry also has a <code>secret</code> of 30–255 characters,
+generated as 50 random characters on create and omitted from API responses. The
+three email templates (<code>verificationTemplate</code>,
+<code>resetPasswordTemplate</code>, <code>confirmEmailChangeTemplate</code>)
+plus <code>otp.emailTemplate</code> and
+<code>authAlert.emailTemplate</code> must each have a non-empty
+<code>subject</code> and <code>body</code>; the placeholders
+<code>{APP_NAME}</code>, <code>{APP_URL}</code>, <code>{TOKEN}</code>,
+<code>{OTP}</code>, <code>{OTP_ID}</code> and <code>{ALERT_INFO}</code> are
+substituted at send time.</p>
+<h3 id="auth-password-otp-mfa">Password, OTP and MFA</h3>
+<p><code>passwordAuth.enabled</code> toggles password login and defaults to
+on. <code>identityFields</code> lists the record fields that may be used as the
+login identity; each entry must exist on the collection and must have a UNIQUE
+index, otherwise the save fails with <code>validation_missing_field</code> or
+<code>validation_missing_unique_constraint</code>. An empty list is rejected
+while the provider is enabled. <code>passwordConfirm</code> and
+<code>oldPassword</code> are reserved and cannot be introduced as fields.</p>
+<p><code>otp.enabled</code> adds one-time-password login: <code>duration</code>
+is bounded to 10–86,400 seconds, <code>length</code> must be at least 4 and the
+email template is always validated, even while the provider is disabled, because
+the OTP request endpoint can be used on its own. <code>mfa.enabled</code> adds
+the second-factor challenge: <code>duration</code> is again bounded to
+10–86,400 seconds and enabling MFA with fewer than two active auth methods
+(password, OAuth2, OTP) yields
+<code>validation_mfa_not_enough_auths</code>.</p>
+<h3 id="auth-oauth2">OAuth2</h3>
+<p><code>oauth2.providers</code> is a list of provider configurations. While
+<code>oauth2.enabled</code> is true, every entry needs a <code>name</code> that
+appears in <code>meta/oauth2-providers</code>, a non-empty
+<code>clientId</code> and a non-empty <code>clientSecret</code>; duplicates
+yield <code>validation_duplicated_provider</code>, unknown names
+<code>validation_missing_provider</code>. With OAuth2 disabled the provider
+entries are stored without those checks.</p>
+<p>Optional keys override the
+provider's endpoints (<code>authURL</code>, <code>tokenURL</code>,
+<code>userInfoURL</code>), force <code>pkce</code> on or off, set
+<code>displayName</code> and carry a free-form <code>extra</code> object that is
+echoed back as <code>{}</code> when unset.</p>
+<p><code>mappedFields</code> maps the provider payload onto record fields
+(<code>id</code>, <code>name</code>, <code>username</code>,
+<code>avatarURL</code>). A target name that no longer matches a record field is
+silently cleared when the collection is saved, so a stale mapping is not an
+error, it just stops receiving data. The fields that must exist and carry a unique index are the
+<code>passwordAuth.identityFields</code>, not the mapped fields.</p>
+<h3 id="auth-alert">Auth alerts</h3>
+<p><code>authAlert</code> sends a "login from a new location" email on the first
+login from an unseen IP. <code>enabled</code> defaults to true and both template
+halves must be non-empty. The alert never blocks the login; a failed send is
+logged and the token is still issued.</p>
+<pre><code>curl -s -X PATCH http://127.0.0.1:8090/api/collections/users \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot; \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{
+    &quot;passwordAuth&quot;: { &quot;enabled&quot;: true, &quot;identityFields&quot;: [&quot;email&quot;] },
+    &quot;mfa&quot;: { &quot;enabled&quot;: true, &quot;duration&quot;: 900, &quot;rule&quot;: &quot;&quot; },
+    &quot;otp&quot;: { &quot;enabled&quot;: true },
+    &quot;authToken&quot;: { &quot;duration&quot;: 604800 },
+    &quot;verificationTemplate&quot;: {
+      &quot;subject&quot;: &quot;Confirm your email&quot;,
+      &quot;body&quot;: &quot;&lt;p&gt;Hi {APP_NAME}, &lt;a href=\&quot;{APP_URL}/_/#/auth/confirm-verification/{TOKEN}\&quot;&gt;verify&lt;/a&gt;&lt;/p&gt;&quot;
+    }
+  }&#x27;</code></pre>
+<p>This patch is valid for the bootstrap <code>users</code> collection:
+<code>email</code> already has the partial unique index that
+<code>identityFields</code> requires, and password plus OTP supply the two active
+methods MFA needs. A collection without a <code>username</code> field cannot add
+one to <code>identityFields</code> without creating and indexing the field
+first.</p>
+<p>A partial patch like this keeps every omitted option — including all five
+token secrets — at its stored value. The response returns the merged
+collection with the secrets stripped, exactly as <code>GET</code> would.</p>
+
+<h2 id="view-query">View queries and dry-run</h2>
+<p>A view collection stores one SQL <code>SELECT</code> and projects its result
+as a read-only collection. The query must:</p>
+<ul>
+  <li>start with <code>SELECT</code> or <code>WITH</code> (anything else fails
+      with a "must be a SELECT statement" validation error),</li>
+  <li>return a column named <code>id</code>, otherwise the save fails with
+      <code>Missing or invalid "id" PK field.</code> together with
+      <code>missing required id column (you can use
+      `(ROW_NUMBER() OVER()) as id` if you don't have one)</code>,</li>
+  <li>use explicit column names — a <code>*</code> projection is rejected with
+      <code>wildcard columns (*) are not supported - manually type the
+      collection field names you want the view query to have</code>, and</li>
+  <li>produce unique output names; a duplicated column is aliased by SQLite as
+      <code>id:1</code>, which fails field-name validation and rejects the whole
+      query.</li>
+</ul>
+<p>On save the server derives a field per output column (name, type and the
+constraints it can infer), persists that list, normalises the query and creates
+the SQLite view in the same transaction. Because the field list is derived, a
+view's schema follows its source tables when the view is saved again — views
+that were not part of an import are re-derived automatically after a schema
+change.</p>
+<p><code>PATCH</code>ing a view's <code>fields</code> is pointless: the
+derived list replaces whatever was submitted.</p>
+<p><code>POST /api/collections/meta/dry-run-view</code> is the preview path. It
+runs the same derivation and then samples ten rows, so an editor can show the
+resulting fields and a few records before the collection is saved. Its 400 body
+carries the raw parser message, which is what the dashboard displays when a
+query is rejected.</p>
+
+<h2 id="scope">Scope and related pages</h2>
+<ul>
+  <li><a href="/ferrobase/docs/api-collections/">API Collections</a> &mdash; the
+      endpoints, JSON shape and field types these rules apply to.</li>
+  <li><a href="/ferrobase/docs/api-rules-and-filters/">API rules and filters</a>
+      &mdash; the expression grammar the rules configured here are written in.</li>
+  <li><a href="/ferrobase/docs/authentication/">Authentication</a> &mdash; how
+      <code>authRule</code>, MFA and OAuth2 shape the auth endpoints.</li>
+</ul>

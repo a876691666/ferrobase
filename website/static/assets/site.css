@@ -1052,8 +1052,10 @@ kbd {
 }
 
 /* "On this page": the heading map for long reference pages.
-   Kept inline (above the article) rather than as a right-hand column so it works
-   at every breakpoint without touching the page grid. */
+   Rendered inline, after the article's h1 and before its body, rather than as a
+   right-hand column so it works at every breakpoint without touching the page
+   grid. Colours come from --txt/--hint (the tokens with light and dark values),
+   never from --text/--muted, which nothing on this site defines. */
 .page-toc {
   margin: 22px 0 30px;
   padding: 14px 18px;
@@ -1068,7 +1070,7 @@ kbd {
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--muted, #7a7263);
+  color: var(--hint);
 }
 .page-toc ul {
   margin: 0;
@@ -1082,12 +1084,18 @@ kbd {
   break-inside: avoid;
   line-height: 1.45;
 }
+/* h2 entries are the parents of the indented h3 entries below them.
+   `li.` keeps this above `.page-toc li`'s margin shorthand. */
+.page-toc li.page-toc-h2 {
+  margin-top: 6px;
+  font-weight: 600;
+}
 .page-toc-h3 {
   padding-left: 14px;
   font-size: 0.94em;
 }
 .page-toc a {
-  color: var(--text, inherit);
+  color: var(--txt);
   text-decoration: none;
 }
 .page-toc a:hover {

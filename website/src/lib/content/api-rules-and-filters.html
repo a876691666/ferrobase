@@ -4,9 +4,11 @@ single parser powers collection rules, <code>?filter=</code>, sort resolution an
 realtime subscription filters.</p>
 <p>Reach for it when you need to gate access to a collection or narrow a list;
 the same expression serves both.</p>
-<p><strong>Quick Links:</strong> <a href="#syntax">Filter syntax</a> &middot;
-<a href="#macros">Request macros</a> &middot;
-<a href="#common-recipes">Common recipes</a></p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#common-recipes">Copy a working rule</a> &mdash; owner-only, public-read and verified recipes.</li>
+  <li><a href="#syntax">Filter syntax</a> &mdash; operands, operators and modifiers in one table.</li>
+</ul>
 <pre><code>curl -s -G &quot;http://127.0.0.1:8090/api/collections/posts/records&quot; \
   --data-urlencode &#x27;filter=published = true &amp;&amp; owner = @request.auth.id&#x27;
 

@@ -77,6 +77,13 @@
     "name": "api-records"
   },
   {
+    "slug": "api-records-auth",
+    "title": "API Records — auth endpoints",
+    "description": "Auth record endpoints: password, OTP and OAuth2 login, token refresh, email verification, password reset, email change and impersonation in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Records auth",
+    "name": "api-records-auth"
+  },
+  {
     "slug": "api-realtime",
     "title": "API Realtime",
     "description": "SSE realtime endpoint, PB_CONNECT handshake, subscriptions and topics in Ferrobase.",
@@ -96,6 +103,13 @@
     "description": "Collection schema CRUD, field types, rules, auth options, view queries, import and meta endpoints.",
     "breadcrumb": "Web APIs reference - API Collections",
     "name": "api-collections"
+  },
+  {
+    "slug": "api-collections-config",
+    "title": "API Collections — schema config",
+    "description": "Collection import, meta endpoints, schema sync, view dry-runs, API rules, auth options, token lifetimes and OAuth2 configuration in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Collections config",
+    "name": "api-collections-config"
   },
   {
     "slug": "api-settings",

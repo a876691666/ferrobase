@@ -33,6 +33,8 @@
     "agents:check": "node tools/agents/wave.mjs verify",
     "agents:audit": "node tools/agents/wave.mjs audit",
     "agents:brief": "node tools/agents/wave.mjs brief",
-    "agents:test": "node --test tools/agents/*.test.mjs"
+    "agents:test": "node --test tools/agents/*.test.mjs",
+    "site:lint": "node tools/site/lint-content.mjs",
+    "site:test": "node tools/site/test-toc.mjs"
   }
 }

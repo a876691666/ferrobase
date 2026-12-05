@@ -117,22 +117,36 @@
 | Supabase Database | Overview / Fundamentals / Basics / Intermediate / Access and security / … |
 | PocketBase | 单页，但**每个条目只有一段 + 一个片段** |
 
-我们的问题根因：**一个主题只有一页，所有深度都堆在同一页**。`rust-event-hooks` 747 行、
-`api-records` 981 行、`api-collections` 923 行。句子改短只是缓解，切页才是解法。
+我们的问题根因：**一个主题只有一页，所有深度都堆在同一页**。`rust-event-hooks` 746 行、
+`api-records` 曾 1014 行、`api-collections` 曾 963 行。句子改短只是缓解，切页才是解法。
+
+> 2026-12-05 已切：`api-records` 738 + `api-records-auth` 299，`api-collections` 564 +
+> `api-collections-config` 429。切分只搬小节、**heading id 一个都不改**，所以新页上的锚点名
+> 与旧页一致；但**锚点所在的页面变了**——`/docs/api-records/#auth`、`/docs/api-collections/#import`
+> 这类旧地址不会再命中，得改成新页地址。站内目前没有指向这些锚点的跨页链接（2026-12-05 已核），
+> 所以这次没有加跳转桩；如果以后有外部链接进站，要在旧页放 `<div id="…">` 锚点桩。
 
 ## 本轮新增硬规则
 
 9. **每个 `rust-*` / `api-*` 页开头加「at a glance」块**：一句话定义 → 一句话
    「什么时候会用到」→ 可选一条能力说明，**在第一个示例之前**。
-   `Quick Links`（两条，第一条是"最短上手路径"）**只在参考型页面上要求**——
-   即"有很多节、没有唯一的第一件事"的页面（`api-*`、`rust-collections`、
-   `rust-migrations`、`rust-miscellaneous`、`how-to-use`）。
-   如果一个页面**开头就是一个能跑的完整示例**（PocketBase 的做法），
-   那个示例本身就是 quick start，再列两个链接只是噪音——这类页面不要求 Quick Links。
+   例外是**开头就已经把最短路径给出来**的页面：要么是一个能跑的完整示例（PocketBase 的做法），
+   要么是一份完整索引（`faq` 的 `#questions` 就是这种）。这两种情况下再补引导只是噪音。
+   `rust-overview`、`rust-event-hooks`、`rust-routing`、`rust-testing`（示例开头）与
+   `faq`（索引开头）属于这一类——它们仍然要有定义句（它同时是 `lede`），但不要求
+   「什么时候会用到」，也不要求 `Quick Links`。
+   其余参考型页面（有很多节、没有唯一的第一件事）三件都要：`api-*`、`rust-collections`、
+   `rust-migrations`、`rust-miscellaneous`、`how-to-use` 都在这一类。
+   Quick Links 只有**一种形状**：`<p><strong>Quick Links</strong></p>` + `<ul>` +
+   两条 `<li><a href="#…">…</a> &mdash; 注解</li>`。行内
+   `<strong>Quick Links:</strong> a &middot; b` 变体和用 `<h2>` 当标题的写法都已废弃
+   （前者读起来像正文，后者会让自己出现在「On this page」目录里）。
 10. **首屏不允许出现**：版本号、ABI、迁移史、"已落地/未落地"清单、字段表。
     这些一律放页尾 `## Status`、`## Limits` 或子页。
 11. **超过 700 行的页必须评估切分**：把「概念」「任务」「参考」拆成 Overview + 子页，
-    Overview 只保留 at-a-glance + 卡片网格 + Quick Links。切页要同步 `pages.json`（parent 负责）。
+    Overview 只保留 at-a-glance + 卡片网格 + Quick Links。切页要加一条 `pages.json`
+    条目（`slug` / `title` / `description` / `breadcrumb` / `name`）并在 `site.js` 的
+    侧栏数组里加一行；`pages.js` 不再需要手改——它由 `pages.json` + `import.meta.glob` 派生。
 12. **API 参考页的 alert 上限是 2**。`api-collections` 现在有 10 个、`api-records` 6 个——
     这些多半是把「注意」当成段落用。真警告才留 alert，其余写成正文或 `## Limits` 条目。
 

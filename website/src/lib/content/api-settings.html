@@ -2,6 +2,8 @@
 <p class="lede">Application settings are one JSON row in <code>_params</code>,
 exposed to superusers as <code>/api/settings</code>. Reads are redacted, updates
 are partial merges, and validation runs on the merged result.</p>
+<p>Reach for it when an operator flips a global switch, such as SMTP
+credentials or a rate limit, and no deploy is allowed.</p>
 <p><strong>Quick Links</strong></p>
 <ul>
   <li><a href="#patch">Change a setting</a> &mdash; one PATCH, merged then

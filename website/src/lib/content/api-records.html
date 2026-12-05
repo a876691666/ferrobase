@@ -5,9 +5,13 @@ write them under <code>/api/collections/{collection}/records</code>.</p>
 row. Every action takes the collection id or name in the path and the same
 <code>filter</code>/<code>sort</code>/<code>expand</code>/<code>fields</code>
 parameters on the query string.</p>
-<p><strong>Quick Links:</strong> <a href="#list">Fetch your first page</a> &middot;
-<a href="#endpoints">Endpoint inventory</a> &middot;
-<a href="#errors">Error envelope</a></p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#list">Fetch your first page</a> &mdash; one GET, a paginated
+      envelope.</li>
+  <li><a href="#errors">Error envelope</a> &mdash; the three-key body every
+      failure shares.</li>
+</ul>
 <pre><code>curl -s &quot;http://127.0.0.1:8090/api/collections/posts/records?perPage=2&quot; \
   -H &quot;Authorization: $TOKEN&quot;
 
@@ -581,290 +585,10 @@ seconds, one per signed-in record), appended as
 record's <code>viewRule</code>; the full contract is on
 <a href="/ferrobase/docs/api-files/">API Files</a>.</p>
 
-<h2 id="auth">Auth record endpoints</h2>
-<p>These routes exist only for <code>auth</code>-type collections. An unknown
-collection answers <code>404 Missing or invalid collection context.</code>; a
-collection that exists but is a base or view collection answers
-<code>404 Missing or invalid auth collection context.</code>
-(<code>impersonate</code> uses the auth-context message for an unknown
-collection too).</p>
-<p>Password, OTP and OAuth2 logins share one success envelope:</p>
-<pre><code>{
-  &quot;token&quot;: &quot;eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...&quot;,
-  &quot;record&quot;: {
-    &quot;id&quot;: &quot;9g0t6phkg2amk7r&quot;,
-    &quot;collectionId&quot;: &quot;pbc_792227337&quot;,
-    &quot;collectionName&quot;: &quot;users&quot;,
-    &quot;email&quot;: &quot;member@example.com&quot;,
-    &quot;emailVisibility&quot;: false,
-    &quot;verified&quot;: false
-  }
-}</code></pre>
-<p>The record is serialized as its own owner, so its email is always visible
-here even when <code>emailVisibility</code> is off. Hidden fields stay hidden
-unless the caller is a superuser.</p>
-<p>Tokens are HS256 JWTs carrying the record id,
-the collection id, a <code>refreshable</code> flag and a five-day default
-lifetime (the collection's <code>authToken.duration</code> overrides it). They
-are signed with the collection's auth secret plus the record's
-<code>tokenKey</code>, which is why rotating the key or the secret invalidates
-every outstanding token.</p>
-
-<h3 id="auth-with-password">auth-with-password</h3>
-<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/auth-with-password&quot; \
-  -H &quot;Content-Type: application/json&quot; \
-  -d &#x27;{
-    &quot;identity&quot;: &quot;ada@example.com&quot;,
-    &quot;password&quot;: &quot;correct horse battery staple&quot;,
-    &quot;identityField&quot;: &quot;email&quot;
-  }&#x27;</code></pre>
-<p><code>identity</code> is matched against the collection's
-<code>passwordAuth.identityFields</code> (email, username, or both). The optional
-<code>identityField</code> forces one of them and wins over the configured
-order; naming a field the collection does not enable answers
-<code>400</code> with <code>identityField: validation_in_invalid</code>.
-<code>expand</code> is accepted and expands the returned record with the
-freshly authenticated user as the request auth.</p>
-<p>Unknown identity and wrong password are indistinguishable:
-<code>400 {&quot;status&quot;:400,&quot;message&quot;:&quot;Failed to authenticate.&quot;,&quot;data&quot;:{}}</code>
-(the log carries <code>invalid login credentials</code>). Missing fields are a
-different, field-level <code>400</code> with
-<code>An error occurred while validating the submitted data.</code> and
-<code>identity</code>/<code>password</code> entries.</p>
-<p>If the collection's
-<code>authRule</code> excludes the record, the response is
-<code>403 The request doesn&#x27;t satisfy the collection requirements to
-authenticate.</code> even with correct credentials. With MFA enabled the
-response becomes <code>401 {&quot;mfaId&quot;:&quot;...&quot;}</code>, to be finished
-with <code>auth-with-otp</code>.</p>
-<p>The same route answers <code>403 The collection is not configured to allow
-password authentication.</code> when password auth is disabled, and accepts
-<code>application/x-www-form-urlencoded</code> and multipart bodies as well as
-JSON.</p>
-
-<h3 id="auth-refresh">auth-refresh</h3>
-<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/auth-refresh&quot; \
-  -H &quot;Authorization: $TOKEN&quot;</code></pre>
-<p>Re-issues the token and returns the same <code>{token, record}</code>
-envelope. It is not a no-op: the current <code>authRule</code> is re-evaluated
-before the token is minted, so a record that stopped satisfying the rule (for
-example an unverified user after verification was made mandatory) can no longer
-refresh.</p>
-<p>Token-key rotation invalidates the old token; refreshing with a revoked
-token answers <code>401 The request requires valid record authorization token.</code>
-A token from another auth collection answers
-<code>403 The request requires auth record from &lt;collection&gt; collection.</code>
-A non-refreshable token (the kind impersonation mints) is echoed back unchanged
-instead of failing.</p>
-
-<h3 id="auth-methods">auth-methods</h3>
-<p><code>GET</code> on the collection describes what a login form should offer.
-The response shape:</p>
-<pre><code>{
-  &quot;password&quot;: { &quot;identityFields&quot;: [&quot;email&quot;], &quot;enabled&quot;: true },
-  &quot;oauth2&quot;: { &quot;providers&quot;: [], &quot;enabled&quot;: false },
-  &quot;mfa&quot;: { &quot;enabled&quot;: false, &quot;duration&quot;: 0 },
-  &quot;otp&quot;: { &quot;enabled&quot;: false, &quot;duration&quot;: 0 },
-  &quot;authProviders&quot;: [],
-  &quot;usernamePassword&quot;: false,
-  &quot;emailPassword&quot;: true
-}</code></pre>
-<p>When OAuth2 is enabled, every configured provider appears in
-<code>oauth2.providers</code> with <code>name</code>,
-<code>displayName</code>, an embedded SVG <code>logo</code>, a fresh
-<code>state</code>, an <code>authURL</code> whose
-<code>redirect_uri</code> is left empty for the client to append, an
-<code>authUrl</code> alias kept for older clients, and the PKCE triple
-<code>codeVerifier</code>/<code>codeChallenge</code>/<code>codeChallengeMethod</code>.</p>
-<p>The legacy <code>authProviders</code> array mirrors those entries without the
-logo. <code>usernamePassword</code> and <code>emailPassword</code> are derived
-booleans for pre-0.23 clients.</p>
-
-<h3 id="auth-verification">Email verification</h3>
-<p><code>request-verification</code> takes <code>{&quot;email&quot;: &quot;...&quot;}</code>
-and always answers <code>204</code> for a well-formed address, whether or not a
-record exists, whether or not it is already verified, and whether or not the
-resend window is open. That is deliberate: the endpoint must not become an
-account oracle.</p>
-<p>Only an invalid or oversized address fails, with
-<code>400</code> and a field-level <code>email</code> error. A second request
-for the same record inside the two-minute resend window is a silent
-<code>204</code> that sends nothing. <code>_superusers</code> is exempt
-(<code>400 All superusers are verified by default.</code>).</p>
-<p><code>confirm-verification</code> takes <code>{&quot;token&quot;: &quot;...&quot;}</code>
-from the verification email and answers <code>204</code>. An empty token is a
-field-level <code>validation_required</code>; an expired or malformed token is
-a field-level <code>validation_invalid_token</code> (<code>Invalid or expired
-token.</code>) under the
-<code>An error occurred while validating the submitted data.</code> envelope.</p>
-<p>Confirming twice is harmless: an already-verified record is left untouched,
-with no <code>updated</code> bump. When password auth is disabled for the
-collection, a successful verification also rotates the token key, closing a
-pre-hijacking window.</p>
-
-<h3 id="auth-password-reset">Password reset</h3>
-<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/request-password-reset&quot; \
-  -H &quot;Content-Type: application/json&quot; \
-  -d &#x27;{&quot;email&quot;:&quot;ada@example.com&quot;}&#x27;
-
-# 204, mail sent (or silently skipped)
-
-curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/confirm-password-reset&quot; \
-  -H &quot;Content-Type: application/json&quot; \
-  -d &#x27;{&quot;token&quot;:&quot;$TOKEN_FROM_MAIL&quot;,&quot;password&quot;:&quot;new secret&quot;,&quot;passwordConfirm&quot;:&quot;new secret&quot;}&#x27;
-
-# 204</code></pre>
-<p><code>request-password-reset</code> mirrors verification: <code>204</code>
-for any valid address, a two-minute per-record resend window, and
-<code>400 The collection is not configured to allow password authentication.</code>
-when password auth is off. <code>confirm-password-reset</code> validates
-<code>token</code>, <code>password</code> and <code>passwordConfirm</code>
-together (<code>validation_required</code>, the collection's password
-<code>min</code> and a 255-character cap, and
-<code>passwordConfirm: validation_values_mismatch</code> when they differ),
-then answers <code>204</code>.</p>
-<p>A bad token is a field-level
-<code>validation_invalid_token</code> (<code>Invalid or expired token.</code>)
-under the <code>An error occurred while validating the submitted data.</code>
-envelope. A successful reset rotates <code>tokenKey</code>, so existing
-sessions die.</p>
-
-<h3 id="auth-email-change">Email change</h3>
-<p>Both halves are different from the other mail flows: they require a
-signed-in record from the same collection.</p>
-<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/request-email-change&quot; \
-  -H &quot;Authorization: $TOKEN&quot; \
-  -H &quot;Content-Type: application/json&quot; \
-  -d &#x27;{&quot;newEmail&quot;:&quot;ada@new.example.com&quot;}&#x27;
-
-# 204, confirmation mail goes to the new address</code></pre>
-<p>A guest gets <code>401 The request requires valid record authorization
-token.</code>; a token from another auth collection gets <code>403</code>.
-<code>newEmail</code> is validated as an email of at most 255 characters, must
-differ from the current address
-(<code>validation_not_in_invalid</code>) and must not already belong to another
-record (<code>validation_invalid_new_email</code>).</p>
-<p>The confirmation mail goes
-to the <em>new</em> address and fails loudly if SMTP cannot deliver it
-(<code>400 Failed to request email change.</code>), unlike the other flows.</p>
-<p><code>confirm-email-change</code> takes
-<code>{&quot;token&quot;: &quot;...&quot;, &quot;password&quot;: &quot;...&quot;}</code>:
-the token alone is not enough, the current password must also be supplied
-(<code>validation_invalid_password</code> otherwise), which stops a stolen
-token from taking over the account. Success <code>204</code>; an expired token
-is a field-level <code>validation_invalid_token</code> (<code>Invalid or expired
-token.</code>) under the
-<code>An error occurred while validating the submitted data.</code> envelope.</p>
-<p><code>_superusers</code> cannot
-use either endpoint (<code>400 All superusers can change their emails
-directly.</code>).</p>
-
-<h3 id="auth-otp">OTP</h3>
-<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/request-otp&quot; \
-  -H &quot;Content-Type: application/json&quot; \
-  -d &#x27;{&quot;email&quot;:&quot;ada@example.com&quot;}&#x27;
-
-{ &quot;otpId&quot;: &quot;3f9k2m8q1z0x7bc&quot; }
-
-curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/auth-with-otp&quot; \
-  -H &quot;Content-Type: application/json&quot; \
-  -d &#x27;{&quot;otpId&quot;:&quot;3f9k2m8q1z0x7bc&quot;,&quot;password&quot;:&quot;12345678&quot;}&#x27;</code></pre>
-<p><code>request-otp</code> answers <code>200</code> with an
-<code>otpId</code> for every well-formed address; an unknown address receives a
-synthetic id of the same shape so the endpoint stays non-enumerable. The code is
-emailed, stored only as a bcrypt hash, and is single-use.</p>
-<p>At most the ten most
-recent codes per record are kept; beyond that the newest row is reused and no
-mail is sent. <code>403 The collection is not configured to allow OTP
-authentication.</code> when OTP is off.</p>
-<p><code>auth-with-otp</code> takes the id plus the code in the
-<code>password</code> field (the code is carried there, not in a <code>code</code>
-field) and returns the standard <code>{token, record}</code> envelope. A wrong, expired or
-unknown id/code pair is <code>400 Invalid or expired OTP.</code></p>
-<p>Attempts are
-limited to five per 180 seconds per record and client IP, after which the sixth
-attempt answers <code>429 Too many attempts, please try again later with a new
-OTP.</code> — a limiter on top of, and independent of, the general rate limiter.</p>
-
-<h3 id="auth-oauth2">OAuth2</h3>
-<p>The browser flow is: <code>auth-methods</code> to get a provider's
-<code>authURL</code> and <code>state</code>, redirect the user there with
-<code>redirect_uri={PUBLIC_URL}/api/oauth2-redirect</code>, then exchange the
-returned code on the server or client:</p>
-<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/auth-with-oauth2&quot; \
-  -H &quot;Content-Type: application/json&quot; \
-  -d &#x27;{
-    &quot;provider&quot;: &quot;github&quot;,
-    &quot;code&quot;: &quot;$CODE&quot;,
-    &quot;codeVerifier&quot;: &quot;$VERIFIER_FROM_AUTH_METHODS&quot;,
-    &quot;redirectURL&quot;: &quot;https://app.example.com/api/oauth2-redirect&quot;,
-    &quot;createData&quot;: { &quot;name&quot;: &quot;Ada&quot; }
-  }&#x27;</code></pre>
-<p><code>provider</code> and <code>code</code> are required;
-<code>codeVerifier</code> is required when the provider uses PKCE,
-<code>redirectURL</code> must match the one used in the redirect, and
-<code>createData</code> is merged into a first-time record when the provider
-account is new.</p>
-<p>The response is the usual <code>{token, record}</code>.
-<code>403 The collection is not configured to allow OAuth2 authentication.</code>
-when OAuth2 is off, and a field-level <code>400</code> with
-<code>provider</code>/<code>code</code> entries for missing input. A record that
-already exists and is signed in can be linked by sending the same request with
-an auth token.</p>
-
-<h3 id="auth-impersonate">Impersonation</h3>
-<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/impersonate/9g0t6phkg2amk7r&quot; \
-  -H &quot;Authorization: $SUPERUSER_TOKEN&quot; \
-  -H &quot;Content-Type: application/json&quot; \
-  -d &#x27;{&quot;duration&quot;: 3600}&#x27;
-
-{ &quot;token&quot;: &quot;...&quot;, &quot;record&quot;: { ... } }</code></pre>
-<p>Superuser only. <code>duration</code> is optional, counts seconds, and must
-be zero or positive; zero means &quot;use the collection's auth token
-duration&quot; (five days when unset).</p>
-<p>The minted token is <em>non-refreshable</em>: calling
-<code>auth-refresh</code> with it returns the same token instead of extending
-the session, so impersonation cannot outlive its window. A non-superuser caller
-gets <code>403 The authorized record is not allowed to perform this action.</code>;
-a missing token is <code>401</code>; a negative duration is
-<code>400</code> with
-<code>duration: validation_min_greater_equal_than_required</code>; an unknown
-record answers <code>404</code>.</p>
-
-<h3 id="auth-sdk">SDK walkthrough</h3>
-<pre><code>import PocketBase from &quot;pocketbase&quot;;
-
-const pb = new PocketBase(&quot;http://127.0.0.1:8090&quot;);
-const users = pb.collection(&quot;users&quot;);
-
-await users.authWithPassword(&quot;ada@example.com&quot;, &quot;correct horse battery staple&quot;);
-pb.authStore.token;   // the JWT
-pb.authStore.record;  // the auth record
-
-await users.authRefresh();
-const methods = await users.listAuthMethods();
-
-await users.requestVerification(&quot;ada@example.com&quot;);
-await users.confirmVerification(tokenFromMail);
-
-await users.requestPasswordReset(&quot;ada@example.com&quot;);
-await users.confirmPasswordReset(tokenFromMail, &quot;new secret&quot;, &quot;new secret&quot;);
-
-await users.requestEmailChange(&quot;ada@new.example.com&quot;);
-await users.confirmEmailChange(tokenFromMail, &quot;current password&quot;);
-
-const { otpId } = await users.requestOTP(&quot;ada@example.com&quot;);
-await users.authWithOTP(otpId, &quot;12345678&quot;);
-
-const auth = await users.authWithOAuth2({ provider: &quot;github&quot; });
-auth.meta?.rawUser; // provider payload</code></pre>
-<p>The SDK stores the token in <code>pb.authStore</code>, attaches it to every
-request, and turns a non-2xx response into a
-<code>ClientResponseError</code> whose <code>status</code>, <code>message</code>
-and <code>response.data</code> mirror the envelope described below. Passing
-<code>expand</code> to an auth helper expands the returned record. For
-impersonation, <code>users.impersonate(recordId, durationSeconds)</code> hits
-the superuser route and leaves the caller's own session untouched.</p>
+<p>The auth record routes — password, OTP and OAuth2 login, refresh, email
+verification, password reset, email change and impersonation — now live on
+<a href="/ferrobase/docs/api-records-auth/">API Records — auth endpoints</a>;
+the SDK walkthrough for those helpers moved with them.</p>
 
 <h2 id="batch">Batch</h2>
 <p><code>POST /api/batch</code> runs several record operations in one database
@@ -989,14 +713,17 @@ lowercase form only appears in the request log.</p>
 windows (a login window, a create window, a batch window, a general
 <code>/api/</code> window) and a limited request gets <code>429</code> with no
 <code>Retry-After</code> header. The OTP attempt
-limiter described above is separate and always active.</p>
+limiter is separate and always active; it is described on
+<a href="/ferrobase/docs/api-records-auth/#auth-otp">API Records — auth endpoints</a>.</p>
 
 <h2 id="limits">Limits</h2>
 <p>Hard bounds worth knowing before you design around them:</p>
 <div class="table-wrap"><table><thead><tr><th>Bound</th><th>Value</th></tr></thead><tbody><tr><td>Record ids</td><td>15 characters from <code>[a-z0-9]</code> by default; a client-supplied id is served by the same route</td></tr><tr><td><code>page</code> / <code>perPage</code></td><td>Defaults 1 / 30; <code>perPage</code> is clamped to 1000</td></tr><tr><td><code>expand</code> depth</td><td>6 levels; deeper segments are ignored rather than rejected</td></tr><tr><td>Record write body</td><td>32 MiB plus the collection's file, JSON and editor maxima; beyond that <code>413 Request entity too large.</code></td></tr><tr><td>File field</td><td><code>maxSize</code> default 5 MiB, <code>maxSelect</code> default 1</td></tr><tr><td>Auth token lifetime</td><td>5 days by default, overridden by <code>authToken.duration</code></td></tr><tr><td>File token lifetime</td><td>180 seconds by default, one per signed-in record</td></tr><tr><td>Batch</td><td><code>maxRequests</code> 50, 3-second processing timeout, 128 MiB body; disabled by default</td></tr><tr><td>OTP</td><td>Ten most recent codes per record; five attempts per 180 seconds per record and client IP</td></tr><tr><td>Verification and reset resend</td><td>Two-minute per-record window; a repeat answers <code>204</code> and sends nothing</td></tr><tr><td>Rate limiting</td><td>Off in the default settings; the OTP attempt limiter is separate and always active</td></tr></tbody></table></div>
 
 <h2 id="scope">Scope and related pages</h2>
-<p>This page covers record CRUD, batch and the auth-record endpoints. The MFA
+<p>This page covers record CRUD, batch, the file fields and the shared error
+envelope; the auth-record endpoints are on
+<a href="/ferrobase/docs/api-records-auth/">API Records — auth endpoints</a>. The MFA
 handshake beyond the <code>401 {&quot;mfaId&quot;}</code> answer is not described
 here: there are no separate MFA endpoints, and the second factor is a second
 call to a <em>different</em> enabled method carrying the same
