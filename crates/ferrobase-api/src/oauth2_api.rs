@@ -6450,21 +6450,6 @@ xBIxbnKQPneuNsgnbv68Jhc=
                         }))
                     }),
                 )
-                .route(
-                    "/gitee/user",
-                    get(|| async { axum::Json(json!({"id": 1, "login": "g", "email": "a@b..c"})) }),
-                )
-                .route(
-                    "/gitee/user/emails",
-                    get(|| async {
-                        (
-                            StatusCode::OK,
-                            [(header::CONTENT_TYPE, "application/json")],
-                            r#"{"email":"private@user.noreply.gitee.com"}"#,
-                        )
-                            .into_response()
-                    }),
-                )
         })
         .await;
 
@@ -6503,10 +6488,21 @@ xBIxbnKQPneuNsgnbv68Jhc=
             .await
             .expect_err("inactive bitbucket account");
         assert!(error.contains("not active"), "{error}");
-        // Gitee: the invalid public email is rejected and a non-JSON `/emails`
-        // body is ignored (Go's "keep email private" branch).
-        let user = fetch("gitee", "/gitee/user").await.expect("gitee");
-        assert_eq!(user.email, "");
+        // Gitee keeps the fixed production email endpoint Go hardcodes, so it
+        // cannot be pointed at this mock — which is why there is no mocked
+        // `/gitee/...` route to call. Fetching it here would put a real network
+        // request in a unit test: it passed on a developer machine with egress
+        // and failed on CI without, for a reason that had nothing to do with the
+        // contract. The invalid-public-email branch it was meant to cover is
+        // asserted without a network in `email("gitee", ...)` above, and what is
+        // worth pinning here is the endpoint itself.
+        let mut gitee = github_config();
+        gitee.name = "gitee".to_owned();
+        let gitee_provider = provider_from_config(&gitee).expect("gitee provider");
+        assert_eq!(
+            email_endpoint(&gitee_provider).expect("gitee endpoint").0,
+            "https://gitee.com/api/v5/emails"
+        );
 
         // A transport failure on `/emails` is a login error (Go returns it).
         let error = fetch_verified_primary_email(

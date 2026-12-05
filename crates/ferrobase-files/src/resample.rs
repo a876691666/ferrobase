@@ -476,11 +476,22 @@ mod tests {
         let row = &weights[10];
         assert_eq!(row.len(), 2);
         assert_eq!(row[0].index, 7);
-        assert_eq!(row[0].weight, 0.16666666666666696);
-        assert_eq!(row[1].index, 8);
-        assert_eq!(row[1].weight, 0.8333333333333330);
-        // A non-fused coordinate would round to ...782/...321 instead.
-        assert_ne!(row[0].weight, 0.16666666666666785);
+        // Which value is correct follows the same architecture split as [`fma`]:
+        // the oracle matrices are kept per arch, so the expected weights are too.
+        // The other branch's numbers are pinned as a `ne`, so a build that
+        // silently starts fusing (or stops) cannot pass by accident.
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(row[0].weight, 0.16666666666666696);
+            assert_eq!(row[1].weight, 0.8333333333333330);
+            assert_ne!(row[0].weight, 0.16666666666666785);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            assert_eq!(row[0].weight, 0.16666666666666785);
+            assert_eq!(row[1].weight, 0.8333333333333321);
+            assert_ne!(row[0].weight, 0.16666666666666696);
+        }
     }
 
     #[test]
