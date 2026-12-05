@@ -1,7 +1,43 @@
 <h1>Rust Overview</h1>
-<p class="lede">Ferrobase's extension model is a compile-time trait. A plugin
-is linked into the binary, receives the typed <code>App</code> during bootstrap
-and runs in-process with no interpreter between your code and the server.</p>
+<p class="lede">Ferrobase extensions are Rust crates compiled into the binary: a
+<code>Plugin</code> receives the typed <code>App</code> and runs in-process, with
+no interpreter in between.</p>
+<pre><code>use ferrobase_core::{App, Config, Plugin, Result};
+
+struct Greet;
+
+impl Plugin for Greet {
+    fn name(&amp;self) -&gt; &amp;&#x27;static str {
+        &quot;greet&quot;
+    }
+
+    fn register(&amp;self, _app: &amp;mut App) -&gt; Result&lt;()&gt; {
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() -&gt; Result&lt;()&gt; {
+    let config = Config::new(
+        &quot;pb_data&quot;,
+        &quot;127.0.0.1:8090&quot;.parse().expect(&quot;valid listen address&quot;),
+        false,
+    );
+    let mut app = App::new(config);
+    app.use_plugin(Greet);
+    app.bootstrap().await?;
+    Ok(())
+}</code></pre>
+<h2 id="start">Start in three steps</h2>
+<ol>
+  <li>Create a crate that depends on <code>ferrobase-core</code> and
+      <code>ferrobase-api</code>.</li>
+  <li>Implement <code>Plugin</code>, register it with
+      <code>app.use_plugin(...)</code> before <code>bootstrap</code>, and install
+      your <code>#[hook]</code> declarations in <code>register</code>.</li>
+  <li>Add the crate to <code>ferrobase-cli</code> and rebuild; the plugin ships
+      inside the binary.</li>
+</ol>
 <h2 id="plugin">The Plugin trait</h2>
 <p>A plugin implements <code>ferrobase_core::Plugin</code>: a stable
 <code>name</code> and an optional <code>register</code> step. Both methods are
@@ -50,46 +86,22 @@ fn main() -&gt; Result&lt;()&gt; {
     // ... hand `app` to the async bootstrap and the server ...
     Ok(())
 }</code></pre>
-<p>The <code>#[hook]</code> attribute turns the <code>impl</code> into an
-installable declaration, and <code>install_module</code> binds every declaration
-whose <code>module</code> matches, so a module is one install call, not one call
-per handler. The low-level <code>app.hooks_mut().on_*.bind(..)</code> form still
-exists for slots a declarative handler cannot cover — the synchronous lifecycle
-slots, for example — and is documented on the
-<a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> page.</p>
+<p><code>#[hook]</code> turns the <code>impl</code> into an installable
+declaration, and <code>install_module</code> binds every declaration whose
+<code>module</code> matches — one install call per module, not per handler. The
+low-level <code>app.hooks_mut().on_*.bind(..)</code> form still exists for slots
+a declarative handler cannot cover, the synchronous lifecycle slots for example;
+see the <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> page.</p>
+<h2 id="lifecycle">Registration and bootstrap</h2>
 <p><code>use_plugin</code> stores an <code>Arc&lt;dyn Plugin&gt;</code> and returns
 <code>&amp;mut Self</code>, so registrations chain. It runs nothing itself:
-<code>register</code> is invoked later by <code>App::bootstrap</code>. A plugin added
-after bootstrap has finished does not run until the next bootstrap, and because
-<code>App</code> is not <code>Clone</code>, a plugin cannot stash the app for
-later use. Capture
-the handles you need while registering (<code>app.db().clone()</code>,
-<code>app.settings()</code>, an <code>Arc&lt;Vec&lt;Collection&gt;&gt;</code>
-snapshot) and move those into closures instead.</p>
-<h2 id="route-plugin">HTTP extension: RoutePlugin</h2>
-<p>Core <code>Plugin</code> is registration-only. HTTP routes and an
-<code>OnServe</code> hook come from the API-level
-<code>ferrobase_api::server::RoutePlugin</code> trait, installed with
-<code>ServerBuilder::route_plugin</code>:</p>
-<pre><code>pub trait RoutePlugin: Send + Sync + 'static {
-    fn name(&amp;self) -&gt; &amp;str;
-    fn routes(&amp;self) -&gt; Vec&lt;RouteSpec&gt; { Vec::new() }
-    fn on_serve(&amp;self, event: &amp;mut ServeEvent&lt;'_&gt;) -&gt; Result&lt;(), ApiError&gt; { Ok(()) }
-    fn on_serve_priority(&amp;self) -&gt; i32 { 0 }
-}</code></pre>
-<p><code>routes()</code> is installed through the same <code>route_specs</code>
-path as host routes (same validation, global middleware and manifest);
-<code>on_serve()</code> is appended to the startup pipeline after bind and
-before freeze. Hooks run by ascending <code>on_serve_priority()</code> with a
-stable tie order, using the numbered bands <code>-99</code> (file cleanup) and
-<code>999</code> (cron start); host hooks can use the same ordering through
-<code>on_serve_with_priority</code>, and the plugin is moved into the hook. A
-plugin may implement both traits: core state with <code>Plugin</code>, HTTP
-surface with <code>RoutePlugin</code>. Both are ordinary Rust traits resolved at
-build time. See
-<a href="/ferrobase/docs/rust-routing/">Routing</a> for the lifecycle and test
-evidence.</p>
-<h2 id="lifecycle">Lifecycle and bootstrap order</h2>
+<code>register</code> is invoked later by <code>App::bootstrap</code>.</p>
+<p>A plugin added after bootstrap has finished does not run until the next
+bootstrap. Because <code>App</code> is not <code>Clone</code>, a plugin cannot
+stash the app for later use: capture the handles you need while registering
+(<code>app.db().clone()</code>, <code>app.settings()</code>, an
+<code>Arc&lt;Vec&lt;Collection&gt;&gt;</code> snapshot) and move those into
+closures instead.</p>
 <p><code>App::bootstrap</code> is the only place plugins run, in a fixed order:</p>
 <ol>
   <li>create the data directory and the <code>.notify</code> directory;</li>
@@ -108,77 +120,82 @@ deterministic. By the time <code>register</code> runs, the database is open, the
 schema snapshot is populated and settings are resolved.</p>
 <p><code>App::shutdown</code> stops the cron ticker, triggers
 <code>on_terminate</code> while the database is still usable, and only then
-drops the database handle. It does not unbind handlers or clear plugins. A
-second <code>bootstrap</code> calls <code>shutdown</code> first and then runs
-<code>register</code> again, which appends duplicate handlers because installing a
-handler has no removal counterpart; bootstrap once and restart the
+drops the database handle. It does not unbind handlers or clear plugins.</p>
+<p>A second <code>bootstrap</code> calls <code>shutdown</code> first and then
+runs <code>register</code> again, which appends duplicate handlers because
+installing a handler has no removal counterpart. Bootstrap once and restart the
 process instead.</p>
-<h2 id="abi">Hook ABI</h2>
-<p><code>ferrobase-plugin-api</code> is the stable, independently versioned
-boundary. It contains <code>ABI_VERSION</code> (currently <code>3</code>), the
-<code>#[non_exhaustive]</code> <code>HookKind</code> enum, a re-export of the
-opaque filter type <code>Expr</code> and the frozen
-<code>ferrobase_plugin_api::dbx</code> query API. The enum declares all
-<strong>88</strong> PocketBase runtime hooks (additive; ABI stays 3) — the
-original set below plus the 45 added for full parity (collection
-validate/execute/after-* and requests, record validate/execute/enrich/query,
-record mailer flows, the twelve auth hooks, settings requests and batch): 
-<code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>,
-<code>SettingsReload</code>, <code>BackupCreate</code>, <code>BackupRestore</code>,
-<code>CollectionCreate</code>, <code>CollectionUpdate</code>,
-<code>CollectionDelete</code>, <code>ModelValidate</code>, <code>ModelCreate</code>,
-<code>ModelCreateExecute</code>, <code>ModelAfterCreateSuccess</code>,
-<code>ModelAfterCreateError</code>, <code>ModelUpdate</code>,
-<code>ModelUpdateExecute</code>, <code>ModelAfterUpdateSuccess</code>,
-<code>ModelAfterUpdateError</code>, <code>ModelDelete</code>,
-<code>ModelDeleteExecute</code>, <code>ModelAfterDeleteSuccess</code>,
-<code>ModelAfterDeleteError</code>, <code>RecordCreate</code>,
-<code>RecordUpdate</code>, <code>RecordDelete</code>,
-<code>RecordCreateRequest</code>, <code>RecordUpdateRequest</code>,
-<code>RecordDeleteRequest</code>, <code>RecordsListRequest</code>,
-<code>RecordViewRequest</code>, <code>MailerSend</code>,
-<code>FileDownload</code>, <code>FileToken</code>, <code>RealtimeConnect</code>,
-<code>RealtimeSubscribe</code>, <code>RealtimeMessageSend</code> and the 45 hooks added for full parity — 88 kinds,
-all triggered.</p>
-<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong>Record hooks are wired for HTTP and the service.</strong> <code>HookKind</code> now advertises all 88 PocketBase runtime hooks in ABI v3 (additive, no version bump): the record create/update/delete kinds, the five request-level record kinds, the record validate/execute/enrich/query kinds, the full collection lifecycle and request families, the 12 auth hooks, the five record mailer flows, and settings list/update plus batch request — and <code>AppHooks</code> has the matching pipeline before/success/error and request slots. The shared pipeline triggers the pipeline slots for both the HTTP handlers and the public <code>RecordService</code>; the request slots fire at the start of the HTTP REST handlers, before body/query/row work. Model hooks cover records, collection writes, <code>_logs</code> request-activity rows and arbitrary tables through <code>App::write_other_model</code> (<code>_logs</code> is one consumer). Use <code>ferrobase_api::plugin_api</code> for <code>Record</code>/<code>RecordService</code>/<code>RecordAppExt</code>; the frozen <code>ferrobase-plugin-api</code> crate cannot depend on core/api without a cycle, so it keeps only the hook kinds and the dbx subset (no new ABI version). Mailer, file, realtime and auto-backup hooks are wired as well.</p></div></div>
+<h2 id="route-plugin">HTTP extension: RoutePlugin</h2>
+<p>Core <code>Plugin</code> is registration-only. HTTP routes and an
+<code>OnServe</code> hook come from the API-level
+<code>ferrobase_api::server::RoutePlugin</code> trait, installed with
+<code>ServerBuilder::route_plugin</code>:</p>
+<pre><code>pub trait RoutePlugin: Send + Sync + 'static {
+    fn name(&amp;self) -&gt; &amp;str;
+    fn routes(&amp;self) -&gt; Vec&lt;RouteSpec&gt; { Vec::new() }
+    fn on_serve(&amp;self, event: &amp;mut ServeEvent&lt;'_&gt;) -&gt; Result&lt;(), ApiError&gt; { Ok(()) }
+    fn on_serve_priority(&amp;self) -&gt; i32 { 0 }
+}</code></pre>
+<p><code>routes()</code> is installed through the same <code>route_specs</code>
+path as host routes — same validation, global middleware and manifest.
+<code>on_serve()</code> is appended to the startup pipeline after bind and
+before freeze.</p>
+<p><code>on_serve</code> hooks run by ascending <code>on_serve_priority()</code>
+with a stable tie order, using the numbered bands <code>-99</code> (file
+cleanup) and <code>999</code> (cron start). Host hooks can use the same ordering
+through <code>on_serve_with_priority</code>, and the plugin is moved into the
+hook.</p>
+<p>A plugin may implement both traits: core state with <code>Plugin</code>, HTTP
+surface with <code>RoutePlugin</code>. Both are ordinary Rust traits resolved at
+build time. See <a href="/ferrobase/docs/rust-routing/">Routing</a> for the
+lifecycle and test evidence.</p>
 <h2 id="dbx">Public dbx query API</h2>
 <p>Plugins that need typed database access should use
 <code>ferrobase_plugin_api::dbx</code> rather than hand-built SQL. It is the
-frozen subset of <code>ferrobase-dbx</code>: <code>Builder</code>,
-<code>SqliteBuilder</code>, <code>DualBuilder</code>, <code>Query</code>,
-<code>SelectQuery</code>, <code>RawExpr</code>, expressions such as
-<code>HashExp</code> and <code>like</code>, <code>Params</code>, typed
-<code>Model</code>/<code>ModelQuery</code> and the derive macro, DDL helpers
-(<code>create_table</code>, <code>create_index</code>, …),
-<code>CancellationToken</code> and <code>DbxError</code>. Values are always
-bound as <code>?N</code>; <code>RawExpr</code> is the explicit bridge for a
-pre-rendered <code>SqlExpr</code> from <code>ferrobase-filter</code>. Internal
-rendering helpers such as <code>BuildContext</code> are not re-exported.</p>
+frozen subset of <code>ferrobase-dbx</code>:</p>
+<ul>
+  <li>builders: <code>Builder</code>, <code>SqliteBuilder</code>,
+      <code>DualBuilder</code>;</li>
+  <li>query: <code>Query</code>, <code>SelectQuery</code>,
+      <code>RawExpr</code>, <code>Params</code>, expressions such as
+      <code>HashExp</code> and <code>like</code>;</li>
+  <li>typed models: <code>Model</code>/<code>ModelQuery</code> and the derive
+      macro;</li>
+  <li>DDL helpers (<code>create_table</code>, <code>create_index</code>, …),
+      <code>CancellationToken</code> and <code>DbxError</code>.</li>
+</ul>
+<p>Values are always bound as <code>?N</code>; <code>RawExpr</code> is the
+explicit bridge for a pre-rendered <code>SqlExpr</code> from
+<code>ferrobase-filter</code>. Internal rendering helpers such as
+<code>BuildContext</code> are not re-exported.</p>
 <h2 id="surface">Extension surface</h2>
 <p>Every extension point is a Rust API on <code>App</code> or on the server
-builder. The table lists where to start for each area; the linked page carries
-the signatures, examples and limits.</p>
+builder. The table says where to start; each linked page carries the signatures,
+examples and limits.</p>
 <div class="table-wrap"><table><thead><tr><th>Area</th><th>What you get</th><th>Guide</th></tr></thead><tbody>
-<tr><td>Event hooks</td><td>Declarative <code>#[hook(module = &quot;...&quot;, Slot)]</code> on <code>impl Hook&lt;Event&gt;</code>, installed with <code>install_all()</code> / <code>install_module()</code> / <code>install_module_under()</code>, over the 88 ABI-v3 hook kinds: lifecycle, settings/backup/collection, model (records, collections, <code>_logs</code> and arbitrary tables through <code>App::write_other_model</code>), pipeline record hooks shared by HTTP and the record service, request-level record hooks, mailer, file and realtime</td><td><a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a></td></tr>
-<tr><td>Database</td><td><code>app.db()</code>: 120 pooled readers, serialized writes, transactions and the public <code>dbx</code> query API</td><td><a href="/ferrobase/docs/rust-database/">Database</a></td></tr>
-<tr><td>Collections</td><td>Schema cache plus save/delete/truncate</td><td><a href="/ferrobase/docs/rust-collections/">Collections</a></td></tr>
-<tr><td>Migrations</td><td>Compiled <code>Migration</code> functions recorded in <code>_migrations</code></td><td><a href="/ferrobase/docs/rust-migrations/">Migrations</a></td></tr>
-<tr><td>Jobs</td><td><code>app.cron()</code> and <code>app.start_cron()</code></td><td><a href="/ferrobase/docs/rust-jobs-scheduling/">Jobs scheduling</a></td></tr>
-<tr><td>Mail</td><td><code>app.send_mail()</code> (fires <code>on_mailer_send</code>) and <code>app.mailer()</code></td><td><a href="/ferrobase/docs/rust-sending-emails/">Sending emails</a></td></tr>
-<tr><td>Realtime</td><td><code>app.realtime_broker()</code></td><td><a href="/ferrobase/docs/rust-realtime/">Realtime messaging</a></td></tr>
-<tr><td>Filesystem</td><td><code>app.storage()</code> / <code>async_storage()</code></td><td><a href="/ferrobase/docs/rust-filesystem/">Filesystem</a></td></tr>
-<tr><td>Logging</td><td><code>tracing</code> plus the logs database</td><td><a href="/ferrobase/docs/rust-logging/">Logging</a></td></tr>
-<tr><td>Testing</td><td>Tests against a bootstrapped <code>App</code></td><td><a href="/ferrobase/docs/rust-testing/">Testing</a></td></tr>
-<tr><td>Settings, backups, expiring store</td><td>Settings snapshots, the backup manager and the process-wide key store</td><td><a href="/ferrobase/docs/rust-miscellaneous/">Miscellaneous</a></td></tr>
-<tr><td>Custom HTTP routes</td><td>Declarative <code>#[route(module = &quot;...&quot;, GET, &quot;/path&quot;)]</code> on a single handler function, or <code>#[controller(module = &quot;...&quot;, prefix = &quot;...&quot;)]</code> on an <code>impl</code> to group methods under one prefix; both produce a <code>RouteEntry</code> and share <code>Selector</code> and the assembly entries with hooks, so <code>InstallCtx</code> can install hooks and routes in one pass</td><td><a href="/ferrobase/docs/rust-routing/">Routing</a></td></tr>
-<tr><td>Routing and middleware</td><td><code>ServerBuilder</code> lifecycle (bind → OnServe → freeze → accept → terminate), <code>ServeEvent</code>, <code>RouteTable</code>, the declarative <code>RouteSpec</code> (<code>route_spec</code>/<code>route_specs</code> into the same table, validation, layers and manifest), <code>RouteContext</code> and <code>Response</code>; <code>RoutePlugin</code> contributes <code>routes()</code> through the same path and <code>on_serve()</code>/<code>on_serve_priority()</code> to the startup pipeline</td><td><a href="/ferrobase/docs/rust-routing/">Routing</a></td></tr>
-<tr><td>Templates</td><td>Mail and collection templates render through the built-in <code>text/template</code> subset; <code>TemplateKind::Html</code> applies a Go-compatible load-time escape pass (attribute, URL, CSS and JS contexts, scheme allowlist, <code>srcset</code> filtering). Limits: named-template specialization, documented entity approximations and Go-style error text; per-collection bodies stay placeholder substitution and there is no general <code>App::render</code></td><td><a href="/ferrobase/docs/rust-templates/">Templates</a></td></tr>
-<tr><td>CLI</td><td>The fixed clap CLI and its commands; there is no dynamic command registry</td><td><a href="/ferrobase/docs/rust-console/">Console commands</a></td></tr>
-<tr><td>Records</td><td><code>ferrobase_record::Record</code>, <code>RecordProxy</code>/<code>ProxyRecord</code> and the derive macro, <code>RecordService</code> find/save/delete plus <code>transaction</code> (<code>BEGIN IMMEDIATE</code>, atomic multi-save), staged file uploads in <code>save</code>, and record hooks on the HTTP and service paths</td><td><a href="/ferrobase/docs/rust-record-operations/">Record operations</a>, <a href="/ferrobase/docs/rust-record-proxy/">Record proxy</a></td></tr>
+<tr><td>Event hooks</td><td><code>#[hook(module = &quot;...&quot;, Slot)]</code> on <code>impl Hook&lt;Event&gt;</code>, installed with <code>install_all()</code> / <code>install_module()</code> / <code>install_module_under()</code>, over the 88 ABI-v3 hook kinds, including model hooks for <code>_logs</code> and arbitrary tables through <code>App::write_other_model</code>.</td><td><a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a></td></tr>
+<tr><td>Database</td><td><code>app.db()</code>: 120 pooled readers, serialized writes, transactions and the public <code>dbx</code> query API.</td><td><a href="/ferrobase/docs/rust-database/">Database</a></td></tr>
+<tr><td>Collections</td><td>Schema cache plus save/delete/truncate.</td><td><a href="/ferrobase/docs/rust-collections/">Collections</a></td></tr>
+<tr><td>Migrations</td><td>Compiled <code>Migration</code> functions recorded in <code>_migrations</code>.</td><td><a href="/ferrobase/docs/rust-migrations/">Migrations</a></td></tr>
+<tr><td>Jobs</td><td><code>app.cron()</code> and <code>app.start_cron()</code>.</td><td><a href="/ferrobase/docs/rust-jobs-scheduling/">Jobs scheduling</a></td></tr>
+<tr><td>Mail</td><td><code>app.send_mail()</code> (fires <code>on_mailer_send</code>) and <code>app.mailer()</code>.</td><td><a href="/ferrobase/docs/rust-sending-emails/">Sending emails</a></td></tr>
+<tr><td>Realtime</td><td><code>app.realtime_broker()</code>.</td><td><a href="/ferrobase/docs/rust-realtime/">Realtime messaging</a></td></tr>
+<tr><td>Filesystem</td><td><code>app.storage()</code> / <code>async_storage()</code>.</td><td><a href="/ferrobase/docs/rust-filesystem/">Filesystem</a></td></tr>
+<tr><td>Logging</td><td><code>tracing</code> plus the logs database.</td><td><a href="/ferrobase/docs/rust-logging/">Logging</a></td></tr>
+<tr><td>Testing</td><td>Tests against a bootstrapped <code>App</code>.</td><td><a href="/ferrobase/docs/rust-testing/">Testing</a></td></tr>
+<tr><td>Settings, backups, expiring store</td><td>Settings snapshots, the backup manager and the process-wide key store.</td><td><a href="/ferrobase/docs/rust-miscellaneous/">Miscellaneous</a></td></tr>
+<tr><td>Custom HTTP routes</td><td><code>#[route(module = &quot;...&quot;, GET, &quot;/path&quot;)]</code> on a handler, or <code>#[controller(module = &quot;...&quot;, prefix = &quot;...&quot;)]</code> on an <code>impl</code>; both produce a <code>RouteEntry</code> that shares <code>Selector</code> and the assembly entries with hooks, so <code>InstallCtx</code> installs hooks and routes in one pass.</td><td><a href="/ferrobase/docs/rust-routing/">Routing</a></td></tr>
+<tr><td>Routing and middleware</td><td><code>ServerBuilder</code> lifecycle (bind → OnServe → freeze → accept → terminate), <code>ServeEvent</code>, <code>RouteTable</code>, <code>RouteSpec</code> (<code>route_spec</code>/<code>route_specs</code> into the same table), <code>RouteContext</code> and <code>Response</code>; <code>RoutePlugin</code> contributes <code>routes()</code> and <code>on_serve()</code>/<code>on_serve_priority()</code>.</td><td><a href="/ferrobase/docs/rust-routing/">Routing</a></td></tr>
+<tr><td>Templates</td><td>Mail and collection templates render through the built-in <code>text/template</code> subset; <code>TemplateKind::Html</code> applies a Go-compatible load-time escape pass (attribute, URL, CSS and JS contexts, scheme allowlist, <code>srcset</code> filtering).</td><td><a href="/ferrobase/docs/rust-templates/">Templates</a></td></tr>
+<tr><td>CLI</td><td>The fixed clap CLI and its commands; there is no dynamic command registry.</td><td><a href="/ferrobase/docs/rust-console/">Console commands</a></td></tr>
+<tr><td>Records</td><td><code>ferrobase_record::Record</code>, <code>RecordProxy</code>/<code>ProxyRecord</code> and the derive macro, <code>RecordService</code> find/save/delete plus <code>transaction</code> (<code>BEGIN IMMEDIATE</code>, atomic multi-save), staged file uploads in <code>save</code>, and record hooks on the HTTP and service paths.</td><td><a href="/ferrobase/docs/rust-record-operations/">Record operations</a>, <a href="/ferrobase/docs/rust-record-proxy/">Record proxy</a></td></tr>
 </tbody></table></div>
 <p>Each row names a surface that exists as a Rust API. Adding a new one is a core
 change, so there are no compatibility shims that imitate an API the server does
 not expose.</p>
+<p>Template limits: named-template specialization, documented entity
+approximations and Go-style error text; per-collection bodies stay placeholder
+substitution and there is no general <code>App::render</code>.</p>
 <p>The declarative hook surface has four properties worth knowing up front; the
 <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> page carries the
 full contract.</p>
@@ -235,9 +252,61 @@ the <code>Error</code> enum. The variants a plugin normally meets are
 <code>Error::Hook(String)</code> (see
 <code>ferrobase_core::hooks::hook_error</code>), <code>Error::Db</code>,
 <code>Error::Schema</code>, <code>Error::Validation(Vec&lt;ValidationError&gt;)</code>
-and <code>Error::NotImplemented</code>. An <code>Err</code> from
-<code>register</code> or from an <code>on_bootstrap</code> handler aborts
-bootstrap and is returned to the caller; <code>App::unsupported()</code> builds
-the <code>NotImplemented</code> error for features that need a plugin.</p>
+and <code>Error::NotImplemented</code>.</p>
+<p>An <code>Err</code> from <code>register</code> or from an
+<code>on_bootstrap</code> handler aborts bootstrap and is returned to the caller;
+<code>App::unsupported()</code> builds the <code>NotImplemented</code> error for
+features that need a plugin.</p>
+<h2 id="abi">Status and compatibility</h2>
+<p><code>ferrobase-plugin-api</code> is the stable, independently versioned
+boundary. It contains <code>ABI_VERSION</code> (currently <code>3</code>, bumped
+only for breaking changes to the expression type or hook payloads), the
+<code>#[non_exhaustive]</code> <code>HookKind</code> enum, a re-export of the
+opaque filter type <code>Expr</code> and the frozen
+<code>ferrobase_plugin_api::dbx</code> query API.</p>
+<p><code>HookKind</code> declares all <strong>88</strong> PocketBase runtime hooks (additive;
+ABI stays 3) — the original set below plus the 45 added for full parity:</p>
+<ul>
+  <li>lifecycle and settings: <code>Bootstrap</code>,
+      <code>BootstrapClear</code>, <code>Terminate</code>,
+      <code>SettingsReload</code>;</li>
+  <li>backup: <code>BackupCreate</code>, <code>BackupRestore</code>;</li>
+  <li>collection: <code>CollectionCreate</code>, <code>CollectionUpdate</code>,
+      <code>CollectionDelete</code>;</li>
+  <li>model: <code>ModelValidate</code>, <code>ModelCreate</code>,
+      <code>ModelCreateExecute</code>, <code>ModelAfterCreateSuccess</code>,
+      <code>ModelAfterCreateError</code>, <code>ModelUpdate</code>,
+      <code>ModelUpdateExecute</code>, <code>ModelAfterUpdateSuccess</code>,
+      <code>ModelAfterUpdateError</code>, <code>ModelDelete</code>,
+      <code>ModelDeleteExecute</code>, <code>ModelAfterDeleteSuccess</code>,
+      <code>ModelAfterDeleteError</code>;</li>
+  <li>record: <code>RecordCreate</code>, <code>RecordUpdate</code>,
+      <code>RecordDelete</code>;</li>
+  <li>request: <code>RecordCreateRequest</code>,
+      <code>RecordUpdateRequest</code>, <code>RecordDeleteRequest</code>,
+      <code>RecordsListRequest</code>, <code>RecordViewRequest</code>;</li>
+  <li>mailer, file, realtime: <code>MailerSend</code>,
+      <code>FileDownload</code>, <code>FileToken</code>,
+      <code>RealtimeConnect</code>, <code>RealtimeSubscribe</code>,
+      <code>RealtimeMessageSend</code>;</li>
+  <li>the 45 hooks added for full parity — 88 kinds, all triggered:
+      collection validate/execute/after-* and requests, record
+      validate/execute/enrich/query, the five record mailer flows, the twelve
+      auth hooks, settings requests and batch.</li>
+</ul>
+<p>Record hooks are wired for HTTP and the service. The shared pipeline triggers
+the pipeline slots for both the HTTP handlers and the public
+<code>RecordService</code>; the request slots fire at the start of the HTTP REST
+handlers, before body/query/row work.</p>
+<p>Model hooks cover records, collection writes, <code>_logs</code>
+request-activity rows and arbitrary tables through
+<code>App::write_other_model</code> (<code>_logs</code> is one consumer).
+<code>AppHooks</code> has the matching pipeline before/success/error and request
+slots; mailer, file, realtime and auto-backup hooks are wired as well.</p>
+<p>Use <code>ferrobase_api::plugin_api</code> for
+<code>Record</code>/<code>RecordService</code>/<code>RecordAppExt</code>; the
+frozen <code>ferrobase-plugin-api</code> crate cannot depend on core/api without
+a cycle, so it keeps only the hook kinds and the dbx subset (no new ABI
+version).</p>
 <p>Continue with <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> and
 <a href="/ferrobase/docs/rust-database/">Database</a>.</p>

@@ -1,17 +1,41 @@
 <h1>Rust Testing</h1>
-<p class="lede">There is no <code>tests.TestApp</code> equivalent in the framework
-crates: a Ferrobase test bootstraps the real <code>App</code> against a
+<p class="lede">A Ferrobase test bootstraps the real <code>App</code> against a
 throw-away data directory, drives the real router, and asserts on rows or on the
-wire. This repository's dev-only <code>ferrobase-testkit</code> crate wraps that
-boot as <code>TestApp</code> / <code>Fixture</code>; the primitives below are
-what it runs.</p>
+wire. There is no <code>tests.TestApp</code> equivalent in the framework crates.</p>
+<pre><code>use ferrobase_api::hook_registry::{AppInstallExt, Selector};
+use ferrobase_testkit::TestApp;
+
+#[tokio::test]
+async fn slugify_runs() {
+    let app = TestApp::builder()
+        .expect(&quot;create the temporary directory&quot;)
+        .with_app_setup(|app| {
+            app.install_hooks(
+                &amp;[&amp;SLUGIFY_HOOK_RECORD_CREATE_DECL],
+                &amp;Selector::module(&quot;posts&quot;),
+            );
+        })
+        .build()
+        .await
+        .expect(&quot;bootstrap&quot;);
+
+    // `app` is a bootstrapped TestApp; drive it with the corpus helpers
+    // or wrap it in a `Fixture` (see below).
+    let _ = app;
+}</code></pre>
+<p><code>with_app_setup</code> runs before <code>bootstrap()</code>, so the
+handler is in place before the <code>on_bootstrap</code> hooks fire.</p>
+<p><code>TestApp</code> and <code>Fixture</code> are the dev-only
+<code>ferrobase-testkit</code> wrappers; outside this repository, build
+<code>App</code> yourself with the primitives in the next section.</p>
 <h2 id="harness">The harness model</h2>
 <p>PocketBase ships <code>tests.NewTestApp</code>, <code>tests.ApiScenario</code>
-and <code>MockMultipartData</code>. Ferrobase ships none of them in the
-framework crates, because the <code>App</code> is cheap to build and the router
-takes an <code>Arc&lt;App&gt;</code> directly. A plugin test therefore has three
-building blocks: <code>Config::new</code> with an isolated directory,
-<code>App::bootstrap</code>, and <code>ferrobase_api::router</code> with
+and <code>MockMultipartData</code>. Ferrobase ships none of them in the framework
+crates, because the <code>App</code> is cheap to build and the router takes an
+<code>Arc&lt;App&gt;</code> directly.</p>
+<p>A plugin test therefore has three building blocks: <code>Config::new</code>
+with an isolated directory, <code>App::bootstrap</code>, and
+<code>ferrobase_api::router</code> with
 <code>tower::ServiceExt::oneshot</code> when HTTP behaviour matters. The repo's
 dev-only <code>ferrobase-testkit</code> crate builds <code>TestApp</code> and
 <code>Fixture</code> on exactly those blocks; the hooks section below uses it.</p>
@@ -20,10 +44,10 @@ data directory and <code>.notify</code>, opens <code>data.db</code>, creates the
 six system collections, loads or creates settings, removes the restore scratch
 directory, registers the default cron jobs (without starting the ticker), calls
 every plugin's <code>register</code>, then triggers
-<code>on_bootstrap</code>. It does <strong>not</strong> create a superuser; the
-CLI's <code>serve</code> seeds the <code>__pbinstaller@example.com</code>
-placeholder later, so a directly bootstrapped test app starts with an empty
-<code>_superusers</code> table.</p>
+<code>on_bootstrap</code>.</p>
+<p>It does <strong>not</strong> create a superuser; the CLI's <code>serve</code>
+seeds the <code>__pbinstaller@example.com</code> placeholder later, so a directly
+bootstrapped test app starts with an empty <code>_superusers</code> table.</p>
 <h2 id="app">Bootstrap a test app</h2>
 <pre><code>use ferrobase_core::{App, Config};
 
@@ -57,17 +81,17 @@ async fn bootstrap_creates_the_system_schema() {
 
     app.shutdown();
 }</code></pre>
-<p><code>Config::new(data_dir, http_addr, dev)</code> is the constructor; there
-is no <code>Config::default()</code>. The third argument mirrors the CLI's
+<p><code>Config::new(data_dir, http_addr, dev)</code> is the constructor; there is
+no <code>Config::default()</code>. The third argument mirrors the CLI's
 <code>--dev</code> flag and relaxes dashboard caching inside the app; console
-verbosity is a separate <code>RUST_LOG</code> filter, not this flag. The listen
-address is parsed eagerly, so <code>&quot;127.0.0.1:0&quot;</code> is the right
-placeholder when the test never binds a socket. The default data directory is
-<code>&lt;argv[0] dir&gt;/pb_data</code> and the default public directory is
-<code>&lt;argv[0] dir&gt;/pb_public</code>, both resolved from the test binary's
-path — always override <code>data_dir</code>, and set
-<code>with_public_dir(...)</code> when a test exercises static files or the SPA
-fallback.</p>
+verbosity is a separate <code>RUST_LOG</code> filter, not this flag.</p>
+<p>The listen address is parsed eagerly, so <code>&quot;127.0.0.1:0&quot;</code>
+is the right placeholder when the test never binds a socket.</p>
+<p>The default data directory is <code>&lt;argv[0] dir&gt;/pb_data</code> and the
+default public directory is <code>&lt;argv[0] dir&gt;/pb_public</code>, both
+resolved from the test binary's path — always override <code>data_dir</code>, and
+set <code>with_public_dir(...)</code> when a test exercises static files or the
+SPA fallback.</p>
 <p>A plugin test additionally registers the plugin before bootstrapping, which
 also proves the ordering guarantee that <code>register</code> runs before the
 <code>on_bootstrap</code> hooks:</p>
@@ -107,10 +131,10 @@ async fn plugin_register_runs_before_the_bootstrap_hook() {
 <p><code>shutdown</code> takes <code>&amp;mut App</code>, so call it before
 wrapping the app in an <code>Arc</code>. Dropping the app releases the database
 pool but does not trigger the terminate hooks, so tests that assert on cleanup
-should call <code>shutdown</code> explicitly. A second <code>bootstrap</code> on
-the same app calls <code>shutdown</code> first and re-runs
-<code>register</code>, which appends duplicate handlers — restart the app object
-instead of re-bootstrapping it.</p>
+should call <code>shutdown</code> explicitly.</p>
+<p>A second <code>bootstrap</code> on the same app calls <code>shutdown</code>
+first and re-runs <code>register</code>, which appends duplicate handlers —
+restart the app object instead of re-bootstrapping it.</p>
 <h2 id="hooks">Hooks in a test</h2>
 <p>A <code>#[hook]</code> declaration is collected globally, but it is
 <em>assembled</em> per app: <code>App::new</code> installs nothing, and the
@@ -120,34 +144,37 @@ installs explicitly.</p>
 <h3 id="hooks-default">Nothing is installed by default</h3>
 <p><code>TestApp::new()</code> and <code>Fixture::new()</code> bind no
 <code>#[hook]</code> declaration. That is what keeps scenarios from leaking
-handlers into each other: every test owns an app and a registry, so a handler
-one scenario installs cannot change another scenario's event counts, ordering or
-persisted rows. The one exception is the recorder:
-<code>TestAppBuilder::build</code> binds <code>RecordingHooks</code> to
-<code>on_bootstrap</code> / <code>on_terminate</code> and to the nine record
-slots (create/update/delete × before/success/error), which is why
-<code>app.events().assert_contains(&quot;on_bootstrap&quot;)</code> works with no setup.
-So a fresh app's hook table is not empty — it holds the recorder — and the
-useful assertion is <code>InstallReport::installed_ids()</code>, not "nothing is
-bound".</p>
+handlers into each other: every test owns an app and a registry, so a handler one
+scenario installs cannot change another scenario's event counts, ordering or
+persisted rows.</p>
+<p>The one exception is the recorder: <code>TestAppBuilder::build</code> binds
+<code>RecordingHooks</code> to <code>on_bootstrap</code> /
+<code>on_terminate</code> and to the nine record slots (create/update/delete ×
+before/success/error), which is why
+<code>app.events().assert_contains(&quot;on_bootstrap&quot;)</code> works with no
+setup.</p>
+<p>So a fresh app's hook table is not empty — it holds the recorder — and the
+useful assertion is <code>InstallReport::installed_ids()</code>, not &quot;nothing
+is bound&quot;.</p>
 <h3 id="hooks-assembly">Assemble explicitly</h3>
 <p>Call <code>AppInstallExt::install_hooks(decls,
 &amp;Selector::module(&quot;posts&quot;))</code> with the declarations the test owns, or
-the module shorthand <code>install_hooks_module(&quot;posts&quot;, decls)</code>. The
-selector filters the declarations you pass — <code>module</code> matches
+the module shorthand <code>install_hooks_module(&quot;posts&quot;, decls)</code>.</p>
+<p>The selector filters the declarations you pass — <code>module</code> matches
 exactly, <code>module_under</code> includes <code>::</code> descendants, and
 <code>id</code> / <code>slot</code> / <code>tag</code> narrow further — so a
 selector that matches nothing binds nothing and the report assertion fails,
 instead of silently testing an unmodified app.</p>
 <p>The call needs <code>&amp;mut App</code>, and <code>TestApp::new()</code>
-bootstraps immediately, so the only place to assemble a
-<code>TestApp</code> is the builder's <code>with_app_setup</code>, which runs
-before <code>bootstrap()</code>. Builder order is: recorder, then
-<code>with_hook_setup</code> (<code>&amp;mut AppHooks</code> for raw
-<code>bind</code> calls), then <code>with_app_setup</code>
-(<code>&amp;mut App</code> for declarative installs), then
-<code>bootstrap()</code>. Handlers installed in <code>with_app_setup</code> are
-therefore in place before the <code>on_bootstrap</code> hooks fire.</p>
+bootstraps immediately, so the only place to assemble a <code>TestApp</code> is
+the builder's <code>with_app_setup</code>, which runs before
+<code>bootstrap()</code>.</p>
+<p>Builder order is: recorder, then <code>with_hook_setup</code>
+(<code>&amp;mut AppHooks</code> for raw <code>bind</code> calls), then
+<code>with_app_setup</code> (<code>&amp;mut App</code> for declarative installs),
+then <code>bootstrap()</code>. Handlers installed in
+<code>with_app_setup</code> are therefore in place before the
+<code>on_bootstrap</code> hooks fire.</p>
 <pre><code>use ferrobase_api::hook_registry::{AppInstallExt, Selector};
 use ferrobase_testkit::{Fixture, TestApp};
 
@@ -187,8 +214,7 @@ async fn slugify_runs_only_the_declarations_this_test_installed() {
     assert_eq!(reply.json()[&quot;slug&quot;], serde_json::json!(&quot;my-post&quot;));
 
     context.shutdown().await;
-}
-</code></pre>
+}</code></pre>
 <p><code>SLUGIFY_HOOK_RECORD_CREATE_DECL</code> is the constant the macro emits
 next to a <code>SlugifyHook</code> with a <code>RecordCreate</code> slot
 (<code>{TYPE}_{SLOT}_DECL</code>), so it is a Rust path, not a string. The
@@ -197,15 +223,16 @@ shorthand is the same install without spelling the selector:</p>
 app.install_hooks_module(&quot;posts&quot;, &amp;[&amp;SLUGIFY_HOOK_RECORD_CREATE_DECL]);
 </code></pre>
 <h3 id="hooks-install-all">Why not <code>install_all()</code></h3>
-<p>The argument-free <code>install_all()</code> ignores the declarations you
-have and installs every <code>#[hook]</code> the linker collected from
+<p>The argument-free <code>install_all()</code> ignores the declarations you have
+and installs every <code>#[hook]</code> the linker collected from
 <code>inventory</code> (<code>collected_decls()</code> in
-<code>hook_registry.rs</code>). In a test binary that set is the crate under
-test plus every test module, and <code>pb-corpus</code> alone runs 400+
-scenarios in one binary. A scenario that called it would bind its neighbours'
-handlers too: their behaviour would fire on its requests and their event counts
-would show up in its assertions, so the test would depend on what else happened
-to be linked. That is the leak the explicit form exists to prevent.</p>
+<code>hook_registry.rs</code>).</p>
+<p>In a test binary that set is the crate under test plus every test module, and
+<code>pb-corpus</code> alone runs 400+ scenarios in one binary.</p>
+<p>A scenario that called it would bind its neighbours' handlers too: their
+behaviour would fire on its requests and their event counts would show up in its
+assertions, so the test would depend on what else happened to be linked. That is
+the leak the explicit form exists to prevent.</p>
 <pre><code>// WRONG in a test: this binds every `#[hook]` linked into the binary.
 app.install_all();
 </code></pre>
@@ -220,9 +247,10 @@ application's <code>main</code> should install everything.</p>
 <code>#[cfg(test)]</code> helper, so it exists only in that crate's test build;
 <code>setup</code> receives <code>&amp;mut App</code> and runs before
 <code>bootstrap()</code>, exactly like
-<code>TestApp::builder().with_app_setup(setup).build()</code>. It returns a
-<code>TestApp</code>, so the corpus helpers (<code>post_json</code>,
-<code>get</code>, <code>create_base</code>) apply as usual.</p>
+<code>TestApp::builder().with_app_setup(setup).build()</code>.</p>
+<p>It returns a <code>TestApp</code>, so the corpus helpers
+(<code>post_json</code>, <code>get</code>, <code>create_base</code>) apply as
+usual.</p>
 <pre><code>use ferrobase_api::hook_registry::{AppInstallExt, Selector};
 
 #[tokio::test]
@@ -246,24 +274,45 @@ async fn bonus_grant_recomputes_the_owner_total() {
 }
 </code></pre>
 <h3 id="hooks-fixture">The fixture is a wrapper</h3>
-<p><strong><code>Fixture</code> is a wrapper, not an <code>App</code>.</strong>
-<code>Fixture::new()</code> returns <code>FixtureResult&lt;Fixture&gt;</code>;
+<p><strong><code>Fixture</code> is a wrapper, not an <code>App</code>.</strong></p>
+<p><code>Fixture::new()</code> returns <code>FixtureResult&lt;Fixture&gt;</code>;
 the struct stores a private <code>TestApp</code> and exposes
 <code>app() -&gt; &amp;TestApp</code>, so
 <code>fixture.app().app()</code> is the <code>&amp;App</code>. It does not
 forward the app's API, so there is no
 <code>fixture.install_hooks(...)</code>, no <code>fixture.bootstrap()</code> and
-no <code>fixture.save_collection(...)</code>. The chain methods
-(<code>collection</code>, <code>auth_collection</code>, <code>user</code>,
-<code>superuser</code>) build the fixture; <code>run()</code> consumes it and
-returns <code>FixtureContext</code>, which owns the loopback server and the
-bootstrapped app and carries the HTTP helpers (<code>post_json</code>,
-<code>get</code>, <code>post_json_authorized</code>).</p>
+no <code>fixture.save_collection(...)</code>.</p>
+<p>The chain methods (<code>collection</code>, <code>auth_collection</code>,
+<code>user</code>, <code>superuser</code>) build the fixture;
+<code>run()</code> consumes it and returns <code>FixtureContext</code>, which
+owns the loopback server and the bootstrapped app and carries the HTTP helpers
+(<code>post_json</code>, <code>get</code>, <code>post_json_authorized</code>).</p>
 <p>Because installation needs <code>&amp;mut App</code> and the fixture only
 hands out <code>&amp;TestApp</code>, install while the app is still a builder
-and wrap it afterwards:
-<code>TestApp::builder().with_app_setup(..).build()</code> then
-<code>Fixture::from_app(app)</code>. The guard test
+and wrap it afterwards:</p>
+<pre><code>use ferrobase_api::hook_registry::{AppInstallExt, Selector};
+use ferrobase_testkit::{Fixture, TestApp};
+
+let app = TestApp::builder()
+    .expect(&quot;create the temporary directory&quot;)
+    .with_app_setup(|app| {
+        app.install_hooks(
+            &amp;[&amp;SLUGIFY_HOOK_RECORD_CREATE_DECL],
+            &amp;Selector::module(&quot;posts&quot;),
+        );
+    })
+    .build()
+    .await
+    .expect(&quot;bootstrap&quot;);
+
+let context = Fixture::from_app(app)
+    .collection(&quot;posts&quot;, |fields| {
+        fields.text(&quot;title&quot;).required().text(&quot;slug&quot;);
+    })
+    .run()
+    .await
+    .expect(&quot;start the server&quot;);</code></pre>
+<p>The guard test
 <code>crates/ferrobase-testkit/tests/fixture.rs::install_module_then_end_to_end_via_the_fixture</code>
 is this exact shape.</p>
 <h2 id="temp">Temporary directories</h2>
@@ -304,8 +353,8 @@ let bytes = response
 assert!(String::from_utf8_lossy(&amp;bytes).contains(&quot;API is healthy.&quot;));</code></pre>
 <p>No socket is involved: <code>oneshot</code> runs the full middleware stack,
 including auth, rate limiting and the body limit. Keep an <code>Arc</code> clone
-if the test also inspects the database or the app after the request. Because the
-request did not come through a TCP listener, it carries no
+if the test also inspects the database or the app after the request.</p>
+<p>Because the request did not come through a TCP listener, it carries no
 <code>ConnectInfo</code>, so <code>remoteIP</code>/<code>userIP</code> are absent
 from its request-log row; use a real server when the peer address matters.</p>
 <p><code>router</code> starts the request-log writer with the production 3-second
@@ -335,11 +384,11 @@ assert!(entries.iter().any(|entry| entry.message == &quot;GET /api/health&quot;)
 crates already depend on both.</p>
 <p>Multipart request bodies have no helper type. Build the boundary-delimited
 body, set <code>Content-Type: multipart/form-data; boundary=...</code>, and send
-it as a normal body; the router disables axum's 2 MiB extractor default, so the
-route-aware 32 MiB global body limit (and the per-field upload limits) apply.
-The CLI and API integration tests in the repository do exactly this, including
-multi-megabyte uploads
-(<code>crates/ferrobase-api/tests/body_limit.rs</code>).</p>
+it as a normal body.</p>
+<p>The router disables axum's 2 MiB extractor default, so the route-aware 32 MiB
+global body limit (and the per-field upload limits) apply. The CLI and API
+integration tests in the repository do exactly this, including multi-megabyte
+uploads (<code>crates/ferrobase-api/tests/body_limit.rs</code>).</p>
 <h2 id="superuser">Superuser and auth helpers</h2>
 <p>There is no <code>NewAuthToken()</code>, because there is no record model.
 Two patterns work. The one the API tests use signs a token directly for a row
@@ -385,10 +434,10 @@ async fn seed_superuser(app: &amp;App) -&gt; String {
 <p>The signing key is <code>record.tokenKey + collection.authToken.secret</code>,
 and <code>sign_record_token</code> composes it for you. Send the result as the
 <code>Authorization</code> header; both the raw token and
-<code>Bearer &lt;token&gt;</code> are accepted. The same helper works for a
-regular auth collection if you pass that record's <code>tokenKey</code> and its
-collection id. The inserted row has an empty password because this path never
-logs in; use a real bcrypt hash from
+<code>Bearer &lt;token&gt;</code> are accepted.</p>
+<p>The same helper works for a regular auth collection if you pass that record's
+<code>tokenKey</code> and its collection id. The inserted row has an empty
+password because this path never logs in; use a real bcrypt hash from
 <code>ferrobase_auth::password::hash_password</code> when the test needs
 <code>auth-with-password</code>.</p>
 <p>The second pattern is end-to-end: run the CLI against the same data directory,
@@ -417,9 +466,10 @@ assert!(rows.iter().any(|name| name == &quot;posts&quot;));</code></pre>
 <p><code>with_conn</code> and <code>with_write</code> return
 <code>rusqlite::Result&lt;T&gt;</code> from the closure inside
 <code>ferrobase_db::Result&lt;T&gt;</code>, so <code>?</code> works for both
-layers and <code>expect</code> gives a readable failure. Reads are bounded by
-the configured query timeout; writes have no statement deadline. To create
-schema for a plugin test, save a <code>Collection</code> through
+layers and <code>expect</code> gives a readable failure.</p>
+<p>Reads are bounded by the configured query timeout; writes have no statement
+deadline.</p>
+<p>To create schema for a plugin test, save a <code>Collection</code> through
 <code>app.save_collection(&amp;mut collection, None).await</code> rather than
 issuing DDL by hand — that also updates the cache the API reads.</p>
 <h2 id="cli">CLI and integration tests</h2>
@@ -454,9 +504,10 @@ server.kill().expect(&quot;stop server&quot;);
 let _ = server.wait();</code></pre>
 <p><code>CARGO_BIN_EXE_&lt;name&gt;</code> is only defined for tests in the crate
 that declares that binary; a separate plugin crate should build/point at the
-binary itself. Bind an ephemeral port, poll <code>/api/health</code> with a
-deadline, and always kill and reap the child so a failing assertion cannot leave
-a server running. No superuser exists after bootstrap, so seed one with
+binary itself.</p>
+<p>Bind an ephemeral port, poll <code>/api/health</code> with a deadline, and
+always kill and reap the child so a failing assertion cannot leave a server
+running. No superuser exists after bootstrap, so seed one with
 <code>superuser upsert --dir &lt;data&gt;</code> before a test logs in.</p>
 <h2 id="parity">Parity and differential tests</h2>
 <ul>
@@ -474,10 +525,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings</code></pre>
 <p>CI runs the same commands with <code>--locked</code> and pins the toolchain,
 so add <code>--locked</code> locally when validating dependency changes:
-<code>cargo test --workspace --locked</code>. The dev/test profile unwinds even
-though release uses <code>panic = &quot;abort&quot;</code>, so a failing
-<code>assert!</code> still produces a test failure rather than aborting the
-harness.</p>
+<code>cargo test --workspace --locked</code>.</p>
+<p>The dev/test profile unwinds even though release uses
+<code>panic = &quot;abort&quot;</code>, so a failing <code>assert!</code> still
+produces a test failure rather than aborting the harness.</p>
 <h2 id="limits">Limits</h2>
 <ul>
   <li><strong>No fixture in the framework crates:</strong> <code>ferrobase-core</code> has no <code>NewTestApp(dataDir)</code> and no cleanup helper. The in-repo <code>ferrobase-testkit</code> (<code>publish = false</code>) supplies <code>TestApp</code> / <code>Fixture</code> for this repository's tests; outside it, build <code>App</code>, register plugins and bootstrap yourself. Either way there is no automatic reapplication of hooks: assembly is an explicit <code>install_hooks</code> call.</li>

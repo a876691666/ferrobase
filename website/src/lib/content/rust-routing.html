@@ -1,301 +1,89 @@
 <h1>Rust Routing</h1>
-<p class="lede"><code>ServerBuilder</code> owns bind → <code>OnServe</code> →
-freeze → accept → terminate on plain HTTP and HTTPS, and an embedder can
-register routes directly, through declarative <code>RouteSpec</code> values,
-from an <code>OnServe</code> hook, through the <code>RoutePlugin</code>
-extension trait, or with the <code>#[route]</code> / <code>#[controller]</code>
-attribute macros.</p>
-
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Status: host OnServe and the route API are implemented on plain HTTP and HTTPS, including the declarative host <code>RouteSpec</code> and the API-level <code>RoutePlugin</code> extension trait (RFC 0002).</strong>
-<code>ServerBuilder</code>, <code>RouteTable</code>, <code>RouteSpec</code>,
-<code>RoutePlugin</code>, <code>ServeEvent</code>,
-<code>ServeTls</code>, <code>ServeError</code>, <code>on_serve</code>, the
-listener factory, <code>bind_addr</code> and
-<code>prepare_with_listener</code> exist and are tested. The plain HTTP CLI path
-uses <code>ServerBuilder::serve()</code>, so host <code>OnServe</code> is pinned
-by <code>serve_lifecycle.rs</code> (bind before hooks, routes inherit the
-global layers, typed errors release the port). The HTTPS path binds its TLS
-listener, calls <code>prepare_with_listener</code> (OnServe runs there with
-<code>ServeTls</code> metadata), then hands the prepared router and listener to
-<code>serve_tls</code>; TLS/ACME termination still stays in the CLI. A compiled
-extension registers routes through <code>RoutePlugin</code>
-(<code>route_plugin</code>): <code>routes()</code> use the same route table,
-validation, layers and manifest as host routes, and <code>on_serve()</code>
-runs after bind and before freeze. Core <code>ferrobase_core::Plugin</code>
-stays registration-only; a plugin may implement both. The attribute macros are
-implemented on top of the same table: <code>#[route]</code> and
-<code>#[controller]</code> both emit a <code>RouteEntry</code>, are assembled
-through <code>Selector</code>, and are pinned end to end by
-<code>route_attribute_e2e.rs</code> and <code>controller_param_attrs.rs</code>.
-A caller-supplied TLS configuration (mTLS, custom certificate sources) is still
-not adoptable.</p></div></div>
-
-<h2 id="api">The server and route API</h2>
-<p><code>crates/ferrobase-api/src/server/</code> exposes
-<code>ServerBuilder</code>, <code>RouteTable</code>, <code>RouteGroup</code>,
-<code>MethodSet</code>, <code>RouteAuth</code> (none/optional/guest/record/superuser),
-<code>RouteSpec</code>, <code>RouteContext</code>,
-<code>Response</code>, <code>ServeEvent</code>, <code>ServeTls</code>,
-<code>RouteManifest</code> and typed <code>BuildError</code>/<code>ServeError</code>
-values.</p>
-
-<h3 id="lifecycle">Host lifecycle</h3>
-<ul>
-  <li><code>ServerBuilder::serve()</code> / <code>serve_with_shutdown()</code>
-  own <strong>bind → OnServe → freeze → accept → graceful shutdown →
-  terminate</strong>. The listener is bound first, so hooks can read the real
-  address (including an ephemeral <code>:0</code> port) and a bind failure never
-  runs user hook code.</li>
-  <li><code>on_serve(|event: &amp;mut ServeEvent| …)</code> runs synchronously
-  after bind and before freeze, in ascending priority with a stable tie order.
-  <code>on_serve_with_priority(priority, hook)</code> and
-  <code>RoutePlugin::on_serve_priority()</code> use the numbered bands
-  <code>-99</code> (file cleanup) and <code>999</code> (cron start); plain
-  <code>on_serve</code> is priority
-  <code>0</code>. Hook errors abort startup
-  with <code>ServeError::OnServe</code>, release the port and still run the
-  terminate sequence.</li>
-  <li><code>ServeEvent</code> exposes <code>routes</code>,
-  <code>listener</code>, <code>tls</code>, <code>installer</code> and a mutable
-  <code>banner</code>, with <code>local_addr()</code>, <code>route_table()</code>
-  and <code>tls()</code> accessors. Routes added from a hook are validated and
-  frozen with everything else, so they receive every global layer.</li>
-  <li><code>listener(factory)</code> adopts a pre-bound
-  <code>std::net::TcpListener</code>; <code>bind_addr(addr)</code> sets the
-  listen address; <code>tls(ServeTls::Local{..} | ServeTls::Acme{..})</code> is
-  metadata reported to hooks (the builder does not terminate TLS itself).</li>
-  <li><code>prepare_with_listener(listener)</code> is the TLS/embedder
-  counterpart of <code>serve</code>: it reserves built-in routes, runs
-  <code>OnServe</code> with the bound listener and <code>ServeTls</code>,
-  validates again, freezes the router and returns
-  <code>(Router, RequestLogState, TcpListener)</code> with the listener set to
-  non-blocking. It does <strong>not</strong> terminate TLS; the caller still
-  accepts on the returned listener. Failures tear the app down like
-  <code>serve</code>.</li>
-  <li>The CLI's plain HTTP <code>serve</code> uses this builder. The HTTPS path
-  builds <code>ServeTls::Local</code> from
-  <code>ensure_local_certificate</code> (the certificate is generated before
-  the hook) or <code>ServeTls::Acme</code>, binds the HTTPS listener, calls
-  <code>prepare_with_listener</code> and passes the prepared router plus
-  listener to <code>serve_tls</code>. <code>OnServe</code> therefore runs on
-  HTTPS after bind and before accept; <code>serve_tls</code> no longer binds or
-  registers <code>OnServe</code> and still owns TLS/ACME termination.</li>
-</ul>
-
-<h3 id="route-api">Route and request API</h3>
-<ul>
-  <li><code>get</code>/<code>post</code>/<code>put</code>/<code>patch</code>/<code>delete</code>/<code>head</code>/<code>options</code>,
-  <code>any</code> with method sets, nested <code>group</code> prefixes and
-  <code>mount</code> of a sub-table; per-route <code>body_limit</code> and
-  <code>layer</code>.</li>
-  <li>explicit <code>RouteAuth</code> per route, with
-  <code>RouteContext::{auth, is_superuser, require_auth, require_superuser}</code>
-  and PocketBase-matching 401/403 envelopes.</li>
-  <li><code>RouteSpec</code> is the hand-assembled registration unit — the
-  lower-level path the attribute macros compile to:
-  <code>RouteSpec::get</code>/<code>post</code>/<code>put</code>/<code>patch</code>/<code>delete</code>
-  or <code>RouteSpec::route(MethodSet, path, handler)</code>, then
-  <code>.with_auth(...)</code>, <code>.named(&quot;...&quot;)</code> and
-  <code>.body_limit(n)</code>. Install with
-  <code>builder.route_spec(spec)</code> or <code>builder.route_specs(specs)</code>.
-  A spec feeds the same route table, validation, global layers and manifest as
-  <code>route_table()</code>, and its handler is type-erased, so a compiled
-  crate can build a <code>Vec&lt;RouteSpec&gt;</code> without borrowing the
-  builder. Use this form when you need a policy setter
-  (<code>with_auth</code>, <code>body_limit</code>, <code>rate_limit</code>,
-  <code>named</code>) that <code>#[route]</code> does not wire yet, or when the
-  table itself is the right level — see
-  <a href="#declarative-routes">Declarative routes</a> for the attribute layer
-  built on top of it.</li>
-  <li><code>RouteContext</code> binding helpers: <code>json</code>,
-  <code>form</code>, <code>query</code>, <code>multipart</code>,
-  <code>path_param</code>/<code>params</code>, headers, cookies and raw bytes.</li>
-  <li><code>Response</code> helpers: <code>json</code>/<code>json_status</code>,
-  <code>text</code>, <code>bytes</code>, <code>redirect</code>,
-  <code>sse</code>, <code>no_content</code>, <code>header</code>,
-  <code>error</code>.</li>
-  <li>typed failures for duplicate <code>method + path</code>, wildcard-name
-  mismatches, reserved built-in paths and duplicate fallbacks — a malformed
-  table never panics the router. Custom routes receive the same global layers as
-  built-in routes, an unsupported method falls through to PocketBase's
-  <code>404</code> envelope, and a custom fallback keeps the lowest priority.</li>
-</ul>
+<p class="lede">Put <code>#[route]</code> on an <code>async fn</code> to add one endpoint, or
+<code>#[controller]</code> on an <code>impl</code> to group routes under a prefix. Both
+compile to a <code>RouteEntry</code>, and one <code>Selector</code> and one installer put
+them on the same table as the built-in routes.</p>
 
 <pre><code>use std::sync::Arc;
 
-use ferrobase_api::server::{Response, RouteAuth, RouteContext, RouteSpec, ServeEvent, ServerBuilder};
+use ferrobase_api::hook_registry::Selector;
+use ferrobase_api::route_decl::install_routes;
+use ferrobase_api::server::ServerBuilder;
 
-async fn ping() -&gt; &amp;'static str {
-    &quot;pong&quot;
-}
-
-async fn whoami(context: RouteContext) -&gt; Response {
-    Response::json(serde_json::json!({ &quot;id&quot;: context.path_param(&quot;id&quot;) }))
+#[ferrobase_hook_derive::route(module = "ops", GET, "/health")]
+async fn health() -&gt; &amp;'static str {
+    "ok"
 }
 
 let mut builder = ServerBuilder::new(Arc::new(app));
-builder.route_table().get(&quot;/custom/ping&quot;, ping);
-builder
-    .route_table()
-    .get(&quot;/custom/whoami/{id}&quot;, whoami)
-    .with_auth(RouteAuth::Record);
 
-// Declarative form: the spec can be built and returned elsewhere.
-builder.route_spec(
-    RouteSpec::post(&quot;/custom/spec/{id}&quot;, whoami)
-        .with_auth(RouteAuth::Record)
-        .named(&quot;custom.spec&quot;)
-        .body_limit(64 * 1024),
-);
+// One entry, installed by module: GET /health.
+let report = install_routes(&amp;mut builder, vec![HEALTH_ROUTE()], &amp;Selector::module("ops"));
+assert_eq!(report.registered.len(), 1);
+assert!(report.conflicts.is_empty());
 
-// Runs after bind, before freeze: the listener is real and routes added here
-// get every global layer.
-builder.on_serve(|event: &amp;mut ServeEvent&lt;'_&gt;| {
-    let addr = event.local_addr().expect(&quot;listener is bound&quot;);
-    tracing::info!(%addr, &quot;OnServe&quot;);
-    event.route_table().get(&quot;/custom/ready&quot;, ping);
-    Ok(())
-});
+builder.bind_addr("127.0.0.1:0".parse().expect("addr"));
+builder.serve().await.expect("server lifecycle");</code></pre>
 
-builder.bind_addr(&quot;127.0.0.1:0&quot;.parse().expect(&quot;addr&quot;));
-builder.serve().await.expect(&quot;server lifecycle&quot;);</code></pre>
-
-<h3 id="route-plugin">The RoutePlugin extension trait</h3>
-<p>A compiled extension can own both its core state and its HTTP surface:
-implement <code>ferrobase_core::Plugin</code> for registration/state and
-<code>ferrobase_api::server::RoutePlugin</code> for routes and
-<code>OnServe</code>. <code>RoutePlugin</code> requires
-<code>Send + Sync + 'static</code> and has three methods:</p>
-<ul>
-  <li><code>name() -&gt; &amp;str</code> — the name used by logs and
-  diagnostics.</li>
-  <li><code>routes() -&gt; Vec&lt;RouteSpec&gt;</code> — installed immediately
-  by <code>ServerBuilder::route_plugin</code> through the same
-  <code>route_specs</code> path; the default is empty.</li>
-  <li><code>on_serve(&amp;self, &amp;mut ServeEvent&lt;'_&gt;) -&gt; Result&lt;(), ApiError&gt;</code>
-  — appended to the same startup pipeline, after bind and before freeze, run in
-  ascending <code>on_serve_priority()</code> order with stable ties; the default
-  priority is <code>0</code> and the default hook returns <code>Ok(())</code>.</li>
-</ul>
-<pre><code>use ferrobase_api::server::{RoutePlugin, RouteSpec, ServeEvent};
-
-struct PingPlugin;
-
-impl RoutePlugin for PingPlugin {
-    fn name(&amp;self) -&gt; &amp;str { &quot;ping&quot; }
-
-    fn routes(&amp;self) -&gt; Vec&lt;RouteSpec&gt; {
-        vec![RouteSpec::get(&quot;/plugin/ping&quot;, ping).named(&quot;plugin.ping&quot;)]
-    }
-
-    fn on_serve(&amp;self, event: &amp;mut ServeEvent&lt;'_&gt;) -&gt; Result&lt;(), ferrobase_api::error::ApiError&gt; {
-        // The listener is already bound, so this is a real address.
-        event.routes.get(&quot;/plugin/on-serve&quot;, on_serve_ping).named(&quot;plugin.on-serve&quot;);
-        Ok(())
-    }
-}
-
-async fn ping() -&gt; &amp;'static str { &quot;pong&quot; }
-async fn on_serve_ping() -&gt; &amp;'static str { &quot;on-serve&quot; }
-
-builder.route_plugin(PingPlugin);</code></pre>
-<p>The plugin is moved into the hook. Its routes go through the same
-validation, global middleware (CORS, body limit, auth loaders, request logging)
-and manifest as direct <code>route_spec</code> registrations, so a plugin route
-is not a second routing path. The test
-<code>route_plugin_installs_routes_and_runs_on_serve</code>
-(<code>crates/ferrobase-api/tests/route_plugin.rs</code>) serves the pre-bind
-<code>/plugin/ping</code> route as <code>pong</code>, then registers
-<code>/plugin/on-serve</code> from <code>OnServe</code> after asserting a bound
-local address; both return <code>200</code>.</p>
-<p><strong>Boundary:</strong> this is an API-level, compile-time trait in
-<code>ferrobase-api</code>, not Go's dynamic plugin ABI and not a JavaScript
-runtime. Core <code>ferrobase_core::Plugin</code> stays registration-only
-(<code>name</code>/<code>register</code>); a plugin may implement both traits.
-The axum-free <code>ferrobase-plugin-api</code> route type from the RFC design
-was not adopted: a route-contributing plugin depends on
-<code>ferrobase-api</code> and the host <code>RouteSpec</code>.</p>
-
-<h3 id="https">OnServe on HTTPS</h3>
-<p>The lifecycle is transport-agnostic. The CLI adopts it by binding the HTTPS
-listener itself and calling <code>prepare_with_listener</code>; the returned
-router and listener go to <code>serve_tls</code>, which performs the rustls/ACME
-handshake. <code>OnServe</code> runs after bind and before the first accept, and
-the event carries <code>ServeTls::Local { cert_path, key_path }</code> (the local
-certificate is generated before the hook, so the paths are real) or
-<code>ServeTls::Acme { domains }</code>. <code>prepare_with_listener</code> only
-prepares and freezes the router; it does not terminate TLS and the caller keeps
-ownership of the non-blocking listener.</p>
-
-<h2 id="declarative-routes">Declarative routes: <code>#[route]</code> and <code>#[controller]</code></h2>
-<p>The API above is hand assembly: you build a <code>RouteSpec</code> — or call
-<code>route_table()</code> directly — and install it yourself. The attribute
-macros are the same table with the declaration written at the handler.
-<code>#[route]</code> annotates one <code>async fn</code>, and
-<code>#[controller]</code> annotates an <code>impl</code> block whose methods
-carry <code>#[get]</code>, <code>#[post]</code>, <code>#[put]</code>,
-<code>#[patch]</code> or <code>#[delete]</code>. Both shapes emit the same
-<code>RouteEntry</code>, so one <code>Selector</code> and one installer serve
-them, and every installed route is still a <code>RouteSpec</code>: same route
-table, validation, global layers and manifest. This is a declaration layer, not
-a second routing path.</p>
+<h2 id="declarative-routes">Declarative routes</h2>
+<p>Every declarative route is a <code>RouteEntry</code>: metadata for diagnostics and
+conflict detection, plus the <code>RouteSpec</code> that installs it. Both shapes below
+produce that one entry type, so one selector and one installer serve both.</p>
 
 <h3 id="route-attribute">One route: <code>#[route]</code></h3>
-<p><code>module</code>, the method and its path go on the function. The method
-and the path are positional and adjacent — <code>GET, &quot;/health&quot;</code>,
-not <code>GET, path = &quot;/health&quot;</code>. The annotated function stays an
-ordinary async function; the macro adds a hidden entry factory named after it.</p>
+<p>Put <code>module</code>, the method and its path on the function. The method and path
+are one positional pair — <code>GET, "/health"</code>, not
+<code>GET, path = "/health"</code>. The function stays an ordinary async function; the
+macro adds a hidden factory named after it in SHOUTY_SNAKE plus <code>_ROUTE</code>.</p>
 <pre><code>use ferrobase_api::route_decl::RouteEntry;
 
 // module, then the HTTP method and its path as one positional pair.
-#[ferrobase_hook_derive::route(module = &quot;ops&quot;, GET, &quot;/health&quot;)]
-async fn health() -&gt; &amp;&#x27;static str {
-    &quot;ok&quot;
+#[ferrobase_hook_derive::route(module = "ops", GET, "/health")]
+async fn health() -&gt; &amp;'static str {
+    "ok"
 }
 
 // `name` replaces only the diagnostic label; method, path and module stay put.
-#[ferrobase_hook_derive::route(module = &quot;ops&quot;, GET, &quot;/named&quot;, name = &quot;OpsHealth&quot;)]
-async fn named_health() -&gt; &amp;&#x27;static str {
-    &quot;ok&quot;
+#[ferrobase_hook_derive::route(module = "ops", GET, "/named", name = "OpsHealth")]
+async fn named_health() -&gt; &amp;'static str {
+    "ok"
 }
 
 // SHOUTY_SNAKE of the function name plus _ROUTE is the generated factory.
 let entry: RouteEntry = HEALTH_ROUTE();
-assert_eq!(entry.module, &quot;ops&quot;);
-assert_eq!(entry.method, &quot;GET&quot;);
-assert_eq!(entry.path, &quot;/health&quot;);
-assert_eq!(entry.handler, &quot;health&quot;);
+assert_eq!(entry.module, "ops");
+assert_eq!(entry.method, "GET");
+assert_eq!(entry.path, "/health");
+assert_eq!(entry.handler, "health");
 
-assert_eq!(NAMED_HEALTH_ROUTE().handler, &quot;OpsHealth&quot;);</code></pre>
-<p><code>entry.handler</code> is the label a <code>RouteReport</code> carries for
-this route: the function name by default, or the <code>name = &quot;...&quot;</code>
-value when given. It is diagnostics only — it does not move the path or the
-method, and it does not set <code>RouteSpec::named</code> / the manifest name.</p>
-<div class="table-wrap"><table><thead><tr><th>Argument</th><th>Form</th><th>Required</th><th>Meaning</th></tr></thead><tbody>
-<tr><td><code>module</code></td><td><code>module = &quot;ops&quot;</code></td><td>yes</td><td>Grouping label; <code>Selector</code> matches on it</td></tr>
-<tr><td>method and path</td><td><code>GET, &quot;/health&quot;</code></td><td>yes</td><td>Positional pair. <code>GET</code>, <code>POST</code>, <code>PUT</code>, <code>PATCH</code> or <code>DELETE</code> — the five <code>RouteSpec</code> constructors the macro expands to</td></tr>
-<tr><td><code>name</code></td><td><code>name = &quot;OpsHealth&quot;</code></td><td>no</td><td>Overrides <code>entry.handler</code> (diagnostics only)</td></tr>
-</tbody></table></div>
-<p><code>auth</code>, <code>body_limit</code> and <code>rate_limit</code> are
-recognised as keys and then <strong>rejected</strong>, because they are not
-wired to the declaration yet:</p>
-<pre><code>error: `auth` is not wired yet; only module, name, method and path are supported</code></pre>
-<p><code>body_limit</code> and <code>rate_limit</code> fail the same way, and any
-other key is an <code>unknown `#[route]` argument</code>. All of these are
-macro-expansion errors, not runtime ones. The path must be a string literal, and
-the method must be one of the five names above: <code>HEAD</code>,
-<code>OPTIONS</code> and an all-method route are only available through the
-table path (<code>route_table().head(..)</code>, <code>.options(..)</code>,
-<code>.any(..)</code>) described in <a href="#route-api">Route and request
-API</a>.</p>
+assert_eq!(NAMED_HEALTH_ROUTE().handler, "OpsHealth");</code></pre>
+<ul>
+  <li><code>module = "ops"</code> — required. <code>Selector</code> matches on it.</li>
+  <li><code>GET, "/health"</code> — required positional pair. One of <code>GET</code>,
+  <code>POST</code>, <code>PUT</code>, <code>PATCH</code> or <code>DELETE</code>: the
+  five <code>RouteSpec</code> constructors the macro expands to.</li>
+  <li><code>name = "OpsHealth"</code> — optional. It overrides <code>entry.handler</code>,
+  the label a <code>RouteReport</code> carries; diagnostics only, so it moves neither the
+  path nor the method and does not set <code>RouteSpec::named</code>.</li>
+  <li><code>auth</code>, <code>body_limit</code>, <code>rate_limit</code> — recognised keys,
+  then rejected (see the warning below). Any other key is
+  <code>unknown `#[route]` argument</code>.</li>
+</ul>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong><code>auth</code>, <code>body_limit</code> and <code>rate_limit</code> do not compile yet.</strong>
+The macro rejects them with
+<code>`auth` is not wired yet; only module, name, method and path are supported</code>.
+All of these are macro-expansion errors, not runtime ones.</p></div></div>
+<p>The path must be a string literal. <code>HEAD</code>, <code>OPTIONS</code> and an
+all-method route exist only through the table: <code>route_table().head(..)</code>,
+<code>.options(..)</code> and <code>.any(..)</code>.</p>
 
 <h3 id="controller-attribute">A group: <code>#[controller]</code></h3>
-<p><code>#[controller]</code> is a <strong>named prefix</strong> — PocketBase's
-<code>RouterGroup</code> shape, not a NestJS controller instance. It creates no
-instance, holds no <code>self</code> and injects no dependencies; the app is
-reached through the request context (<code>ctx.app()</code>), the way a
-PocketBase handler reaches it through <code>e.App</code>. The annotated
-<code>impl</code> is emitted with the route attributes stripped, plus a generated
+<p><code>#[controller]</code> is a named prefix — PocketBase's <code>RouterGroup</code>,
+not a NestJS controller instance. It creates no instance, holds no <code>self</code> and
+injects no dependencies.</p>
+<p>The app is reached through the request context (<code>ctx.app()</code>), the way a
+PocketBase handler reaches it through <code>e.App</code>. The annotated <code>impl</code>
+is emitted with the route attributes stripped, plus a generated
 <code>BillingRoutes::routes() -&gt; Vec&lt;RouteEntry&gt;</code>.</p>
 <pre><code>use ferrobase_api::server::{Response, RouteContext};
 use ferrobase_api::ApiError;
@@ -307,140 +95,142 @@ struct ChargeInput {
 
 struct BillingRoutes;
 
-#[ferrobase_hook_derive::controller(module = &quot;billing&quot;, prefix = &quot;/api/billing&quot;)]
+#[ferrobase_hook_derive::controller(module = "billing", prefix = "/api/billing")]
 impl BillingRoutes {
     // No parameter attributes: the method is already an axum handler, so it
     // may take the whole request context and return anything axum accepts.
-    #[get(&quot;/charges&quot;)]
+    #[get("/charges")]
     async fn list(_ctx: RouteContext) -&gt; Result&lt;Response, ApiError&gt; {
-        Ok(Response::json(serde_json::json!({ &quot;items&quot;: [] })))
+        Ok(Response::json(serde_json::json!({ "items": [] })))
     }
 
     // With parameter attributes the macro emits a wrapper; the method only sees
     // parsed values and returns `Result&lt;Response, ApiError&gt;`.
-    #[post(&quot;/charges&quot;)]
+    #[post("/charges")]
     async fn create(
         #[body] input: ChargeInput,
-        #[query(&quot;dry_run&quot;)] dry_run: Option&lt;bool&gt;,
+        #[query("dry_run")] dry_run: Option&lt;bool&gt;,
     ) -&gt; Result&lt;Response, ApiError&gt; {
         let _ = (input.amount, dry_run);
         Ok(Response::empty())
     }
 
     // A path parameter, parsed with `FromStr`.
-    #[get(&quot;/{id}&quot;)]
-    async fn show(#[param(&quot;id&quot;)] id: String) -&gt; Result&lt;Response, ApiError&gt; {
-        Ok(Response::json(serde_json::json!({ &quot;id&quot;: id })))
+    #[get("/{id}")]
+    async fn show(#[param("id")] id: String) -&gt; Result&lt;Response, ApiError&gt; {
+        Ok(Response::json(serde_json::json!({ "id": id })))
     }
 }
 
 // Three entries, in source order, prefix already joined.
 let entries = BillingRoutes::routes();
-assert_eq!(entries[0].path, &quot;/api/billing/charges&quot;);
-assert_eq!(entries[0].handler, &quot;BillingRoutes::list&quot;);
-assert_eq!(entries[1].method, &quot;POST&quot;);
-assert_eq!(entries[2].path, &quot;/api/billing/{id}&quot;);</code></pre>
+assert_eq!(entries[0].path, "/api/billing/charges");
+assert_eq!(entries[0].handler, "BillingRoutes::list");
+assert_eq!(entries[1].method, "POST");
+assert_eq!(entries[2].path, "/api/billing/{id}");</code></pre>
 <ul>
-  <li><strong><code>module</code> and <code>prefix</code> are both required</strong>,
-  and they are independent: <code>module</code> is the selector label (and may use
-  <code>::</code> for a hierarchy, e.g. <code>&quot;billing::refunds&quot;</code>),
-  while <code>prefix</code> alone decides the path. The path never follows the
-  module name.</li>
-  <li><strong>Methods must not take <code>self</code>.</strong> A group is a
-  prefix, not an instance: <code>controller methods must not take `self`: a group
-  is a prefix, not an instance — reach the app through the request context</code>.
-  The methods stay ordinary associated functions and are directly callable in a
-  test.</li>
-  <li><strong>At least one route method is required</strong>
-  (<code>#[controller]</code> needs at least one method carrying
-  <code>#[get(&quot;/path&quot;)]</code>, <code>#[post(...)]</code>, …), and the
-  self type must be written as a plain type path.</li>
-  <li><strong>The method attributes are bare names</strong> —
-  <code>#[get(&quot;/charges&quot;)]</code>, not
-  <code>#[ferrobase_hook_derive::get(...)]</code>. They are syntax the outer macro
-  strips, not real macros, so they need not resolve on their own. Each takes
-  exactly one string literal (the path).</li>
+  <li><strong><code>module</code> and <code>prefix</code> are both required</strong>, and
+  they are independent: <code>module</code> is the selector label and may use
+  <code>::</code> for a hierarchy (<code>"billing::refunds"</code>), while
+  <code>prefix</code> alone decides the path. The path never follows the module name.</li>
+  <li><strong>Methods must not take <code>self</code>.</strong> A group is a prefix, not an
+  instance: <code>controller methods must not take `self`: a group is a prefix, not an
+  instance — reach the app through the request context</code>. The methods stay ordinary
+  associated functions and are directly callable in a test.</li>
+  <li><strong>At least one route method is required</strong> — one carrying
+  <code>#[get("/path")]</code>, <code>#[post(...)]</code> and so on — and the self type
+  must be written as a plain type path.</li>
+  <li><strong>The method attributes are bare names</strong> (<code>#[get("/charges")]</code>,
+  not <code>#[ferrobase_hook_derive::get(...)]</code>). They are syntax the outer macro
+  strips, not real macros, so they need not resolve on their own. Each takes exactly one
+  string literal: the path.</li>
   <li><strong>Path joining is <code>join_paths</code></strong>, the same helper
   <code>RouteGroup::group</code> uses, so <code>/api/billing/</code> +
-  <code>/charges</code> is <code>/api/billing/charges</code>, not
-  <code>/api/billing//charges</code>. Identical path strings are the stronger
-  claim: the two registration shapes collapse into the same table entry.</li>
+  <code>/charges</code> is <code>/api/billing/charges</code>. Identical path strings are
+  the stronger claim: the two registration shapes collapse into the same table entry.</li>
 </ul>
 
-<h3 id="param-attributes">Parameter attributes are controller-only</h3>
-<p>Inside a <code>#[controller]</code> method, a parameter may name where its
-value comes from. The macro strips the attribute and generates a wrapper that
-pulls the value out of the <code>RouteContext</code>, so the method body only
-ever sees already-parsed arguments.</p>
-<div class="table-wrap"><table><thead><tr><th>Attribute</th><th>Value</th><th>How it is produced</th></tr></thead><tbody>
-<tr><td><code>#[body]</code></td><td>Whole JSON body, deserialized into the parameter type</td><td>No arguments; the type needs <code>Deserialize</code></td></tr>
-<tr><td><code>#[param(&quot;name&quot;)]</code></td><td>One path parameter</td><td>Read from the matched path, then <code>FromStr</code></td></tr>
-<tr><td><code>#[query(&quot;name&quot;)]</code></td><td>One query-string field</td><td>Read from the query map, then <code>FromStr</code></td></tr>
-</tbody></table></div>
+<h3 id="path-syntax">Path syntax and parameter attributes</h3>
+<p>Only two spellings are parameters: <code>{name}</code> for one segment and
+<code>{*rest}</code> for a catch-all, which must be the last segment. Everything else is a
+literal segment. Other routers' syntax is <strong>not</strong> accepted: <code>:id</code>
+and a bare <code>*rest</code> are rejected when the table is validated, with
+<code>BuildError::InvalidPath</code>.</p>
+<pre><code>#[get("/charges/{id}")]        // one segment, read with `#[param("id")]` or ctx.param("id")
+#[get("/files/{*path}")]       // catch-all: the rest of the URL, last segment only
+
+// `:id` and a bare `*rest` do not parse:
+// invalid route path `/charges/:id`: unsupported parameter syntax `:id`:
+// write parameters as `{name}` and catch-alls as `{*rest}`</code></pre>
+<p>The macros do not validate the path themselves — they only put the string into a
+<code>RouteSpec</code>. Validation runs in <code>RouteTable::validate</code>, when
+<code>builder.build()</code>, <code>serve</code> or <code>prepare_with_listener</code>
+freezes the table.</p>
+<p>That is why a bad path is a <em>build</em> error rather than a macro error, and why the
+conflict detector never reports <code>:id</code> as an ambiguous parameter: a path the
+router rejects is not an installed route.</p>
+<p>Two routes may meet at the same parameter position only under the same name.
+<code>/charges/{id}</code> and <code>/charges/{name}</code> fail the build with
+<code>BuildError::WildcardNameMismatch</code>; the name is part of validation, not a
+runtime tie-break.</p>
+<p>Inside a <code>#[controller]</code> method, a parameter may name where its value comes
+from: <code>#[body]</code> (the whole JSON body, needs <code>Deserialize</code>),
+<code>#[param("id")]</code> (a path value, then <code>FromStr</code>) or
+<code>#[query("page")]</code> (a query field, then <code>FromStr</code>).</p>
+<p>The macro strips the attribute and generates a wrapper that pulls the value out of the
+<code>RouteContext</code>, so the method body only ever sees parsed values.</p>
+<pre><code>// On `#[route]`, unpack the context yourself: no parameter attributes here.
+#[ferrobase_hook_derive::route(module = "ops", POST, "/health/echo")]
+async fn echo(mut ctx: RouteContext) -&gt; Result&lt;Response, ApiError&gt; {
+    let body: serde_json::Value = ctx.json().await?;
+    Ok(Response::json(body))
+}</code></pre>
 <ul>
   <li>One source per parameter: a second one is
   <code>a controller parameter takes exactly one of `#[body]`, `#[param(..)]` or
   `#[query(..)]`</code>.</li>
   <li>A method that carries any of them must return
-  <code>Result&lt;Response, ApiError&gt;</code> — that is the signature of the
-  generated wrapper; a method without them keeps whatever return type axum
-  accepts.</li>
+  <code>Result&lt;Response, ApiError&gt;</code>, the wrapper's signature; a method
+  without them keeps whatever return type axum accepts.</li>
   <li>A missing required value is a <code>400</code> from the wrapper
   (<code>missing query parameter `page`</code>,
-  <code>invalid path parameter `id`</code>, <code>invalid query parameter
-  `page`</code>). <code>Option&lt;T&gt;</code> is detected
-  <em>syntactically</em>: write it literally, because a type alias for an option
-  takes the required branch.</li>
-  <li><strong>They are only legal inside <code>#[controller]</code>.</strong> The
-  outer macro is what strips them. On a plain <code>#[route]</code> function
-  nothing does, and rustc rejects the attribute:
-  <code>error: cannot find attribute `body` in this scope</code>. That is Rust's
-  rule for custom parameter attributes, not a Ferrobase gap: a <code>#[route]</code>
-  function is already an axum handler, so it takes the context (or another
-  extractor) and unpacks it itself.</li>
+  <code>invalid path parameter `id`</code>,
+  <code>invalid query parameter `page`</code>). <code>Option&lt;T&gt;</code> is detected
+  <em>syntactically</em>: write it literally, because a type alias for an option takes the
+  required branch.</li>
+  <li><strong>They are only legal inside <code>#[controller]</code>.</strong> The outer
+  macro is what strips them. On a plain <code>#[route]</code> function nothing does, and
+  rustc rejects the attribute:
+  <code>error: cannot find attribute `body` in this scope</code>. That is Rust's rule for
+  custom parameter attributes, not a Ferrobase gap: a <code>#[route]</code> function is
+  already an axum handler, so it takes the context (or another extractor) and unpacks it
+  itself.</li>
 </ul>
-<pre><code>// On `#[route]`, unpack the context yourself: no parameter attributes here.
-#[ferrobase_hook_derive::route(module = &quot;ops&quot;, POST, &quot;/health/echo&quot;)]
-async fn echo(mut ctx: RouteContext) -&gt; Result&lt;Response, ApiError&gt; {
-    let body: serde_json::Value = ctx.json().await?;
-    Ok(Response::json(body))
-}</code></pre>
 
-<h3 id="route-paths">Path syntax</h3>
-<p>Only two spellings are parameters: <code>{name}</code> for one segment and
-<code>{*rest}</code> for a catch-all, which must be the last segment. Everything
-else is a literal segment.</p>
-<pre><code>#[get(&quot;/charges/{id}&quot;)]        // one segment, read with `#[param(&quot;id&quot;)]` or ctx.param(&quot;id&quot;)
-#[get(&quot;/files/{*path}&quot;)]     // catch-all: the rest of the URL, last segment only</code></pre>
-<p>Other routers' syntax is <strong>not</strong> accepted. <code>:id</code> and a
-bare <code>*rest</code> are rejected when the table is validated, with
-<code>BuildError::InvalidPath</code>:</p>
-<pre><code>invalid route path `/charges/:id`: unsupported parameter syntax `:id`: write parameters as `{name}` and catch-alls as `{*rest}`</code></pre>
-<p>The attribute macros do not validate the path themselves — they only put the
-string into a <code>RouteSpec</code>. Validation runs in
-<code>RouteTable::validate</code>, i.e. when <code>builder.build()</code>,
-<code>serve</code> or <code>prepare_with_listener</code> freezes the table. That
-is why a bad path is a <em>build</em> error rather than a macro error, and why
-the conflict detector below never reports <code>:id</code> as an ambiguous
-parameter: a path the router rejects is not an installed route.</p>
-<p>Two routes may meet at the same parameter position only under the same name.
-<code>/charges/{id}</code> and <code>/charges/{name}</code> fail the build with
-<code>BuildError::WildcardNameMismatch</code>; the name is part of validation,
-not a runtime tie-break.</p>
-
-<h3 id="route-entry">One declaration unit, and assembly</h3>
-<p>Both macros emit the same type, so a caller can collect their entries into
-one list and install them with one call:</p>
+<h3 id="route-entry">One entry, one installer</h3>
+<p>Both shapes emit the same type, so collect their entries into one list and install them
+with one call. <code>install_routes</code> installs every entry the selector accepts, in
+the order given, and <strong>never returns an error</strong>; filtering happens before
+conflict detection.</p>
 <pre><code>pub struct RouteEntry {
-    pub module: &amp;&#x27;static str,   // &quot;billing&quot; or &quot;billing::refunds&quot;
-    pub method: String,         // upper-case, e.g. &quot;GET&quot; — diagnostics
+    pub module: &amp;'static str,   // "billing" or "billing::refunds"
+    pub method: String,         // upper-case, e.g. "GET" — diagnostics
     pub path: String,           // controller prefix already joined
-    pub handler: &amp;&#x27;static str,  // declaration site, e.g. &quot;BillingRoutes::list&quot;
+    pub handler: &amp;'static str,  // declaration site, e.g. "BillingRoutes::list"
     pub spec: RouteSpec,        // what the builder installs
+}
+
+pub struct RouteReport {
+    pub registered: Vec&lt;RegisteredRoute&gt;,  // installed, in declaration order
+    pub conflicts: Vec&lt;RouteConflict&gt;,
+}
+
+pub struct RegisteredRoute {
+    pub module: &amp;'static str,
+    pub method: String,
+    pub path: String,
+    pub handler: &amp;'static str,
 }</code></pre>
-<p><code>#[route]</code> generates <code>HEALTH_ROUTE()</code>;
-<code>#[controller]</code> generates <code>BillingRoutes::routes()</code>. Both
-return entries, and the entry is the only thing the installer sees.</p>
 <pre><code>use std::sync::Arc;
 
 use ferrobase_api::hook_registry::Selector;
@@ -454,235 +244,381 @@ let mut builder = ServerBuilder::new(Arc::new(app));
 let mut entries: Vec&lt;RouteEntry&gt; = BillingRoutes::routes();
 entries.push(HEALTH_ROUTE());
 
-let report = install_routes(&amp;mut builder, entries, &amp;Selector::module(&quot;billing&quot;));
-assert_eq!(report.registered.len(), 3);          // the &quot;ops&quot; route is filtered out
-assert_eq!(report.registered[0].path, &quot;/api/billing/charges&quot;);
+let report = install_routes(&amp;mut builder, entries, &amp;Selector::module("billing"));
+assert_eq!(report.registered.len(), 3);          // the "ops" route is filtered out
+assert_eq!(report.registered[0].path, "/api/billing/charges");
 assert!(report.conflicts.is_empty());
 
 // The entry filter is the same `Selector` vocabulary hooks use, but a route
 // carries no slot, tag or id: only the module dimension can match.
-install_routes(&amp;mut builder, vec![HEALTH_ROUTE()], &amp;Selector::module_under(&quot;ops&quot;));
+install_routes(&amp;mut builder, vec![HEALTH_ROUTE()], &amp;Selector::module_under("ops"));
 
 // Path syntax and exact duplicates are caught here, not by the macros.
-builder.build().expect(&quot;route table validates&quot;);</code></pre>
-<ul>
-  <li><code>install_routes</code> <strong>never returns an error</strong>: it
-  installs every entry the selector accepts, in the order given, and reports what
-  happened. Filtering happens before conflict detection.</li>
-  <li>A selector that constrains anything other than the module — <code>tag</code>,
-  <code>slot</code>, <code>id</code> — matches no route at all, because a route
-  has none of those dimensions. Use <code>Selector::module(..)</code>,
-  <code>Selector::module_under(..)</code> or <code>Selector::all()</code>.</li>
-  <li><code>module</code> is a label, <code>prefix</code> is the path: a group can
-  be <code>module = &quot;billing::refunds&quot;</code> with
-  <code>prefix = &quot;/api/billing/refunds&quot;</code>, and the two are not
-  derived from each other.</li>
-</ul>
-<p>The result is a <code>RouteReport</code>:</p>
-<pre><code>pub struct RouteReport {
-    pub registered: Vec&lt;RegisteredRoute&gt;,  // installed, in declaration order
-    pub conflicts: Vec&lt;RouteConflict&gt;,
-}
+builder.build().expect("route table validates");</code></pre>
+<p>A route has no slot, tag or id, so only the module dimension can match.
+<code>Selector::tag(..)</code>, <code>::slot(..)</code> or <code>::id(..)</code> matches
+no route at all; use <code>Selector::module(..)</code>,
+<code>Selector::module_under(..)</code> or <code>Selector::all()</code>.</p>
+<p><code>RouteReport::is_empty()</code> asks whether anything was <em>installed</em> — it
+does not mean "no conflicts". Unlike <code>InstallReport</code>, the route report has no
+<code>log_diagnostics()</code>, so a conflict is silent unless you read
+<code>report.conflicts</code> at startup.</p>
 
-pub struct RegisteredRoute {
-    pub module: &amp;&#x27;static str,
-    pub method: String,
-    pub path: String,
-    pub handler: &amp;&#x27;static str,
-}</code></pre>
-<p><code>RouteReport::is_empty()</code> asks whether anything was
-<em>installed</em> — it does not mean &quot;no conflicts&quot;. Unlike
-<code>InstallReport</code>, the route report has no <code>log_diagnostics()</code>,
-so a conflict is silent unless you read <code>report.conflicts</code> at startup.</p>
-<p>When a module ships hooks and routes together, install both through one
-object. <code>InstallCtx</code> keeps the two reports separate because they land
-on different targets, and the builder holds its own <code>App</code> while the
-context borrows a different <code>&amp;mut App</code>:</p>
+<h3 id="install-ctx">Hooks and routes in one pass: <code>InstallCtx</code></h3>
+<p>When a module ships hooks and routes together, install both through one object.
+<code>InstallCtx</code> keeps the two reports separate because they land on different
+targets, and the builder holds its own <code>App</code> while the context borrows a
+different <code>&amp;mut App</code>.</p>
 <pre><code>use ferrobase_api::hook_registry::{InstallCtx, Selector};
 
 // `builder` was built from its own `App`; the context borrows a second one.
 let mut ctx = InstallCtx::new(&amp;mut app);
-let hooks = ctx.install(&amp;decls, &amp;Selector::module(&quot;billing&quot;));
-let routes = ctx.install_routes(&amp;mut builder, BillingRoutes::routes(), &amp;Selector::module(&quot;billing&quot;));
+let hooks = ctx.install(&amp;decls, &amp;Selector::module("billing"));
+let routes = ctx.install_routes(&amp;mut builder, BillingRoutes::routes(), &amp;Selector::module("billing"));
 let (hook_report, route_report) = ctx.finish_routes();
 
 // The same installation, spelled with the exact-module shortcut (one or the
 // other, not both): the count is returned and the report is accumulated too.
-let routes = ctx.install_routes_module(&amp;mut builder, &quot;billing&quot;, BillingRoutes::routes());</code></pre>
-<p><code>InstallCtx::install_routes</code> returns the number installed this call
-and folds the entries and conflicts into the report <code>finish_routes()</code>
-returns; <code>install_routes_module(name)</code> is the exact-module shortcut
-(use <code>install_routes(&amp;mut builder, entries,
-&amp;Selector::module_under(..))</code> for descendants). This is the same
-<code>InstallCtx</code> the <a href="/ferrobase/docs/rust-event-hooks/#install-ctx">Event hooks</a>
-page uses for hooks.</p>
+let routes = ctx.install_routes_module(&amp;mut builder, "billing", BillingRoutes::routes());</code></pre>
+<p><code>InstallCtx::install_routes</code> returns the number installed this call and folds
+the entries and conflicts into the report <code>finish_routes()</code> returns;
+<code>install_routes_module(name)</code> is the exact-module shortcut (use
+<code>install_routes(&amp;mut builder, entries, &amp;Selector::module_under(..))</code> for
+descendants). This is the same <code>InstallCtx</code> the
+<a href="/ferrobase/docs/rust-event-hooks/#install-ctx">Event hooks</a> page uses for
+hooks.</p>
 
-<h3 id="route-conflicts">Conflict detection</h3>
-<p>Two declarations can interfere before anything runs, so the report names the
-pair instead of leaving you with a route that silently never matches. The check
-is deliberately narrow:</p>
-<div class="table-wrap"><table><thead><tr><th>Declared pair (same selector)</th><th>Reported</th></tr></thead><tbody>
-<tr><td>Same method, same normalised path (trailing <code>/</code> dropped)</td><td><code>DuplicatePath</code></td></tr>
-<tr><td>Same method, same segment count, exactly one position where one side is static and the other is a parameter</td><td><code>AmbiguousMatch</code></td></tr>
-<tr><td>Different method (<code>GET /x</code> + <code>POST /x</code>)</td><td>nothing — the normal REST pair</td></tr>
-<tr><td>Same method, different segment count (<code>/charges/{id}</code> + <code>/charges/{id}/history</code>)</td><td>nothing — a refinement, not a race</td></tr>
-<tr><td>Same method, two parameters at the position (<code>{id}</code> vs <code>{name}</code>)</td><td>nothing — both match the same requests; the build rejects the name mismatch</td></tr>
-<tr><td>Same method, two independent misalignments (<code>/a/{x}/c</code> vs <code>/{y}/b/c</code>)</td><td>nothing — only <em>exactly one</em> misalignment is a shadowing pair</td></tr>
-</tbody></table></div>
-<pre><code>use ferrobase_api::route_decl::{install_routes, RouteConflict};
+<h2 id="middleware">Wrapping a request: <code>#[middleware]</code></h2>
+<p>A route decides which handler answers; a middleware wraps the request on its way in and
+the response on its way out. It is a separate attribute on a <strong>free async
+function</strong> taking exactly one <code>RouteEvent</code>.</p>
+<p>The macro rejects a non-<code>async</code> function, a method receiver
+(<code>must be applied to a free function, not a method</code>) and any other parameter
+count.</p>
+<pre><code>use ferrobase_api::hook_registry::Selector;
+use ferrobase_api::middleware_decl::install_middlewares;
 
-struct Reports;
-
-#[ferrobase_hook_derive::controller(module = &quot;billing&quot;, prefix = &quot;/api/billing&quot;)]
-impl Reports {
-    #[get(&quot;/charges/new&quot;)]
-    async fn new_form() -&gt; &amp;&#x27;static str { &quot;form&quot; }
-
-    #[get(&quot;/charges/{id}&quot;)]
-    async fn show() -&gt; &amp;&#x27;static str { &quot;one&quot; }
-}
-
-let report = install_routes(&amp;mut builder, Reports::routes(), &amp;Selector::module(&quot;billing&quot;));
-assert_eq!(report.conflicts.len(), 1);
-match &amp;report.conflicts[0] {
-    RouteConflict::AmbiguousMatch { method, first, second } =&gt; {
-        assert_eq!(method, &quot;GET&quot;);
-        // Declaration order, not role: `new` was declared first.
-        assert_eq!(first, &quot;/api/billing/charges/new&quot;);
-        assert_eq!(second, &quot;/api/billing/charges/{id}&quot;);
-    }
-    other =&gt; panic!(&quot;expected AmbiguousMatch, got {other:?}&quot;),
-}</code></pre>
-<p>Two things a reader gets wrong here:</p>
-<ul>
-  <li><strong><code>AmbiguousMatch</code>'s <code>first</code>/<code>second</code>
-  carry declaration order, not &quot;static first, parameter second&quot;.</strong>
-  Which one is static depends on the pair, and the detector reports them in the
-  order it walked them. (<code>DuplicatePath</code>'s <code>first</code> and
-  <code>second</code> are handler labels, while
-  <code>AmbiguousMatch</code>'s are full paths.)</li>
-  <li><strong>The runtime winner is decided by the matcher, not by the
-  report.</strong> axum/matchit prefers the <em>static</em> segment, so in
-  <code>/charges/new</code> vs <code>/charges/{id}</code> the literal
-  <code>new</code> always reaches the static route and the parameter route can
-  never see it — registration order does not change that. The pair is still
-  reported because the loser installs and silently never matches.</li>
-</ul>
-<p>The report is the only early warning, and it does not reject anything.
-Rejection is a build-time concern: two entries for the same method and the
-<em>same path string</em> collapse into one table entry whose method has two
-handlers, and <code>RouteTable::validate</code> returns
-<code>BuildError::DuplicateRoute</code>. The split matters for a trailing slash:
-<code>/x</code> and <code>/x/</code> normalise to one path in the report, so
-<code>install_routes</code> reports <code>DuplicatePath</code>, but the build
-does <strong>not</strong> reject the pair — axum keeps them as two routes and
-both answer. <code>AmbiguousMatch</code> has no build-time equivalent at all.</p>
-
-<h3 id="middleware-attribute">Wrapping a request: <code>#[middleware]</code></h3>
-<p>A route decides which handler answers; a middleware wraps the request on its
-way in and the response on its way out. It is a separate attribute on a
-<strong>free async function</strong> taking exactly one <code>RouteEvent</code>:</p>
-<pre><code>#[ferrobase_hook_derive::middleware(module = "ops")]
+#[ferrobase_hook_derive::middleware(module = "ops")]
 async fn timing(event: ferrobase_api::server::RouteEvent) -&gt; axum::response::Response {
     let started = std::time::Instant::now();
     // `next` consumes the event, so this can only be called once.
     let response = event.next().await;
-    tracing::info!(elapsed = ?started.elapsed(), &quot;request finished&quot;);
+    tracing::info!(elapsed = ?started.elapsed(), "request finished");
     response
-}</code></pre>
-<p>Two constraints come from the macro, not from convention: it rejects a
-non-<code>async</code> function, rejects a method receiver
-(&quot;must be applied to a free function, not a method&quot;), and rejects any
-parameter count other than one. The generated declaration constant is
-<code>&lt;FUNCTION&gt;_MIDDLEWARE</code>, installed like a route but through its
-own entry point:</p>
-<pre><code>use ferrobase_api::hook_registry::Selector;
-use ferrobase_api::middleware_decl::install_middlewares;
+}
 
+// The generated declaration is &lt;FUNCTION&gt;_MIDDLEWARE.
 let report = install_middlewares(
     builder.route_table(),
     &amp;[&amp;TIMING_MIDDLEWARE],
-    &amp;Selector::module(&quot;ops&quot;),
+    &amp;Selector::module("ops"),
 );
-assert_eq!(report.registered, vec![&quot;timing&quot;]);</code></pre>
+assert_eq!(report.registered, vec!["timing"]);</code></pre>
 <p><code>RouteEvent</code> exposes <code>app()</code>, <code>request()</code>,
 <code>request_mut()</code>, <code>method()</code>, <code>path()</code>,
-<code>headers()</code>, <code>cookie(name)</code> and <code>auth()</code>.
-Note that <code>next(mut self)</code> takes the event <strong>by value</strong>:
-a second call is a compile-time use-after-move, not a runtime panic. That is
-deliberately different from the hook-side <code>Ctx::next(&amp;mut self)</code>,
-where repeated calls are a documented no-op. <code>#[middleware]</code> accepts
-only <code>module</code> today; routes and middlewares are both
-<code>Selector</code>-filtered declaration units, but they install through
-different entry points (<code>install_routes</code> versus
-<code>install_middlewares</code>).</p>
+<code>headers()</code>, <code>cookie(name)</code> and <code>auth()</code>.</p>
+<p><code>next(mut self)</code> takes the event <strong>by value</strong>, so a second call
+is a compile-time use-after-move, not a runtime panic. That is deliberately different from
+the hook-side <code>Ctx::next(&amp;mut self)</code>, where repeated calls are a documented
+no-op.</p>
+<p><code>#[middleware]</code> accepts only <code>module</code> today. Routes and
+middlewares are both <code>Selector</code>-filtered declaration units, but they install
+through different entry points: <code>install_routes</code> versus
+<code>install_middlewares</code>.</p>
+
+<h2 id="assembly">Low-level assembly</h2>
+<p>The attribute layer installs through the same table. Below is that table directly, for
+cases the macros do not cover yet — a policy setter they do not wire, or the table itself
+as the right level.</p>
+<p><code>crates/ferrobase-api/src/server/</code> exposes <code>ServerBuilder</code>,
+<code>RouteTable</code>, <code>RouteGroup</code>, <code>MethodSet</code>,
+<code>RouteAuth</code>, <code>RouteSpec</code>, <code>RouteContext</code>,
+<code>Response</code>, <code>ServeEvent</code>, <code>ServeTls</code>,
+<code>RouteManifest</code> and the typed <code>BuildError</code>/<code>ServeError</code>.</p>
+
+<h3 id="lifecycle">ServerBuilder lifecycle</h3>
+<p><code>ServerBuilder::serve()</code> / <code>serve_with_shutdown()</code> own
+<strong>bind → OnServe → freeze → accept → graceful shutdown → terminate</strong>. The
+listener is bound first, so hooks can read the real address (including an ephemeral
+<code>:0</code> port) and a bind failure never runs user hook code.</p>
+<pre><code>use ferrobase_api::server::{ServeEvent, ServerBuilder};
+
+let mut builder = ServerBuilder::new(Arc::new(app));
+
+// Runs after bind, before freeze: the listener is real and routes added here
+// get every global layer.
+builder.on_serve(|event: &amp;mut ServeEvent&lt;'_&gt;| {
+    let addr = event.local_addr().expect("listener is bound");
+    tracing::info!(%addr, "OnServe");
+    event.route_table().get("/custom/ready", ping);
+    Ok(())
+});
+
+builder.bind_addr("127.0.0.1:0".parse().expect("addr"));
+builder.serve().await.expect("server lifecycle");</code></pre>
+<ul>
+  <li><code>on_serve(|event: &amp;mut ServeEvent| …)</code> runs synchronously after bind
+  and before freeze, in ascending priority with a stable tie order.
+  <code>on_serve_with_priority(priority, hook)</code> and
+  <code>RoutePlugin::on_serve_priority()</code> use the numbered bands <code>-99</code>
+  (file cleanup) and <code>999</code> (cron start); plain <code>on_serve</code> is priority
+  <code>0</code>. A hook error aborts startup with <code>ServeError::OnServe</code>,
+  releases the port and still runs the terminate sequence.</li>
+  <li><code>ServeEvent</code> exposes <code>routes</code>, <code>listener</code>,
+  <code>tls</code>, <code>installer</code> and a mutable <code>banner</code>, with
+  <code>local_addr()</code>, <code>route_table()</code> and <code>tls()</code>. Routes
+  added from a hook are validated and frozen with everything else, so they receive every
+  global layer.</li>
+  <li><code>listener(factory)</code> adopts a pre-bound
+  <code>std::net::TcpListener</code>; <code>bind_addr(addr)</code> sets the listen address;
+  <code>tls(ServeTls::Local{..} | ServeTls::Acme{..})</code> is metadata reported to hooks
+  — the builder does not terminate TLS itself.</li>
+  <li><code>prepare_with_listener(listener)</code> is the TLS/embedder counterpart of
+  <code>serve</code>: it reserves built-in routes, runs <code>OnServe</code> with the bound
+  listener and <code>ServeTls</code>, validates again, freezes the router and returns
+  <code>(Router, RequestLogState, TcpListener)</code> with the listener set to
+  non-blocking. It does <strong>not</strong> terminate TLS; the caller still accepts on the
+  returned listener. Failures tear the app down like <code>serve</code>.</li>
+  <li><strong>On HTTPS,</strong> the CLI builds <code>ServeTls::Local</code> from
+  <code>ensure_local_certificate</code> (the certificate is generated before the hook) or
+  <code>ServeTls::Acme</code>, binds the HTTPS listener, calls
+  <code>prepare_with_listener</code> and passes the prepared router plus listener to
+  <code>serve_tls</code>. <code>OnServe</code> therefore runs on HTTPS after bind and
+  before accept; <code>serve_tls</code> no longer binds or registers <code>OnServe</code>
+  and still owns TLS/ACME termination.</li>
+</ul>
+
+<h3 id="route-api">Route table, specs and groups</h3>
+<p><code>RouteTable</code> is the table itself: <code>get</code>/<code>post</code>/<code>put</code>/<code>patch</code>/<code>delete</code>/<code>head</code>/<code>options</code>,
+<code>any</code> with method sets, nested <code>group</code> prefixes and
+<code>mount</code> of a sub-table. A route can carry <code>body_limit</code>,
+<code>layer</code> and an explicit <code>RouteAuth</code>
+(none/optional/guest/record/superuser), with
+<code>RouteContext::{auth, is_superuser, require_auth, require_superuser}</code> and
+PocketBase-matching 401/403 envelopes.</p>
+<pre><code>use ferrobase_api::server::{Response, RouteAuth, RouteContext, RouteSpec};
+
+async fn ping() -&gt; &amp;'static str {
+    "pong"
+}
+
+async fn whoami(context: RouteContext) -&gt; Response {
+    Response::json(serde_json::json!({ "id": context.path_param("id") }))
+}
+
+builder.route_table().get("/custom/ping", ping);
+builder
+    .route_table()
+    .group("/custom")
+    .get("/whoami/{id}", whoami)
+    .with_auth(RouteAuth::Record);
+
+// Declarative form: the spec can be built and returned elsewhere.
+builder.route_spec(
+    RouteSpec::post("/custom/spec/{id}", whoami)
+        .with_auth(RouteAuth::Record)
+        .named("custom.spec")
+        .body_limit(64 * 1024),
+);</code></pre>
+<p><code>RouteSpec</code> is the hand-assembled registration unit the macros compile to:
+<code>RouteSpec::get</code>/<code>post</code>/<code>put</code>/<code>patch</code>/<code>delete</code>
+or <code>RouteSpec::route(MethodSet, path, handler)</code>, then
+<code>.with_auth(...)</code>, <code>.named("...")</code> and <code>.body_limit(n)</code>.</p>
+<p>A spec feeds the same route table, validation, global layers and manifest as
+<code>route_table()</code>.</p>
+<p>Install with <code>builder.route_spec(spec)</code> or
+<code>builder.route_specs(specs)</code>. The handler is type-erased, so a compiled crate
+can build a <code>Vec&lt;RouteSpec&gt;</code> without borrowing the builder. Use this form
+when you need a policy setter that <code>#[route]</code> does not wire yet, or when the
+table itself is the right level.</p>
+<p><code>RouteContext</code> binding helpers: <code>json</code>, <code>form</code>,
+<code>query</code>, <code>multipart</code>, <code>path_param</code>/<code>params</code>,
+headers, cookies and raw bytes. <code>Response</code> helpers: <code>json</code>/<code>json_status</code>,
+<code>text</code>, <code>bytes</code>, <code>redirect</code>, <code>sse</code>,
+<code>no_content</code>, <code>header</code> and <code>error</code>.</p>
+<p>Typed failures cover duplicate <code>method + path</code>, wildcard-name mismatches,
+reserved built-in paths and duplicate fallbacks, so a malformed table never panics the
+router. Custom routes receive the same global layers as built-in routes, an unsupported
+method falls through to PocketBase's <code>404</code> envelope, and a custom fallback keeps
+the lowest priority.</p>
+
+<h3 id="route-plugin">The RoutePlugin extension trait</h3>
+<p>A compiled extension can own both its core state and its HTTP surface: implement
+<code>ferrobase_core::Plugin</code> for registration/state and
+<code>ferrobase_api::server::RoutePlugin</code> for routes and <code>OnServe</code>.
+<code>RoutePlugin</code> requires <code>Send + Sync + 'static</code> and has three
+methods.</p>
+<pre><code>use ferrobase_api::server::{RoutePlugin, RouteSpec, ServeEvent};
+
+struct PingPlugin;
+
+impl RoutePlugin for PingPlugin {
+    fn name(&amp;self) -&gt; &amp;str { "ping" }
+
+    fn routes(&amp;self) -&gt; Vec&lt;RouteSpec&gt; {
+        vec![RouteSpec::get("/plugin/ping", ping).named("plugin.ping")]
+    }
+
+    fn on_serve(&amp;self, event: &amp;mut ServeEvent&lt;'_&gt;) -&gt; Result&lt;(), ferrobase_api::error::ApiError&gt; {
+        // The listener is already bound, so this is a real address.
+        event.routes.get("/plugin/on-serve", on_serve_ping).named("plugin.on-serve");
+        Ok(())
+    }
+}
+
+async fn ping() -&gt; &amp;'static str { "pong" }
+async fn on_serve_ping() -&gt; &amp;'static str { "on-serve" }
+
+builder.route_plugin(PingPlugin);</code></pre>
+<p><code>name() -&gt; &amp;str</code> is the label used by logs and diagnostics.
+<code>routes() -&gt; Vec&lt;RouteSpec&gt;</code> is installed immediately by
+<code>ServerBuilder::route_plugin</code> through the same <code>route_specs</code> path;
+its default is empty.</p>
+<p><code>on_serve(&amp;self, &amp;mut ServeEvent&lt;'_&gt;) -&gt; Result&lt;(), ApiError&gt;</code>
+is appended to the same startup pipeline, after bind and before freeze, in ascending
+<code>on_serve_priority()</code> order with stable ties; the default priority is
+<code>0</code> and the default hook returns <code>Ok(())</code>.</p>
+<p>The plugin is moved into the hook. Its routes go through the same validation, global
+middleware (CORS, body limit, auth loaders, request logging) and manifest as direct
+<code>route_spec</code> registrations, so a plugin route is not a second routing path.</p>
+<p>The test <code>route_plugin_installs_routes_and_runs_on_serve</code> in
+<code>crates/ferrobase-api/tests/route_plugin.rs</code> serves the pre-bind
+<code>/plugin/ping</code> route as <code>pong</code>, then registers
+<code>/plugin/on-serve</code> from <code>OnServe</code> after asserting a bound local
+address; both return <code>200</code>.</p>
+<p><strong>Boundary:</strong> this is an API-level, compile-time trait in
+<code>ferrobase-api</code>, not Go's dynamic plugin ABI and not a JavaScript runtime. Core
+<code>ferrobase_core::Plugin</code> stays registration-only
+(<code>name</code>/<code>register</code>); a plugin may implement both traits. The
+axum-free <code>ferrobase-plugin-api</code> route type from the RFC design was not
+adopted: a route-contributing plugin depends on <code>ferrobase-api</code> and the host
+<code>RouteSpec</code>.</p>
+
+<h2 id="route-conflicts">Conflicting declarations</h2>
+<p>Two declarations can interfere before anything runs, so the report names the pair
+instead of leaving you with a route that silently never matches. The check is deliberately
+narrow: same method, same segment count, and exactly one position where one side is static
+and the other is a parameter.</p>
+<pre><code>use ferrobase_api::route_decl::{install_routes, RouteConflict};
+
+struct Reports;
+
+#[ferrobase_hook_derive::controller(module = "billing", prefix = "/api/billing")]
+impl Reports {
+    #[get("/charges/new")]
+    async fn new_form() -&gt; &amp;'static str { "form" }
+
+    #[get("/charges/{id}")]
+    async fn show() -&gt; &amp;'static str { "one" }
+}
+
+let report = install_routes(&amp;mut builder, Reports::routes(), &amp;Selector::module("billing"));
+assert_eq!(report.conflicts.len(), 1);
+match &amp;report.conflicts[0] {
+    RouteConflict::AmbiguousMatch { method, first, second } =&gt; {
+        assert_eq!(method, "GET");
+        // Declaration order, not role: `new` was declared first.
+        assert_eq!(first, "/api/billing/charges/new");
+        assert_eq!(second, "/api/billing/charges/{id}");
+    }
+    other =&gt; panic!("expected AmbiguousMatch, got {other:?}"),
+}</code></pre>
+<p>The other variant is <code>DuplicatePath</code>: the same method and the same normalised
+path (trailing <code>/</code> dropped), declared twice. Everything else stays silent —
+different methods (<code>GET /x</code> + <code>POST /x</code>), different segment counts
+(<code>/charges/{id}</code> + <code>/charges/{id}/history</code>), two parameters at one
+position, and two independent misalignments (<code>/a/{x}/c</code> vs
+<code>/{y}/b/c</code>).</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p><strong><code>AmbiguousMatch</code>'s <code>first</code>/<code>second</code> are declaration order, not "static first, parameter second".</strong>
+Which one is static depends on the pair, and the detector reports them in the order it
+walked them. <code>DuplicatePath</code>'s <code>first</code> and <code>second</code> are
+handler labels; <code>AmbiguousMatch</code>'s are full paths.</p></div></div>
+<p>The matcher decides the winner, not the report. axum/matchit prefers the <em>static</em>
+segment, so in <code>/charges/new</code> vs <code>/charges/{id}</code> the literal
+<code>new</code> always reaches the static route and the parameter route can never see it —
+registration order does not change that. The pair is still reported because the loser
+installs and silently never matches.</p>
+<p>The report is the only early warning and it rejects nothing. Rejection is a build-time
+concern: two entries for the same method and the <em>same path string</em> collapse into
+one table entry whose method has two handlers, and <code>RouteTable::validate</code>
+returns <code>BuildError::DuplicateRoute</code>.</p>
+<p>The split matters for a trailing slash. <code>/x</code> and <code>/x/</code> normalise
+to one path in the report, so <code>install_routes</code> reports
+<code>DuplicatePath</code>, but the build does <strong>not</strong> reject the pair: axum
+keeps them as two routes and both answer. <code>AmbiguousMatch</code> has no build-time
+equivalent at all.</p>
 
 <h2 id="not-yet">What is not available yet</h2>
 <ul>
-  <li><strong>Dynamic plugin loading.</strong> Plugins are linked into the
-  binary; there is no dylib, WASM or out-of-process loading and no Go plugin
-  ABI. <code>RoutePlugin</code> is a compile-time trait, not a runtime ABI.</li>
+  <li><strong>Dynamic plugin loading.</strong> Plugins are linked into the binary; there is
+  no dylib, WASM or out-of-process loading and no Go plugin ABI. <code>RoutePlugin</code>
+  is a compile-time trait, not a runtime ABI.</li>
   <li><strong>Core <code>Plugin</code> route access.</strong>
   <code>ferrobase_core::Plugin</code> remains registration-only
-  (<code>name</code>/<code>register</code>); routes come from
-  <code>RoutePlugin</code> or <code>ServerBuilder</code>. There is no
-  <code>Plugin::routes</code>, by design.</li>
-  <li><strong>Caller-supplied TLS configuration.</strong> <code>ServeTls</code>
-  is metadata and <code>prepare_with_listener</code> returns the raw listener;
-  mTLS terminators and custom certificate sources cannot be adopted through the
-  host lifecycle yet. The CLI still owns TLS/ACME termination on its HTTPS
-  path.</li>
-  <li><strong>Route-level policy on the attribute macros.</strong>
-  <code>#[route]</code> rejects <code>auth</code>, <code>body_limit</code> and
-  <code>rate_limit</code> at compile time (&quot;not wired yet&quot;), and
-  <code>#[controller]</code> accepts only <code>module</code> and
-  <code>prefix</code>. Until they are wired, set policy on the lower-level path:
-  build a <code>RouteSpec</code> with <code>with_auth</code> /
-  <code>body_limit</code> / <code>rate_limit</code> / <code>named</code>, or
-  adjust <code>entry.spec</code> before installing the entry. There is also no
-  controller-level middleware attribute; <code>RouteSpec::bind_func</code> and
-  <code>RouteTable::bind_func</code> remain the way to attach middleware.</li>
-  <li><strong>Hook priorities and runtime registration.</strong> <code>OnServe</code>
-  hooks (host and plugin) run in ascending priority with stable ties
-  (<code>on_serve_with_priority</code>/<code>on_serve_priority</code>), so the
-  PocketBase <code>-99</code>/<code>999</code> bands are reproduced.
-  The table is consumed at build/serve time: no hot reload, no second freeze and
-  no route-level hook surface.</li>
+  (<code>name</code>/<code>register</code>); routes come from <code>RoutePlugin</code> or
+  <code>ServerBuilder</code>. There is no <code>Plugin::routes</code>, by design.</li>
+  <li><strong>Caller-supplied TLS configuration.</strong> <code>ServeTls</code> is metadata
+  and <code>prepare_with_listener</code> returns the raw listener; mTLS terminators and
+  custom certificate sources cannot be adopted through the host lifecycle yet. The CLI
+  still owns TLS/ACME termination on its HTTPS path.</li>
+  <li><strong>Route-level policy on the attribute macros.</strong> <code>#[route]</code>
+  rejects <code>auth</code>, <code>body_limit</code> and <code>rate_limit</code> at compile
+  time ("not wired yet"), and <code>#[controller]</code> accepts only <code>module</code>
+  and <code>prefix</code>. Until they are wired, set policy on the lower-level path: build
+  a <code>RouteSpec</code> with <code>with_auth</code> / <code>body_limit</code> /
+  <code>rate_limit</code> / <code>named</code>, or adjust <code>entry.spec</code> before
+  installing the entry. There is also no controller-level middleware attribute;
+  <code>RouteSpec::bind_func</code> and <code>RouteTable::bind_func</code> remain the way
+  to attach middleware.</li>
+  <li><strong>Hot reload and a second freeze.</strong> <code>OnServe</code> hooks (host and
+  plugin) run in ascending priority with stable ties, so the PocketBase
+  <code>-99</code>/<code>999</code> bands are reproduced. The table is consumed at
+  build/serve time: no hot reload, no second freeze and no route-level hook surface.</li>
 </ul>
+
+<h2 id="status">Status</h2>
+<p>Host <code>OnServe</code> and the route API are implemented on plain HTTP and HTTPS,
+including the declarative host <code>RouteSpec</code> and the API-level
+<code>RoutePlugin</code> extension trait (RFC 0002). <code>ServerBuilder</code>,
+<code>RouteTable</code>, <code>RouteSpec</code>, <code>RoutePlugin</code>,
+<code>ServeEvent</code>, <code>ServeTls</code>, <code>ServeError</code>,
+<code>on_serve</code>, the listener factory, <code>bind_addr</code> and
+<code>prepare_with_listener</code> exist and are tested.</p>
+<p>The plain HTTP CLI path uses <code>ServerBuilder::serve()</code>, so host
+<code>OnServe</code> is pinned by <code>serve_lifecycle.rs</code>: bind before hooks, routes
+inherit the global layers, typed errors release the port.</p>
+<p>The HTTPS path binds its TLS listener, calls <code>prepare_with_listener</code>
+(<code>OnServe</code> runs there with <code>ServeTls</code> metadata), then hands the
+prepared router and listener to <code>serve_tls</code>; TLS/ACME termination still stays in
+the CLI.</p>
+<p>A compiled extension registers routes through <code>RoutePlugin</code>
+(<code>route_plugin</code>): <code>routes()</code> use the same route table, validation,
+layers and manifest as host routes, and <code>on_serve()</code> runs after bind and before
+freeze. Core <code>ferrobase_core::Plugin</code> stays registration-only; a plugin may
+implement both.</p>
+<p>The attribute macros are implemented on top of the same table: <code>#[route]</code> and
+<code>#[controller]</code> both emit a <code>RouteEntry</code>, are assembled through
+<code>Selector</code>, and are pinned end to end by <code>route_attribute_e2e.rs</code> and
+<code>controller_param_attrs.rs</code>. A caller-supplied TLS configuration (mTLS, custom
+certificate sources) is still not adoptable.</p>
+<p>See <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002 — core server lifecycle</a>
+and <a href="/ferrobase/docs/rust-overview/">Rust Overview</a> for the supported surface.</p>
 
 <h2 id="alternatives">Using custom routes today</h2>
 <ul>
-  <li><strong>Build your own binary with <code>#[route]</code>,
-  <code>#[controller]</code>, <code>ServerBuilder</code> or
-  <code>RoutePlugin</code>.</strong>
-  This is the implemented path: write the declaration next to the handler with
-  the attribute macros, or register <code>RouteSpec</code> values directly, or
-  from <code>on_serve</code>, and ship the binary. All of them land on the same
-  route table with the full built-in middleware stack. You own the upgrade and
+  <li><strong>Build your own binary with <code>#[route]</code>, <code>#[controller]</code>,
+  <code>ServerBuilder</code> or <code>RoutePlugin</code>.</strong> This is the implemented
+  path: write the declaration next to the handler, or register <code>RouteSpec</code>
+  values directly or from <code>on_serve</code>, and ship the binary. All of them land on
+  the same route table with the full built-in middleware stack. You own the upgrade and
   merge burden.</li>
-  <li><strong>Separate Rust service:</strong> run a small axum service next to
-  Ferrobase and put both behind a reverse proxy. It can share the SQLite file
-  only if it respects Ferrobase's writer and migrations; usually it should call
-  the REST API instead.</li>
-  <li><strong>Reverse-proxy route:</strong> terminate a custom path in nginx,
-  Caddy or Traefik and forward it to the separate service. This keeps the
-  Ferrobase binary untouched and its compatibility tests meaningful.</li>
-  <li><strong>Call the existing API:</strong> if the goal is only to expose
-  record operations, the REST API or the public <code>RecordService</code>
-  already provide them. Do not add a route that duplicates validation or
-  bypasses API rules.</li>
+  <li><strong>Separate Rust service:</strong> run a small axum service next to Ferrobase
+  and put both behind a reverse proxy. It can share the SQLite file only if it respects
+  Ferrobase's writer and migrations; usually it should call the REST API instead.</li>
+  <li><strong>Reverse-proxy route:</strong> terminate a custom path in nginx, Caddy or
+  Traefik and forward it to the separate service. This keeps the Ferrobase binary
+  untouched and its compatibility tests meaningful.</li>
+  <li><strong>Call the existing API:</strong> if the goal is only to expose record
+  operations, the REST API or the public <code>RecordService</code> already provide them.
+  Do not add a route that duplicates validation or bypasses API rules.</li>
 </ul>
-
-<h2 id="planned">What remains</h2>
-<p>RFC 0002 tracks the remaining routing work: a caller-supplied TLS
-configuration (mTLS/custom certificate sources). On the declaration side, the
-attribute layer is incremental — <code>#[route]</code>'s <code>auth</code>,
-<code>body_limit</code> and <code>rate_limit</code> arguments are rejected at
-compile time rather than silently ignored, and <code>#[controller]</code> has no
-middleware attribute — so those stay on <code>RouteSpec</code> and the route
-table for now. <code>OnServe</code> hooks
-(host and plugin) run in ascending priority with stable ties; the route table is
-consumed at build/serve time — there is no hot reload or second freeze. See
-<a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0002-core-server-lifecycle.md">RFC 0002 — core server lifecycle</a>
-and <a href="/ferrobase/docs/rust-overview/">Rust Overview</a> for the supported
-surface.</p>

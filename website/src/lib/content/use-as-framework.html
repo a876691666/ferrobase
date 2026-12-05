@@ -1,10 +1,49 @@
 <h1>Extending Ferrobase</h1>
-<p class="lede">Ferrobase is also a Rust framework. Extensions are compiled
-into the binary through a typed plugin boundary, so a plugin is ordinary Rust
-code with the same build and type checking as the server.</p>
-<h2 id="plugin">The plugin boundary</h2>
+<p class="lede">Ferrobase is a Rust framework. Extensions are compiled into the
+binary through a typed plugin boundary, so a plugin is ordinary Rust code with
+the same build and type checking as the server.</p>
 <p>Implement <code>ferrobase_core::Plugin</code> and register it with
 <code>App::use_plugin</code> before bootstrap:</p>
+<pre><code>use ferrobase_core::{App, Config, Plugin, Result};
+
+struct Hello;
+
+impl Plugin for Hello {
+    fn name(&amp;self) -&gt; &amp;&#x27;static str {
+        &quot;hello&quot;
+    }
+
+    fn register(&amp;self, _app: &amp;mut App) -&gt; Result&lt;()&gt; {
+        // Install hooks, read configuration, prepare state.
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() -&gt; Result&lt;()&gt; {
+    let config = Config::new(&quot;pb_data&quot;, &quot;127.0.0.1:8090&quot;.parse().unwrap(), false);
+    let mut app = App::new(config);
+    app.use_plugin(Hello);
+    app.bootstrap().await?;
+    Ok(())
+}</code></pre>
+<p><code>use_plugin</code> stores an <code>Arc&lt;dyn Plugin&gt;</code>. During
+<code>bootstrap</code>, after collections and settings are loaded, each
+<code>register</code> runs, and then the <code>on_bootstrap</code> lifecycle hook
+fires.</p>
+<p><code>register</code> receives <code>&amp;mut App</code>, so it can install its
+module's <code>#[hook]</code> declarations with <code>install_module</code>,
+read configuration and prepare state. Because <code>register</code> and the
+generated handler methods take <code>&amp;self</code>, mutable plugin state needs
+interior mutability (<code>Arc&lt;Mutex&lt;T&gt;&gt;</code>, atomics, channels).</p>
+<h2 id="declarative-hooks">Declarative hooks</h2>
+<p>The <code>#[hook]</code> form is declared, not bound by hand:
+<code>#[hook(module = &quot;...&quot;, Slot)]</code> on an
+<code>impl Hook&lt;Event&gt;</code> block expands to a <code>HookDecl</code>
+carrying its module, slot, tags and priority. <code>default</code> opts it into
+construction with <code>Default::default()</code>;
+<code>build = Self::from_app</code> constructs it from the running app instead
+(for a handler that snapshots settings), and the two are mutually exclusive.</p>
 <pre><code>use ferrobase_api::hook_registry::AppInstallExt;
 use ferrobase_core::events::RecordEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
@@ -45,53 +84,36 @@ impl Plugin for AuditLog {
 let mut app = App::new(config);
 app.use_plugin(AuditLog);
 app.bootstrap().await?;</code></pre>
-<p>Plugins are ordinary Rust crates linked into the binary.
-<code>use_plugin</code> stores an <code>Arc&lt;dyn Plugin&gt;</code>; during
-<code>bootstrap</code>, after collections and settings are loaded, each
-<code>register</code> runs, and then the <code>on_bootstrap</code> lifecycle
-hook fires. <code>register</code> receives <code>&amp;mut App</code>, so it can
-install its module's <code>#[hook]</code> declarations with
-<code>install_module</code>, read configuration and prepare state. Because
-<code>register</code> and the generated handler methods take
-<code>&amp;self</code>, mutable plugin state needs interior mutability
-(<code>Arc&lt;Mutex&lt;T&gt;&gt;</code>, atomics, channels).</p>
-<h2 id="declarative-hooks">Declarative hooks</h2>
-<p>The handler above is declared, not bound by hand: <code>#[hook(module =
-&quot;...&quot;, Slot)]</code> on an <code>impl Hook&lt;Event&gt;</code> block
-expands to a <code>HookDecl</code> carrying its module, slot, tags and
-priority. <code>default</code> opts it into construction with
-<code>Default::default()</code>; <code>build = Self::from_app</code> constructs
-it from the running app instead (for a handler that snapshots settings), and
-the two are mutually exclusive. The generated
-<code>async fn call(&amp;self, ctx: &amp;mut Ctx&lt;&#x27;_, Event&gt;)</code>
+<p>The generated <code>async fn call(&amp;self, ctx: &amp;mut Ctx&lt;&#x27;_, Event&gt;)</code>
 receives the event plus the infrastructure accessors (<code>ctx.app()</code>,
 <code>ctx.db()</code>, <code>ctx.settings()</code>, <code>ctx.logger()</code>);
 a chain handler ends with <code>ctx.next().await</code> to run the rest of the
 chain.</p>
-<p>Assembly is explicit. <code>install_module(&quot;audit-log&quot;)</code>
-installs the declarations whose <code>module</code> matches;
-<code>install_all()</code> installs every declaration linked into the binary.
-Both are <code>AppInstallExt</code> methods that take no declaration list, and
-both run through <code>install_with_app</code>, so <code>default</code> and
-<code>build</code> handlers are constructible either way. In an application
-binary, install once before <code>bootstrap</code>:</p>
+<h2 id="installing">Installing declarations</h2>
+<p>Assembly is explicit. <code>install_module(&quot;audit-log&quot;)</code> installs
+the declarations whose <code>module</code> matches; <code>install_all()</code>
+installs every declaration linked into the binary. Both are
+<code>AppInstallExt</code> methods that take no declaration list, and both run
+through <code>install_with_app</code>, so <code>default</code> and
+<code>build</code> handlers are constructible either way.</p>
+<p>In an application binary, install once before <code>bootstrap</code>:</p>
 <pre><code>use ferrobase_api::hook_registry::AppInstallExt;
 use ferrobase_core::App;
 
 let mut app = App::new(config);
 app.install_all(); // every #[hook] in the binary
 app.bootstrap().await?;</code></pre>
-<p>A handler with neither <code>default</code> nor <code>build</code> is
-declared but not installable by those entries: it is stateful by construction
-and binds through the generated
-<code>&lt;type&gt;_with_instance_&lt;slot&gt;</code> function.
-<code>App::new</code> installs nothing, so an install call is always explicit
+<p>A handler with neither <code>default</code> nor <code>build</code> is declared
+but not installable by those entries: it is stateful by construction and binds
+through the generated <code>&lt;type&gt;_with_instance_&lt;slot&gt;</code>
+function.</p>
+<p><code>App::new</code> installs nothing, so an install call is always explicit
 and installing twice binds twice. The three lifecycle slots
-(<code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>)
-are synchronous <code>Hook&lt;E&gt;</code> lists rather than asynchronous
-chains, so they are registered with the low-level <code>bind</code> form
-below. See <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> for
-selectors, conflict reports and per-slot detail.</p>
+(<code>Bootstrap</code>, <code>BootstrapClear</code>, <code>Terminate</code>) are
+synchronous <code>Hook&lt;E&gt;</code> lists rather than asynchronous chains, so
+they are registered with the low-level <code>bind</code> form below. See
+<a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> for selectors,
+conflict reports and per-slot detail.</p>
 <h2 id="http">HTTP routes: RoutePlugin</h2>
 <p><code>ferrobase_core::Plugin</code> is registration-only. A plugin that also
 needs an HTTP surface implements the API-level
@@ -123,13 +145,12 @@ builder.route_plugin(AuditHttp);</code></pre>
 <p><code>routes()</code> is installed through the same <code>route_specs</code>
 path as host routes (same validation, global middleware and manifest), and
 <code>on_serve()</code> is appended to the startup pipeline after bind and
-before freeze, run by ascending <code>on_serve_priority()</code> with stable
-ties (host hooks use <code>on_serve_with_priority</code>; the plain
-<code>on_serve</code> priority is <code>0</code>). The plugin is moved into the
-hook. Both traits are
-compile-time Rust APIs. A plugin may implement both <code>Plugin</code>
-(state/hooks) and
-<code>RoutePlugin</code> (HTTP). See
+before freeze.</p>
+<p>Hooks run by ascending <code>on_serve_priority()</code> with stable ties (host
+hooks use <code>on_serve_with_priority</code>; the plain <code>on_serve</code>
+priority is <code>0</code>). The plugin is moved into the hook.</p>
+<p>Both traits are compile-time Rust APIs. A plugin may implement both
+<code>Plugin</code> (state/hooks) and <code>RoutePlugin</code> (HTTP). See
 <a href="/ferrobase/docs/rust-routing/">Routing</a> for the lifecycle details and
 test evidence.</p>
 <h2 id="hook-abi">Hook ABI: the low-level API</h2>
@@ -138,12 +159,11 @@ handlers whose signature is
 <code>Fn(&amp;mut E) -&gt; ferrobase_core::Result&lt;()&gt;</code>; the event type
 <code>E</code> is the payload, and returning an error aborts the chain. Handlers
 bind with <code>bind</code> or <code>bind_tagged(tag, priority, func)</code>, and
-run through <code>trigger</code> or <code>trigger_tagged</code>. Use this API
-when registration really is dynamic (a condition evaluated in
+run through <code>trigger</code> or <code>trigger_tagged</code>.</p>
+<p>Use this API when registration really is dynamic (a condition evaluated in
 <code>Plugin::register</code>), when a handler must be removed later by its
 <code>HandlerId</code>, or for your own event types — the declarative registry
-only targets <code>AppHooks</code> slots. The same types work for your
-events:</p>
+only targets <code>AppHooks</code> slots. The same types work for your events:</p>
 <pre><code>use ferrobase_core::Hook;
 
 struct MyEvent { value: i32 }
@@ -153,51 +173,57 @@ hook.bind_tagged(&quot;tenant-a&quot;, -10, |event| { event.value += 1; Ok(()) }
 
 let mut event = MyEvent { value: 0 };
 hook.trigger_tagged(&quot;tenant-a&quot;, &amp;mut event)?;</code></pre>
-<p>Lower priorities run first; equal ones keep registration order. A tag
-limits a handler to matching triggers (plus untagged handlers), which scopes a
-handler to one part of the schema. The first error stops the chain. Lifecycle
-hooks are synchronous
-<code>Hook&lt;E&gt;</code>; settings, backup, collection and record hooks are
-<code>AsyncHook&lt;E&gt;</code>, whose handlers return a boxed future and share
-the same priority/tag/error rules. Application hooks prefer the declarative
-<code>#[hook]</code> form; the
+<p>Lower priorities run first; equal ones keep registration order. A tag limits a
+handler to matching triggers (plus untagged handlers), which scopes a handler to
+one part of the schema. The first error stops the chain.</p>
+<p>Lifecycle hooks are synchronous <code>Hook&lt;E&gt;</code>; settings, backup,
+collection and record hooks are <code>AsyncHook&lt;E&gt;</code>, whose handlers
+return a boxed future and share the same priority/tag/error rules. Application
+hooks prefer the declarative <code>#[hook]</code> form; the
 <a href="/ferrobase/docs/rust-event-hooks/">Event hooks</a> page covers it and
 the per-slot wiring.</p>
 <p><code>ferrobase-plugin-api</code> owns the stable boundary:
-<code>ABI_VERSION</code> is <code>3</code> and is bumped for breaking changes
-to the expression type or hook payloads. Its non-exhaustive
-<code>HookKind</code> enum declares all 88 PocketBase hooks (additive; ABI stays 3): <code>Bootstrap</code>,
-<code>BootstrapClear</code>, <code>Terminate</code>, <code>SettingsReload</code>,
-<code>BackupCreate</code>, <code>BackupRestore</code>, the three
-<code>Collection*</code> kinds, the 13 model kinds
-(<code>ModelValidate</code>, <code>ModelCreate</code> and its execute/after
-variants, the update set and the delete set),
-<code>RecordCreate</code>/<code>RecordUpdate</code>/<code>RecordDelete</code>,
-the five request kinds <code>RecordCreateRequest</code>/<code>RecordUpdateRequest</code>/<code>RecordDeleteRequest</code>/<code>RecordsListRequest</code>/<code>RecordViewRequest</code>,
-<code>MailerSend</code>, <code>FileDownload</code>, <code>FileToken</code> and
-<code>RealtimeConnect</code>/<code>RealtimeSubscribe</code>/<code>RealtimeMessageSend</code>.
-The record hooks fire from the shared pipeline for both HTTP and the public
+<code>ABI_VERSION</code> is <code>3</code> and is bumped for breaking changes to
+the expression type or hook payloads. Its non-exhaustive <code>HookKind</code>
+enum declares all 88 PocketBase hooks (additive; ABI stays 3):</p>
+<ul>
+  <li>lifecycle and settings: <code>Bootstrap</code>,
+      <code>BootstrapClear</code>, <code>Terminate</code>,
+      <code>SettingsReload</code>, <code>BackupCreate</code>,
+      <code>BackupRestore</code>;</li>
+  <li>the three <code>Collection*</code> kinds;</li>
+  <li>the 13 model kinds (<code>ModelValidate</code>, <code>ModelCreate</code>
+      and its execute/after variants, the update set and the delete set);</li>
+  <li><code>RecordCreate</code>/<code>RecordUpdate</code>/<code>RecordDelete</code>;</li>
+  <li>the five request kinds <code>RecordCreateRequest</code>/<code>RecordUpdateRequest</code>/<code>RecordDeleteRequest</code>/<code>RecordsListRequest</code>/<code>RecordViewRequest</code>;</li>
+  <li><code>MailerSend</code>, <code>FileDownload</code>, <code>FileToken</code>
+      and
+      <code>RealtimeConnect</code>/<code>RealtimeSubscribe</code>/<code>RealtimeMessageSend</code>.</li>
+</ul>
+<p>The record hooks fire from the shared pipeline for both HTTP and the public
 <code>RecordService</code>, and the request-level <code>OnRecord*Request</code>
-hooks fire at the start of the HTTP REST handlers. Model hooks cover records,
-collection writes, <code>_logs</code> request-activity rows and arbitrary tables
-through <code>App::write_other_model</code> (a caller-owned SQL write wrapped
-by the action's before/validate/execute and after-success/error slots;
-<code>_logs</code> is one consumer). The record types/service are reachable
-through the separate <code>ferrobase_api::plugin_api</code> facade
-(<code>Record</code>, <code>RecordService</code>, <code>RecordAppExt</code>,
-including <code>RecordService::transaction</code>); the frozen
+hooks fire at the start of the HTTP REST handlers.</p>
+<p>Model hooks cover records, collection writes, <code>_logs</code>
+request-activity rows and arbitrary tables through
+<code>App::write_other_model</code> (a caller-owned SQL write wrapped by the
+action's before/validate/execute and after-success/error slots;
+<code>_logs</code> is one consumer).</p>
+<p>The record types/service are reachable through the separate
+<code>ferrobase_api::plugin_api</code> facade (<code>Record</code>,
+<code>RecordService</code>, <code>RecordAppExt</code>, including
+<code>RecordService::transaction</code>); the frozen
 <code>ferrobase-plugin-api</code> crate cannot depend on core/api without a
-cycle, so it keeps only the hook kinds and dbx. That facade is not a new ABI
-version. See
+cycle, so it keeps only the hook kinds and dbx.</p>
+<p>That facade is not a new ABI version. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0003-record-service-and-proxy.md">RFC 0003</a>.</p>
 <h2 id="pieces">The extension pieces</h2>
-<p>Four pieces cover most extensions. They compose: a plugin can install its
+<p>Four pieces cover most extensions, and they compose: a plugin can install its
 hooks, register migrations and contribute HTTP routes. Routes have the same
 declarative form as hooks — <code>#[route]</code> on a single handler function
-and <code>#[controller]</code> on an <code>impl</code> to group methods under
-one prefix, both producing a <code>RouteEntry</code> that installs through the
-same <code>Selector</code>. <code>InstallCtx</code> installs hooks and routes
-together in one pass; see
+and <code>#[controller]</code> on an <code>impl</code> to group methods under one
+prefix, both producing a <code>RouteEntry</code> that installs through the same
+<code>Selector</code>.</p>
+<p><code>InstallCtx</code> installs hooks and routes together in one pass; see
 <a href="/ferrobase/docs/rust-routing/">Routing</a> for the syntax and
 assembly.</p>
 <div class="table-wrap"><table><thead><tr><th>Piece</th><th>What it does</th></tr></thead><tbody>
@@ -208,10 +234,10 @@ assembly.</p>
 </tbody></table></div>
 <h2 id="app-api">App API at a glance</h2>
 <div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Use</th></tr></thead><tbody><tr><td><code>app.config()</code></td><td><code>&amp;Config</code></td><td>Listeners, data/public dirs, dev mode, encryption</td></tr><tr><td><code>app.db()</code></td><td><code>&amp;Database</code></td><td>Read/write pools and transactions</td></tr><tr><td><code>app.collections()</code></td><td><code>Arc&lt;Vec&lt;Collection&gt;&gt;</code></td><td>Cached schema snapshot</td></tr><tr><td><code>app.collection(name_or_id)</code></td><td><code>Option&lt;Arc&lt;Collection&gt;&gt;</code></td><td>Lookup one collection</td></tr><tr><td><code>app.settings()</code></td><td><code>SharedSettings</code></td><td>Atomic settings snapshot</td></tr><tr><td><code>app.storage()</code></td><td><code>Result&lt;Arc&lt;Storage&gt;&gt;</code></td><td>Local or S3 file storage</td></tr><tr><td><code>app.mailer()</code></td><td><code>Arc&lt;dyn Mailer&gt;</code></td><td>SMTP or sendmail mailer</td></tr><tr><td><code>app.cron()</code></td><td><code>&amp;Scheduler</code></td><td>Register and run cron jobs</td></tr><tr><td><code>app.realtime_broker()</code></td><td><code>Arc&lt;Broker&gt;</code></td><td>SSE clients and subscriptions</td></tr><tr><td><code>app.backups()</code></td><td><code>&amp;BackupManager</code></td><td>Create, list and restore archives</td></tr><tr><td><code>app.hooks()</code> / <code>hooks_mut()</code></td><td><code>&amp;AppHooks</code></td><td>Low-level: bind and trigger typed hook lists</td></tr></tbody></table></div>
-<p>The API is capability-grouped: one accessor per subsystem rather than a
-flat method list. Collections and settings are replaced atomically on reload, so
-a handler can hold an <code>Arc</code> without locking the request path.
-<code>db()</code> panics before bootstrap; use <code>try_db()</code> earlier.</p>
+<p>The API is capability-grouped: one accessor per subsystem rather than a flat
+method list. Collections and settings are replaced atomically on reload, so a
+handler can hold an <code>Arc</code> without locking the request path.</p>
+<p><code>db()</code> panics before bootstrap; use <code>try_db()</code> earlier.</p>
 <h2 id="limits">Extension limits</h2>
 <ul>
   <li>Extensions are compiled Rust only: the server has no scripting runtime,
@@ -235,14 +261,14 @@ a handler can hold an <code>Arc</code> without locking the request path.
       list/update request), backups, the full collection lifecycle and request
       families, model, record (pipeline, validate/execute/enrich/query),
       request-level record, the twelve auth hooks, the five record mailer flows,
-      batch request, mailer, file and realtime.
-      Record hooks fire from the shared pipeline for both HTTP and
+      batch request, mailer, file and realtime.</li>
+  <li>Record hooks fire from the shared pipeline for both HTTP and
       <code>RecordService</code>, and the mailer/file/realtime/auto-backup hooks
       are wired. The five request-level <code>OnRecord*Request</code> hooks fire
-      at the start of the HTTP REST handlers; model hooks cover
-      records, collection writes, <code>_logs</code> request-activity rows and
-      arbitrary tables through <code>App::write_other_model</code>.
-      Use <code>ferrobase_api::plugin_api</code> for
+      at the start of the HTTP REST handlers; model hooks cover records,
+      collection writes, <code>_logs</code> request-activity rows and arbitrary
+      tables through <code>App::write_other_model</code>. Use
+      <code>ferrobase_api::plugin_api</code> for
       <code>Record</code>/<code>RecordService</code>/<code>RecordAppExt</code>;
       the frozen <code>ferrobase-plugin-api</code> crate keeps only the hook
       kinds and dbx (no new ABI version).</li>
@@ -250,7 +276,7 @@ a handler can hold an <code>Arc</code> without locking the request path.
       stub, but it stays inert until registered in the CLI and rebuilt;
       <code>migrate down</code> can only revert migrations the binary knows.</li>
   <li>No plugin isolation or unload step; a panicking plugin aborts the process
-      (the release profile uses <code>panic = "abort"</code>).</li>
+      (the release profile uses <code>panic = &quot;abort&quot;</code>).</li>
 </ul>
 <h2 id="build">Build and compile</h2>
 <p>Keep the extension in its own crate and depend on the core:</p>
