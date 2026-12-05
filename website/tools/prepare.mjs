@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { headings } from '../src/lib/toc.js';
+
 const root = path.resolve(import.meta.dirname, '..');
 const pages = JSON.parse(fs.readFileSync(path.join(root, 'src/lib/content/pages.json'), 'utf8'));
 const siteUrl = 'https://a876691666.github.io/ferrobase';
@@ -15,24 +17,13 @@ const sitemap =
   '\n</urlset>\n';
 fs.writeFileSync(path.join(root, 'static/sitemap.xml'), sitemap);
 
-function strip(html) {
-  return html
-    .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
+// The search index and the "On this page" map are the same heading extraction in
+// a different shape: `{ t, a }` is the historical FERROBASE_DOCS field names.
+// Sharing headings() means a section the TOC lists is a section search can jump
+// to, and a label reads the same in both places.
 const index = pages.map((p) => {
   const html = fs.readFileSync(path.join(root, 'src/lib/content', `${p.name}.html`), 'utf8');
-  const sections = [];
-  for (const m of html.matchAll(/<h([23]) id="([^"]+)"[^>]*>([\s\S]*?)<\/h\1>/g)) {
-    sections.push({ t: strip(m[3]), a: m[2] });
-  }
+  const sections = headings(html).map(({ label, id }) => ({ t: label, a: id }));
   return { t: p.title, u: p.slug ? `docs/${p.slug}/` : 'docs/', s: sections };
 });
 

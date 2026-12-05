@@ -18,12 +18,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { hasTitle, headings } from '../../website/src/lib/toc.js';
+
 const ROOT = process.cwd();
 const CONTENT = path.join(ROOT, 'website/src/lib/content');
 const FIRST_SCREEN_WORDS = 120;
 const PARAGRAPH_WORDS = 100;
 const MAX_ALERTS = 2;
 const QUICK_LINK_ENTRIES = 2;
+// `--ids` inventories the whole outline, not only the TOC's levels 2-3.
+const ALL_LEVELS = [1, 2, 3, 4, 5, 6];
 
 const argv = process.argv.slice(2);
 const idsMode = argv.includes('--ids');
@@ -59,7 +63,7 @@ const note = (file, message) => problems.push(`${file}: ${message}`);
 if (idsMode) {
   for (const file of files) {
     const body = fs.readFileSync(path.join(CONTENT, file), 'utf8');
-    const ids = [...body.matchAll(/<h([1-6])\b[^>]*\bid="([^"]+)"/g)].map((m) => `${m[1]}:${m[2]}`);
+    const ids = headings(body, ALL_LEVELS).map((h) => `${h.level}:${h.id}`);
     console.log(`${file}\t${ids.length}\t${ids.join(' ')}`);
   }
   process.exit(process.exitCode ?? 0);
@@ -68,6 +72,11 @@ if (idsMode) {
 for (const file of files) {
   const body = fs.readFileSync(path.join(CONTENT, file), 'utf8');
 
+  // Every element id, not just heading ids: `<p id="planned">`, `<div
+  // class="table-wrap" id="implemented">` and the landing page's `<section id>`
+  // are anchors too. headings() cannot serve this sweep — it drops repeats by
+  // contract (the TOC keys on id), so a duplicate check fed from it could never
+  // fire. This scan is an id inventory, not another heading extractor.
   const ids = [...body.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
   const duplicates = [...new Set(ids.filter((id, index) => ids.indexOf(id) !== index))];
   if (duplicates.length) note(file, `duplicate id ${duplicates.join(', ')}`);
@@ -77,7 +86,7 @@ for (const file of files) {
     if (!idSet.has(match[1])) note(file, `dangling anchor #${match[1]}`);
   }
 
-  if (!/<h1\b/.test(body)) note(file, 'no <h1>');
+  if (!hasTitle(body)) note(file, 'no <h1>');
 
   const pre = body.indexOf('<pre>');
   const firstScreen = words(strip(pre > 0 ? body.slice(0, pre) : body));

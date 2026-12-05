@@ -590,77 +590,10 @@ verification, password reset, email change and impersonation — now live on
 <a href="/ferrobase/docs/api-records-auth/">API Records — auth endpoints</a>;
 the SDK walkthrough for those helpers moved with them.</p>
 
-<h2 id="batch">Batch</h2>
-<p><code>POST /api/batch</code> runs several record operations in one database
-transaction. It is disabled by default: with <code>batch.enabled</code> false
-(or <code>maxRequests</code> zero) the endpoint answers
-<code>403 Batch requests are not allowed.</code> The defaults when enabled are
-<code>maxRequests</code> 50, a 3-second processing timeout and a 128 MiB body
-limit.</p>
-<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/batch&quot; \
-  -H &quot;Authorization: $TOKEN&quot; \
-  -H &quot;Content-Type: application/json&quot; \
-  -d &#x27;{
-    &quot;requests&quot;: [
-      { &quot;method&quot;: &quot;POST&quot;,  &quot;url&quot;: &quot;/api/collections/posts/records&quot;, &quot;body&quot;: { &quot;title&quot;: &quot;A&quot; } },
-      { &quot;method&quot;: &quot;PATCH&quot;, &quot;url&quot;: &quot;/api/collections/posts/records/7k3m9q1tz0abcd&quot;, &quot;body&quot;: { &quot;title&quot;: &quot;B&quot; } },
-      { &quot;method&quot;: &quot;DELETE&quot;, &quot;url&quot;: &quot;/api/collections/posts/records/000000000000001&quot; }
-    ]
-  }&#x27;</code></pre>
-<p>On success the status is <code>200</code> and the body is a JSON <em>array</em>
-with one <code>{&quot;status&quot;: &lt;code&gt;, &quot;body&quot;: &lt;json&gt;}</code>
-object per request, in submission order. A <code>204</code> item carries
-<code>&quot;body&quot;: null</code>:</p>
-<pre><code>[
-  { &quot;status&quot;: 200, &quot;body&quot;: { &quot;id&quot;: &quot;...&quot;, &quot;title&quot;: &quot;A&quot;, ... } },
-  { &quot;status&quot;: 200, &quot;body&quot;: { &quot;id&quot;: &quot;...&quot;, &quot;title&quot;: &quot;B&quot;, ... } },
-  { &quot;status&quot;: 204, &quot;body&quot;: null }
-]</code></pre>
-<p>The whole batch is all-or-nothing. The first failing item rolls back every
-earlier change and the response becomes a single <code>400</code> envelope with
-the failing item nested under its index:</p>
-<pre><code>{
-  &quot;status&quot;: 400,
-  &quot;message&quot;: &quot;Batch transaction failed.&quot;,
-  &quot;data&quot;: {
-    &quot;requests&quot;: {
-      &quot;0&quot;: {
-        &quot;code&quot;: &quot;batch_request_failed&quot;,
-        &quot;message&quot;: &quot;Batch request failed.&quot;,
-        &quot;response&quot;: {
-          &quot;status&quot;: 400,
-          &quot;message&quot;: &quot;Failed to create record.&quot;,
-          &quot;data&quot;: { &quot;name&quot;: { &quot;code&quot;: &quot;validation_required&quot;, &quot;message&quot;: &quot;Cannot be blank.&quot; } }
-        }
-      }
-    }
-  }
-}</code></pre>
-<p>Only record actions are accepted:</p>
-<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Action</th></tr></thead><tbody><tr><td><code>POST</code></td><td><code>.../records</code></td><td>Create one record</td></tr><tr><td><code>PATCH</code></td><td><code>.../records/{id}</code></td><td>Update one record</td></tr><tr><td><code>DELETE</code></td><td><code>.../records/{id}</code></td><td>Delete one record</td></tr><tr><td><code>PUT</code></td><td><code>.../records</code></td><td>Upsert: create when the body carries no <code>id</code>, update when it does</td></tr></tbody></table></div>
-<p>Anything else is reported under that item's index as
-<code>400 Something went wrong while processing your request.</code></p>
-<p>Each item may carry its own <code>url</code> query string
-(<code>?expand=author</code> works) and its own <code>headers</code>, but the
-auth state is the outer request's: a per-item <code>Authorization</code> header
-is ignored, and every item's rules run against the same caller, with
-<code>@request.context = &quot;batch&quot;</code>.</p>
-<p>For uploads, send the batch as <code>multipart/form-data</code>: the
-<code>requests</code> array travels as a JSON string in <code>@jsonPayload</code>
-and files use <code>requests.0.cover</code> or <code>requests[0].cover</code>
-keys. A body that is neither JSON nor multipart answers
-<code>400 Failed to read the submitted batch data.</code>; more items than
-<code>maxRequests</code> answers <code>400 Invalid batch request data.</code>
-with a <code>requests: validation_length_too_long</code> entry.</p>
-<p>Realtime events
-for a batch are emitted only after the transaction commits, so a rolled-back
-batch broadcasts nothing.</p>
-<p>In the SDK:</p>
-<pre><code>const batch = pb.createBatch();
-batch.collection(&quot;posts&quot;).create({ title: &quot;A&quot; });
-batch.collection(&quot;posts&quot;).update(&quot;RECORD_ID&quot;, { title: &quot;B&quot; });
-batch.collection(&quot;posts&quot;).delete(&quot;RECORD_ID&quot;);
-const results = await batch.send(); // [{ status, body }, ...]</code></pre>
+<p>Batch writes are on
+<a href="/ferrobase/docs/api-records-batch/">API Records — batch</a>: the
+<code>POST /api/batch</code> request shape, its per-item result envelope, the
+all-or-nothing rollback and the multipart upload form.</p>
 
 <h2 id="realtime">Realtime interaction</h2>
 <p>Every successful record change is published to realtime subscribers as
@@ -721,8 +654,10 @@ limiter is separate and always active; it is described on
 <div class="table-wrap"><table><thead><tr><th>Bound</th><th>Value</th></tr></thead><tbody><tr><td>Record ids</td><td>15 characters from <code>[a-z0-9]</code> by default; a client-supplied id is served by the same route</td></tr><tr><td><code>page</code> / <code>perPage</code></td><td>Defaults 1 / 30; <code>perPage</code> is clamped to 1000</td></tr><tr><td><code>expand</code> depth</td><td>6 levels; deeper segments are ignored rather than rejected</td></tr><tr><td>Record write body</td><td>32 MiB plus the collection's file, JSON and editor maxima; beyond that <code>413 Request entity too large.</code></td></tr><tr><td>File field</td><td><code>maxSize</code> default 5 MiB, <code>maxSelect</code> default 1</td></tr><tr><td>Auth token lifetime</td><td>5 days by default, overridden by <code>authToken.duration</code></td></tr><tr><td>File token lifetime</td><td>180 seconds by default, one per signed-in record</td></tr><tr><td>Batch</td><td><code>maxRequests</code> 50, 3-second processing timeout, 128 MiB body; disabled by default</td></tr><tr><td>OTP</td><td>Ten most recent codes per record; five attempts per 180 seconds per record and client IP</td></tr><tr><td>Verification and reset resend</td><td>Two-minute per-record window; a repeat answers <code>204</code> and sends nothing</td></tr><tr><td>Rate limiting</td><td>Off in the default settings; the OTP attempt limiter is separate and always active</td></tr></tbody></table></div>
 
 <h2 id="scope">Scope and related pages</h2>
-<p>This page covers record CRUD, batch, the file fields and the shared error
-envelope; the auth-record endpoints are on
+<p>This page covers record CRUD, the file fields, realtime interaction and the
+shared error envelope; batch requests are on
+<a href="/ferrobase/docs/api-records-batch/">API Records — batch</a>, and the
+auth-record endpoints are on
 <a href="/ferrobase/docs/api-records-auth/">API Records — auth endpoints</a>. The MFA
 handshake beyond the <code>401 {&quot;mfaId&quot;}</code> answer is not described
 here: there are no separate MFA endpoints, and the second factor is a second
@@ -730,6 +665,8 @@ call to a <em>different</em> enabled method carrying the same
 <code>mfaId</code>. The dashboard's own <code>/_/</code> routes are not part of
 the API reference.</p>
 <ul>
+  <li><a href="/ferrobase/docs/api-records-batch/">API Records — batch</a> &mdash;
+      many writes in one transaction, and how a rollback is reported.</li>
   <li><a href="/ferrobase/docs/api-realtime/">API Realtime</a> &mdash; the SSE
       transport, <code>PB_CONNECT</code> handshake and subscription
       messages.</li>

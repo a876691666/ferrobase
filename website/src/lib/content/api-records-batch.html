@@ -1,0 +1,92 @@
+<h1>API Records — batch</h1>
+<p class="lede">One HTTP request that carries many record operations from
+different collections and applies them in a single database transaction — all of
+them, or none.</p>
+<p>Reach for it when several record writes belong together and a partially
+applied batch would leave the data inconsistent.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#batch">Batch requests</a> &mdash; one transaction, per-item
+      results and rollback on the first failure.</li>
+  <li><a href="#batch-related">Related pages</a> &mdash; where record CRUD,
+      uploads and the shared error envelope live.</li>
+</ul>
+
+<h2 id="batch">Batch</h2>
+<p><code>POST /api/batch</code> runs several record operations in one database
+transaction. It is disabled by default: with <code>batch.enabled</code> false
+(or <code>maxRequests</code> zero) the endpoint answers
+<code>403 Batch requests are not allowed.</code> The defaults when enabled are
+<code>maxRequests</code> 50, a 3-second processing timeout and a 128 MiB body
+limit.</p>
+<pre><code>curl -s -X POST &quot;http://127.0.0.1:8090/api/batch&quot; \
+  -H &quot;Authorization: $TOKEN&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{
+    &quot;requests&quot;: [
+      { &quot;method&quot;: &quot;POST&quot;,  &quot;url&quot;: &quot;/api/collections/posts/records&quot;, &quot;body&quot;: { &quot;title&quot;: &quot;A&quot; } },
+      { &quot;method&quot;: &quot;PATCH&quot;, &quot;url&quot;: &quot;/api/collections/posts/records/7k3m9q1tz0abcd&quot;, &quot;body&quot;: { &quot;title&quot;: &quot;B&quot; } },
+      { &quot;method&quot;: &quot;DELETE&quot;, &quot;url&quot;: &quot;/api/collections/posts/records/000000000000001&quot; }
+    ]
+  }&#x27;</code></pre>
+<p>On success the status is <code>200</code> and the body is a JSON <em>array</em>
+with one <code>{&quot;status&quot;: &lt;code&gt;, &quot;body&quot;: &lt;json&gt;}</code>
+object per request, in submission order. A <code>204</code> item carries
+<code>&quot;body&quot;: null</code>:</p>
+<pre><code>[
+  { &quot;status&quot;: 200, &quot;body&quot;: { &quot;id&quot;: &quot;...&quot;, &quot;title&quot;: &quot;A&quot;, ... } },
+  { &quot;status&quot;: 200, &quot;body&quot;: { &quot;id&quot;: &quot;...&quot;, &quot;title&quot;: &quot;B&quot;, ... } },
+  { &quot;status&quot;: 204, &quot;body&quot;: null }
+]</code></pre>
+<p>The whole batch is all-or-nothing. The first failing item rolls back every
+earlier change and the response becomes a single <code>400</code> envelope with
+the failing item nested under its index:</p>
+<pre><code>{
+  &quot;status&quot;: 400,
+  &quot;message&quot;: &quot;Batch transaction failed.&quot;,
+  &quot;data&quot;: {
+    &quot;requests&quot;: {
+      &quot;0&quot;: {
+        &quot;code&quot;: &quot;batch_request_failed&quot;,
+        &quot;message&quot;: &quot;Batch request failed.&quot;,
+        &quot;response&quot;: {
+          &quot;status&quot;: 400,
+          &quot;message&quot;: &quot;Failed to create record.&quot;,
+          &quot;data&quot;: { &quot;name&quot;: { &quot;code&quot;: &quot;validation_required&quot;, &quot;message&quot;: &quot;Cannot be blank.&quot; } }
+        }
+      }
+    }
+  }
+}</code></pre>
+<p>Only record actions are accepted:</p>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Action</th></tr></thead><tbody><tr><td><code>POST</code></td><td><code>.../records</code></td><td>Create one record</td></tr><tr><td><code>PATCH</code></td><td><code>.../records/{id}</code></td><td>Update one record</td></tr><tr><td><code>DELETE</code></td><td><code>.../records/{id}</code></td><td>Delete one record</td></tr><tr><td><code>PUT</code></td><td><code>.../records</code></td><td>Upsert: create when the body carries no <code>id</code>, update when it does</td></tr></tbody></table></div>
+<p>Anything else is reported under that item's index as
+<code>400 Something went wrong while processing your request.</code></p>
+<p>Each item may carry its own <code>url</code> query string
+(<code>?expand=author</code> works) and its own <code>headers</code>, but the
+auth state is the outer request's: a per-item <code>Authorization</code> header
+is ignored, and every item's rules run against the same caller, with
+<code>@request.context = &quot;batch&quot;</code>.</p>
+<p>For uploads, send the batch as <code>multipart/form-data</code>: the
+<code>requests</code> array travels as a JSON string in <code>@jsonPayload</code>
+and files use <code>requests.0.cover</code> or <code>requests[0].cover</code>
+keys. A body that is neither JSON nor multipart answers
+<code>400 Failed to read the submitted batch data.</code>; more items than
+<code>maxRequests</code> answers <code>400 Invalid batch request data.</code>
+with a <code>requests: validation_length_too_long</code> entry.</p>
+<p>Realtime events
+for a batch are emitted only after the transaction commits, so a rolled-back
+batch broadcasts nothing.</p>
+<p>In the SDK:</p>
+<pre><code>const batch = pb.createBatch();
+batch.collection(&quot;posts&quot;).create({ title: &quot;A&quot; });
+batch.collection(&quot;posts&quot;).update(&quot;RECORD_ID&quot;, { title: &quot;B&quot; });
+batch.collection(&quot;posts&quot;).delete(&quot;RECORD_ID&quot;);
+const results = await batch.send(); // [{ status, body }, ...]</code></pre>
+
+<h2 id="batch-related">Related pages</h2>
+<p>Record CRUD, realtime interaction and the shared error envelope are on
+<a href="/ferrobase/docs/api-records/">API Records</a>; uploads and downloads
+are on <a href="/ferrobase/docs/api-files/">API Files</a>, and the rules a batch
+item is evaluated under are on
+<a href="/ferrobase/docs/api-rules-and-filters/">API rules and filters</a>.</p>

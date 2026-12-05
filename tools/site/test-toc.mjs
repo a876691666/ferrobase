@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Read-only tests for the docs "On this page" derivation (website/src/lib/toc.js).
+// Read-only tests for the single heading extractor (website/src/lib/toc.js):
+// the docs "On this page" map, the linter's `--ids` inventory and the search
+// index all derive from it, so its behaviour is pinned here.
 //
 // Why this exists: the TOC used to render above the page's own <h1>, and its
 // logic lived inside a .svelte component, so the only way to check it was
@@ -70,7 +72,7 @@ test('inner tags are stripped and the entities the component decoded are decoded
     {
       level: 3,
       id: 'b',
-      label: 'Ranges \u2013 dash \u2014 em "quoted" \'single\' <tag>  end'
+      label: 'Ranges \u2013 dash \u2014 em "quoted" \'single\' <tag> end'
     }
   ]);
 });
@@ -100,7 +102,115 @@ test('empty or non-string input yields no headings', () => {
   assert.deepEqual(headings(null), []);
 });
 
+test('attribute order does not matter: `<h2 class="x" id="y">` is found', () => {
+  // The case prepare.mjs's `/<h([23]) id="/` required id to be the first
+  // attribute and therefore missed: the search index silently lost the section,
+  // with no error and no failing build.
+  const html = [
+    '<h2 class="x" id="after-class">After class</h2>',
+    '<h3 data-level="3" class="z" id="after-two">After two attributes</h3>',
+    '<h2 id="first" class="x">Id first still works</h2>'
+  ].join('\n');
+  assert.deepEqual(headings(html), [
+    { level: 2, id: 'after-class', label: 'After class' },
+    { level: 3, id: 'after-two', label: 'After two attributes' },
+    { level: 2, id: 'first', label: 'Id first still works' }
+  ]);
+});
+
+test('both apostrophe spellings decode to the same quote', () => {
+  const html = '<h2 id="a">&#39;decimal&#39; and &#x27;hex&#x27;</h2>';
+  assert.deepEqual(headings(html), [
+    { level: 2, id: 'a', label: "'decimal' and 'hex'" }
+  ]);
+});
+
+test('the entities the pages use still decode through the one table', () => {
+  const html = [
+    '<h2 id="a">&amp; &lt; &gt; &quot;q&quot; &ndash; &mdash; &nbsp;x</h2>',
+    '<h3 id="b">&hellip; &rarr; &harr; &le; &ge; &times;</h3>'
+  ].join('\n');
+  assert.deepEqual(headings(html), [
+    { level: 2, id: 'a', label: '& < > "q" \u2013 \u2014 x' },
+    { level: 3, id: 'b', label: '\u2026 \u2192 \u2194 \u2264 \u2265 \u00d7' }
+  ]);
+});
+
+test('level filter: default [2,3]; all six levels include h1 and h4; [2] excludes h3', () => {
+  const outline = [
+    '<h1 id="one">One</h1>',
+    '<h2 id="two">Two</h2>',
+    '<h3 id="three">Three</h3>',
+    '<h4 id="four">Four</h4>',
+    '<h5 id="five">Five</h5>',
+    '<h6 id="six">Six</h6>'
+  ].join('');
+  assert.deepEqual(headings(outline).map((h) => h.level), [2, 3], 'default is the TOC levels');
+  assert.deepEqual(headings(outline, [2, 3]).map((h) => h.level), [2, 3]);
+  const all = headings(outline, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(all.map((h) => h.level), [1, 2, 3, 4, 5, 6], 'all six levels, in order');
+  assert.ok(all.some((h) => h.id === 'one'), 'h1 is included when asked for');
+  assert.ok(all.some((h) => h.id === 'four'), 'h4 is included when asked for');
+  assert.deepEqual(headings(outline, [2]).map((h) => h.id), ['two'], '[2] excludes h3');
+  assert.deepEqual(headings(outline, [4]).map((h) => h.id), ['four']);
+  assert.deepEqual(headings(outline, []), [], 'an empty filter lists nothing');
+});
+
+test('a heading without an id is skipped at every level', () => {
+  const html = [
+    '<h1>No id one</h1>',
+    '<h2 class="x">No id two</h2>',
+    '<h3 id="kept">Kept</h3>',
+    '<h4>No id four</h4>',
+    '<h5>No id five</h5>',
+    '<h6>No id six</h6>'
+  ].join('');
+  assert.deepEqual(headings(html, [1, 2, 3, 4, 5, 6]), [
+    { level: 3, id: 'kept', label: 'Kept' }
+  ]);
+  for (const level of [1, 2, 3, 4, 5, 6]) {
+    for (const item of headings(html, [level])) {
+      assert.ok(item.id && item.label, `level ${level}: only id-bearing headings survive`);
+    }
+  }
+  // An attribute that merely looks like an id position must not match.
+  assert.deepEqual(headings('<h2 class="x">x</h2>', [1, 2, 3, 4, 5, 6]), []);
+});
+
+test('the heading extractor exists once: the other consumers import it', () => {
+  // The consolidation is the point of this test file: a second extractor is how
+  // prepare.mjs drifted (id-first assumption) and how lint-content.mjs drifted
+  // (no label, no entity decode). Assert the copies stay deleted.
+  for (const file of ['tools/site/lint-content.mjs', 'website/tools/prepare.mjs']) {
+    const source = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    assert.ok(!/<h\(/.test(source), `${file} must not carry its own heading regex`);
+    assert.ok(!/matchAll\(\s*\/\s*<h/.test(source), `${file} must iterate via headings()`);
+    assert.match(source, /from ['"][^'"]*toc\.js['"]/, `${file} must import the shared extractor`);
+  }
+  // prepare.mjs also used to own an entity table (and decoded `&#39;` only).
+  const prepare = fs.readFileSync(path.join(ROOT, 'website/tools/prepare.mjs'), 'utf8');
+  assert.ok(!/replace\(\s*\/&/.test(prepare), 'prepare.mjs must not decode entities itself');
+});
+
 // --- splitArticle() ---------------------------------------------------------
+
+test('headings: attribute order, quote style, tag case and a data-id decoy', () => {
+  const html = [
+    '<h2 class="x" id="after-class">A</h2>',
+    "<h2 id='single'>B</h2>",
+    '<H2 ID="upper">C</H2>',
+    '<h2 data-id="trap">D</h2>',
+    '<h2 id="real">E</h2>'
+  ].join('\n');
+  const found = headings(html).map((h) => h.id);
+  assert.deepEqual(found, ['after-class', 'single', 'upper', 'real']);
+  assert.ok(!found.includes('trap'), 'data-id is not an id');
+});
+
+test('headings: a label wrapped across source lines collapses to one line', () => {
+  const html = '<h2 id="wraped">Token\n  lifetimes and\n  templates</h2>';
+  assert.equal(headings(html)[0].label, 'Token lifetimes and templates');
+});
 
 test('splitArticle: one h1 — head holds the title and its opening paragraph', () => {
   const body = '<h1 id="title">Title</h1>\n<p>Body.</p>\n<h2 id="s">Section</h2>';

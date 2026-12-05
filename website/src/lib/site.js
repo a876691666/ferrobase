@@ -22,6 +22,7 @@ export const faqItem = ['faq', 'FAQ'];
 export const apiItems = [
   ['api-records', 'API Records'],
   ['api-records-auth', 'API Records auth'],
+  ['api-records-batch', 'API Records batch'],
   ['api-realtime', 'API Realtime'],
   ['api-files', 'API Files'],
   ['api-collections', 'API Collections'],

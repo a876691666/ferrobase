@@ -84,6 +84,13 @@
     "name": "api-records-auth"
   },
   {
+    "slug": "api-records-batch",
+    "title": "API Records — batch",
+    "description": "The batch endpoint: many record operations in one atomic request, its request shape, error mapping and limits in Ferrobase.",
+    "breadcrumb": "Web APIs reference - API Records batch",
+    "name": "api-records-batch"
+  },
+  {
     "slug": "api-realtime",
     "title": "API Realtime",
     "description": "SSE realtime endpoint, PB_CONNECT handshake, subscriptions and topics in Ferrobase.",
