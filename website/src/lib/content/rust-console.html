@@ -1,33 +1,47 @@
 <h1>Rust Console commands</h1>
-<p class="lede">The <code>ferrobase</code> binary exposes a fixed CLI: the
-command tree is built with <code>clap</code> at compile time and dispatched to
-handlers in <code>crates/ferrobase-cli/src/main.rs</code>. A plugin cannot add a
-subcommand.</p>
+<p class="lede">The <code>ferrobase</code> binary exposes a fixed CLI: the command
+tree is built with <code>clap</code> at compile time and dispatched to handlers in
+<code>crates/ferrobase-cli/src/main.rs</code>. A plugin cannot add a subcommand.</p>
+<p>Use it to run a server, manage superusers and migrations, or repair an
+instance without opening the dashboard.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#commands">Command reference</a> &mdash; every command in one table.</li>
+  <li><a href="#startup">What <code>serve</code> does</a> &mdash; the four startup steps.</li>
+</ul>
+<pre><code>./ferrobase serve --http 127.0.0.1:8090 --dir pb_data
 
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>No command registry.</strong> There is no <code>App::root_cmd</code> and no console hook in ABI v3. The command set below is the whole interface: a plugin can expose a Rust function, but the shipped binary has no subcommand that calls it. Extend the CLI by forking it, not by registering a command at runtime.</p></div></div>
-
+# In another shell:
+curl -s http://127.0.0.1:8090/api/health
+# {&quot;message&quot;:&quot;API is healthy.&quot;,&quot;code&quot;:200,&quot;data&quot;:{}}</code></pre>
 <h2 id="commands">Commands</h2>
-<div class="table-wrap"><table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>
-<tr><td><code>ferrobase serve</code></td><td>Opens the data directory, bootstraps the app, applies the compiled migrations, registers plugins and starts the HTTP listener. Flags include <code>--http</code>, <code>--https</code>, <code>--dir</code>, <code>--publicDir</code>, <code>--migrationsDir</code>, <code>--encryptionEnv</code>, <code>--automigrate</code> and <code>--dev</code>.</td></tr>
-<tr><td><code>ferrobase superuser upsert|create|update|delete</code></td><td>Manage superuser accounts without the dashboard. Passwords follow the 8&ndash;71 character rule, and the last superuser cannot be deleted.</td></tr>
-<tr><td><code>ferrobase migrate up|down|create|history</code></td><td>Apply, revert, scaffold or list the compiled migrations recorded in <code>_migrations</code>. <code>create</code> writes a stub that stays inert until it is registered in the CLI and the binary is rebuilt.</td></tr>
-<tr><td><code>ferrobase update</code></td><td>An explicit stub: it refuses and explains that a new release is installed by replacing the binary.</td></tr>
+<p>Four commands cover the whole interface. Each row names the command, what it
+does and where the task is documented.</p>
+<div class="table-wrap"><table><thead><tr><th>Command</th><th>What it does</th><th>Reference</th></tr></thead><tbody>
+<tr><td><code>ferrobase serve</code></td><td>Opens the data directory, bootstraps the app, applies the compiled migrations, registers plugins and starts the HTTP listener.</td><td><a href="/ferrobase/docs/how-to-use/#serve">Run a server</a></td></tr>
+<tr><td><code>ferrobase superuser upsert|create|update|delete</code></td><td>Manages superuser accounts without the dashboard, under the 8&ndash;71 character password rule; the last superuser cannot be deleted.</td><td><a href="/ferrobase/docs/how-to-use/#superuser">Superusers</a></td></tr>
+<tr><td><code>ferrobase migrate up|down|create|history</code></td><td>Applies, reverts, scaffolds or lists the compiled migrations recorded in <code>_migrations</code>; <code>create</code> writes a stub that stays inert until it is registered in the CLI and the binary is rebuilt.</td><td><a href="/ferrobase/docs/rust-migrations/#cli">Migrations</a></td></tr>
+<tr><td><code>ferrobase update</code></td><td>An explicit stub: it refuses and explains that a new release is installed by replacing the binary.</td><td><a href="/ferrobase/docs/going-to-production/#upgrades">Upgrades</a></td></tr>
 </tbody></table></div>
-<p>Run <code>ferrobase --help</code> or
-<code>ferrobase &lt;command&gt; --help</code> for the exact flags of your
-build.</p>
-
+<p><code>serve</code> takes <code>--http</code>, <code>--https</code>,
+<code>--dir</code>, <code>--publicDir</code>, <code>--migrationsDir</code>,
+<code>--encryptionEnv</code>, <code>--automigrate</code> and <code>--dev</code>.
+Run <code>ferrobase --help</code> or <code>ferrobase &lt;command&gt; --help</code>
+for the exact flags of your build.</p>
 <h2 id="startup">What <code>serve</code> does</h2>
+<p>The command parses flags, bootstraps the app and only then opens the listener,
+in this order:</p>
 <ol>
   <li>Parses the flags and resolves the data, public and migrations directories (relative defaults are anchored to the executable).</li>
   <li>Creates the data directory, opens SQLite in WAL mode and bootstraps the system collections, settings and <code>_migrations</code> history.</li>
   <li>Registers the compiled migrations in order, then the plugins from the build, and fires <code>on_bootstrap</code>.</li>
   <li>Starts the cron ticker and the HTTP/TLS listeners, and fires <code>on_serve</code> after bind and before accepting connections.</li>
 </ol>
-<p>The command dispatches to fixed handlers, so a plugin that needs custom
-startup work binds hooks rather than wrapping the CLI.</p>
-
+<p>Dispatch is fixed, so a plugin that needs custom startup work binds hooks
+rather than wrapping the CLI.</p>
 <h2 id="alternatives">Adding maintenance commands</h2>
+<p>There is no extension point for new commands, so pick the shape that fits the
+task:</p>
 <ul>
   <li><strong>Separate binary:</strong> build a small Rust binary that depends
   on the Ferrobase crates, opens the same data directory, and performs the
@@ -42,13 +56,16 @@ startup work binds hooks rather than wrapping the CLI.</p>
   <code>ferrobase-cli</code> and ship a custom binary. This is a source change,
   not a plugin API.</li>
 </ul>
-
+<h2 id="limits">Limits</h2>
+<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>No command registry.</strong> There is no <code>App::root_cmd</code> and no console hook in ABI v3. The command set in the table above is the whole interface: a plugin can expose a Rust function, but the shipped binary has no subcommand that calls it. Extend the CLI by forking it, not by registering a command at runtime.</p></div></div>
+<p>A plugin cannot add a subcommand at runtime, and <code>ferrobase update</code>
+never contacts a release channel.</p>
 <h2 id="planned">Design note: an optional registry</h2>
 <p>RFC 0004 records a design-only, two-phase registry: plugins would collect
 command descriptors, then the CLI would build, validate and dispatch the tree
 once. It would have to settle a stable descriptor, access to
 configuration/bootstrap, consistent exit codes and logging, duplicate/flag
-validation, and which commands may run while <code>serve</code> is active. It
-keeps the compile-time boundary: no dynamic plugin ABI and no command added
-after dispatch. This is not implemented. See
+validation, and which commands may run while <code>serve</code> is active.</p>
+<p>The design keeps the compile-time boundary: no dynamic plugin ABI and no
+command added after dispatch. It is not implemented. See
 <a href="https://github.com/a876691666/ferrobase/blob/master/docs/rfc/0004-extension-surfaces.md">RFC 0004 — extension surfaces</a>.</p>

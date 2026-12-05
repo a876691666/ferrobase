@@ -1,21 +1,41 @@
 <h1>Ferrobase documentation</h1>
-<p class="lede">A backend in a single Rust binary: embedded SQLite with realtime
+<p class="lede">Ferrobase is a backend in a single Rust binary: embedded SQLite with realtime
 subscriptions, managed auth, file storage, an admin dashboard and a REST-ish
 API, extended with compiled Rust plugins.</p>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Compatibility target: PocketBase v0.42.3.</strong> Ferrobase is an independent implementation and is not affiliated with or endorsed by PocketBase. The wire contract and the data format are summarised under <a href="#compatibility">Compatibility</a>.</p></div></div>
+<p>It suits Rust teams that want typed extensions compiled into the binary, and
+anyone who wants the PocketBase client contract without a database cluster or
+sidecar to operate.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="/ferrobase/docs/how-to-use/">Quickstart</a> &mdash; build, serve, first superuser.</li>
+  <li><a href="#overview">What Ferrobase is</a> &mdash; capabilities and shape of the binary.</li>
+</ul>
+<h2 id="quickstart">Three steps to a running server</h2>
+<ol>
+  <li>Build the binary.</li>
+  <li>Serve a data directory.</li>
+  <li>Create the first superuser.</li>
+</ol>
+<pre><code>cargo build --release -p ferrobase-cli
+
+./target/release/ferrobase serve --http 127.0.0.1:8090 --dir pb_data
+
+# In another shell:
+curl -s http://127.0.0.1:8090/api/health
+# {&quot;message&quot;:&quot;API is healthy.&quot;,&quot;code&quot;:200,&quot;data&quot;:{}}
+
+./target/release/ferrobase superuser upsert admin@example.com &#x27;change-me-please&#x27;</code></pre>
+<p>Passwords are 8&ndash;71 characters and the last superuser cannot be deleted.</p>
 <h2 id="overview">What is Ferrobase?</h2>
-<p>Ferrobase is a single-binary backend-as-a-service written in Rust. It embeds
-SQLite with realtime subscriptions, manages users and superusers, stores files
-locally or in S3, serves an admin dashboard, and exposes the REST-ish API that
-PocketBase clients already speak.</p>
-<p>One process owns one data directory. There is no external database, message
-broker or sidecar to install: the binary contains the HTTP server, the SQLite
-driver, the auth stack, the job runner and the dashboard build.</p>
+<p>One process owns one data directory. The binary contains the HTTP server, the
+SQLite driver, the auth stack, the job runner and the dashboard build, so there
+is no external database, message broker or sidecar to install.</p>
 <ul>
   <li><strong>Database:</strong> SQLite in WAL mode with declarative collections,
       field types, relations, indexes and per-rule access expressions.</li>
-  <li><strong>Auth:</strong> password, one-time passwords, OAuth2 with 32
-      providers, MFA, email verification, password reset and email change.</li>
+  <li><strong>Auth:</strong> users and superusers with password, one-time
+      passwords, OAuth2 with 32 providers, MFA, email verification, password
+      reset and email change.</li>
   <li><strong>Files:</strong> local or S3 storage, image thumbnails, protected
       file fields and per-file tokens.</li>
   <li><strong>Realtime:</strong> SSE subscriptions filtered per subscriber by
@@ -25,81 +45,91 @@ driver, the auth stack, the job runner and the dashboard build.</p>
   <li><strong>Extensions:</strong> typed hooks, HTTP routes, migrations and
       jobs written in Rust and compiled into the binary.</li>
 </ul>
-<h2 id="architecture">Architecture</h2>
-<p>One process owns one data directory. The CLI parses flags, opens the
-databases and starts the HTTP layer; there is no external database, broker or
-sidecar to install.</p>
-<div class="table-wrap"><table><thead><tr><th>Layer</th><th>Responsibility</th></tr></thead><tbody><tr><td><code>ferrobase-cli</code> / <code>ferrobase-api</code></td><td>Commands and listeners; axum routes and middleware: CORS, security headers, 32&nbsp;MiB body limit, rate limits, auth, superuser IP allowlist, request logs</td></tr><tr><td><code>ferrobase-core</code></td><td><code>App</code> lifecycle, settings snapshots, typed hooks, <code>Plugin</code> trait; db, schema, filter, auth, files, jobs and realtime crates support it</td></tr></tbody></table></div>
-<p>Requests pass through CORS, security headers, the body limit, rate limiting,
-token loading and the superuser IP allowlist before the handler. Bootstrap opens
-SQLite in WAL mode, materialises the system collections, records the built-in
-migrations as applied history, registers plugins and fires the bootstrap hook.
-One SQLite writer and a read pool serve the process; two processes must never
-share a data directory.</p>
-<h2 id="install">Installation</h2>
+<h2 id="install">Install</h2>
 <p>Build from source with Rust 1.89+ (edition 2024). SQLite is vendored and TLS
 uses rustls, so a C compiler is enough &mdash; there is no system OpenSSL, Go or
 Node dependency for the server.</p>
 <pre><code>cargo build --release -p ferrobase-cli
 ./target/release/ferrobase --version</code></pre>
 <p>Release archives for Linux and macOS (x86_64 or aarch64, with a SHA-256
-checksum) are produced by <code>tools/release/package.mjs</code> and attached
-to a GitHub release after publishing. You can also build the included
-multi-stage <code>Dockerfile</code>.</p>
+checksum) are produced by <code>tools/release/package.mjs</code> and attached to
+a GitHub release after publishing.</p>
+<p>You can also build the included multi-stage <code>Dockerfile</code>.</p>
 <h2 id="start">Start the server</h2>
-<pre><code>./target/release/ferrobase serve --http 127.0.0.1:8090 --dir pb_data
-
-curl -s http://127.0.0.1:8090/api/health
-# {&quot;message&quot;:&quot;API is healthy.&quot;,&quot;code&quot;:200,&quot;data&quot;:{}}</code></pre>
-<p>On first start Ferrobase creates the data directory, the bootstrap schema and
-an installer placeholder, but it does not emit an installer link. Create the
-first superuser from the CLI:</p>
-<pre><code>./ferrobase superuser upsert admin@example.com &#x27;change-me-please&#x27;</code></pre>
-<p>Passwords must be 8&ndash;71 characters, the last superuser cannot be
-deleted, and the placeholder disappears once a real account exists.</p>
-<p>Default paths are anchored to the executable, not the working directory:
-<code>--dir</code> is <code>&lt;exe dir&gt;/pb_data</code>,
-<code>--publicDir</code> is <code>&lt;exe dir&gt;/pb_public</code> and migrations
-default to <code>&lt;dataDir&gt;/../pb_migrations</code>.
-Routes: <code>/</code> serves <code>pb_public</code>, <code>/_/</code> the
-dashboard and <code>/api/</code> REST/SSE.</p>
-<h2 id="data">Data directory</h2>
-<div class="table-wrap"><table><thead><tr><th>Path</th><th>Contents</th></tr></thead><tbody><tr><td><code>data.db</code> / <code>auxiliary.db</code></td><td>SQLite database in WAL mode (schema, records, settings) and the log store</td></tr><tr><td><code>storage/</code></td><td>Uploaded files by collection and record</td></tr><tr><td><code>backups/</code></td><td>ZIP archives of the data directory (<code>data.db</code>, uploaded files and applied migrations)</td></tr><tr><td><code>.autocert_cache/</code></td><td>ACME and self-signed TLS material</td></tr></tbody></table></div>
-<p>Own the directory as the service user, keep it off any web root, and never
-copy <code>data.db</code> while the server runs.</p>
-<h2 id="compatibility">Compatibility</h2>
-<p>Ferrobase targets the PocketBase v0.42.3 wire contract: the same data
-directory layout, SQLite schema, REST/SSE endpoints, JSON envelopes, JWT and
-bcrypt formats, filter language and dashboard routes. The contract is verified
-against the reference implementation by a differential suite plus query and
-schema fuzzing; the evidence is recorded in
-<a href="https://github.com/a876691666/ferrobase/blob/master/docs/compat-matrix.md">docs/compat-matrix.md</a>.</p>
-<p>Extensions are ordinary Rust code compiled into the binary through the
-plugin and hook API; the server does not embed a scripting runtime, so
-collection and mail templates are rendered by the built-in template engine and
-schema changes are shipped as compiled migrations.</p>
+<p>The first start creates the data directory, the bootstrap schema and an
+installer placeholder, but it does not emit an installer link. The placeholder
+disappears once a real account exists.</p>
+<pre><code># Paths default next to the executable, not in the working directory.
+./ferrobase serve --http 0.0.0.0:8090 \
+  --dir /srv/ferrobase/pb_data \
+  --publicDir /srv/ferrobase/pb_public \
+  --migrationsDir /srv/ferrobase/pb_migrations</code></pre>
+<p>Relative defaults follow the same rule: <code>--dir</code> is
+<code>&lt;exe dir&gt;/pb_data</code>, <code>--publicDir</code> is
+<code>&lt;exe dir&gt;/pb_public</code> and migrations default to
+<code>&lt;dataDir&gt;/../pb_migrations</code>.</p>
+<h3 id="routes">Routes</h3>
+<p><code>/</code> serves <code>pb_public</code>, <code>/_/</code> the dashboard
+and <code>/api/</code> REST/SSE.</p>
 <h2 id="sdks">Client SDKs</h2>
 <p>Ferrobase serves the endpoints and envelopes the official PocketBase SDKs
 expect, so the upstream packages work unchanged; there is no Ferrobase-specific
 SDK to learn.</p>
 <h3 id="js-sdk">JavaScript</h3>
-<p>Install <code>pocketbase</code> with npm, import the default export and
-construct <code>new PocketBase(&#x27;http://127.0.0.1:8090&#x27;)</code>; collection,
-auth, realtime and file helpers then work against a Ferrobase server.</p>
+<pre><code>npm install pocketbase
+
+// app.js
+import PocketBase from &#x27;pocketbase&#x27;;
+
+const pb = new PocketBase(&#x27;http://127.0.0.1:8090&#x27;);
+const posts = await pb.collection(&#x27;posts&#x27;).getList(1, 50, { filter: &#x27;published = true&#x27; });</code></pre>
+<p>Collection, auth, realtime and file helpers then work against a Ferrobase
+server.</p>
 <h3 id="auto-cancellation">Auto cancellation</h3>
 <p>By default the SDK cancels a pending request when an identical one is issued
-(same method and URL), rejecting the previous promise with an abort error. This
-keeps rapid filter changes from racing. Disable it globally with
-<code>pb.autoCancellation(false)</code>, or pass <code>requestKey: null</code> per
-call.</p>
+(same method and URL), rejecting the previous promise with an abort error, which
+keeps rapid filter changes from racing.</p>
+<p>Disable it globally with <code>pb.autoCancellation(false)</code>, or pass
+<code>requestKey: null</code> per call.</p>
 <h3 id="dart-sdk">Dart</h3>
-<p><code>dart pub add pocketbase</code> &mdash; import
+<p>Run <code>dart pub add pocketbase</code>, import
 <code>package:pocketbase/pocketbase.dart</code> and construct
 <code>PocketBase(&#x27;http://127.0.0.1:8090&#x27;)</code>, including in Flutter.</p>
 <p>See <a href="/ferrobase/docs/how-to-use/#connect">Connect an SDK</a> for a runnable
 example.</p>
+<h2 id="data">Data directory</h2>
+<p>Everything persistent lives in the data directory.</p>
+<div class="table-wrap"><table><thead><tr><th>Path</th><th>Contents</th></tr></thead><tbody><tr><td><code>data.db</code> / <code>auxiliary.db</code></td><td>SQLite database in WAL mode (schema, records, settings) and the log store</td></tr><tr><td><code>storage/</code></td><td>Uploaded files by collection and record</td></tr><tr><td><code>backups/</code></td><td>ZIP archives of the data directory (<code>data.db</code>, uploaded files and applied migrations)</td></tr><tr><td><code>.autocert_cache/</code></td><td>ACME and self-signed TLS material</td></tr></tbody></table></div>
+<p>Own the directory as the service user, keep it off any web root, and never
+copy <code>data.db</code> while the server runs.</p>
+<h2 id="architecture">Architecture</h2>
+<p>The CLI parses flags, opens the databases and starts the HTTP layer. Requests
+pass through CORS, security headers, the body limit, rate limiting, token
+loading and the superuser IP allowlist before the handler.</p>
+<div class="table-wrap"><table><thead><tr><th>Layer</th><th>Responsibility</th></tr></thead><tbody><tr><td><code>ferrobase-cli</code> / <code>ferrobase-api</code></td><td>Commands and listeners; axum routes and middleware: CORS, security headers, 32&nbsp;MiB body limit, rate limits, auth, superuser IP allowlist, request logs</td></tr><tr><td><code>ferrobase-core</code></td><td><code>App</code> lifecycle, settings snapshots, typed hooks, <code>Plugin</code> trait; db, schema, filter, auth, files, jobs and realtime crates support it</td></tr></tbody></table></div>
+<p>Bootstrap opens SQLite in WAL mode, materialises the system collections,
+records the built-in migrations as applied history, registers plugins and fires
+the bootstrap hook.</p>
+<p>One SQLite writer and a read pool serve the process; two processes must never
+share a data directory.</p>
+<h2 id="compatibility">Compatibility</h2>
+<p><strong>Compatibility target: PocketBase v0.42.3.</strong> Ferrobase is an
+independent implementation and is not affiliated with or endorsed by PocketBase.</p>
+<ul>
+  <li><strong>Same contract:</strong> data directory layout, SQLite schema,
+      REST/SSE endpoints, JSON envelopes, JWT and bcrypt formats, filter
+      language and dashboard routes.</li>
+  <li><strong>Evidence:</strong> a differential suite against the reference
+      implementation, plus query and schema fuzzing, recorded in
+      <a href="https://github.com/a876691666/ferrobase/blob/master/docs/compat-matrix.md">docs/compat-matrix.md</a>.</li>
+  <li><strong>Extensions:</strong> ordinary Rust code compiled into the binary
+      through the plugin and hook API &mdash; no scripting runtime, so collection
+      and mail templates are rendered by the built-in template engine and schema
+      changes are shipped as compiled migrations.</li>
+</ul>
 <h2 id="next">Next steps</h2>
 <ul>
   <li><a href="/ferrobase/docs/how-to-use/">How to use Ferrobase</a> &mdash; server, superuser, first collection and SDKs.</li>
   <li><a href="/ferrobase/docs/collections/">Collections</a>, <a href="/ferrobase/docs/api-records/">Web APIs</a> and <a href="/ferrobase/docs/rust-overview/">Extend with Rust</a>.</li>
+  <li><a href="#compatibility">Compatibility</a> &mdash; the PocketBase v0.42.3 wire contract and the evidence behind it.</li>
 </ul>

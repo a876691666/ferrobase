@@ -1,124 +1,17 @@
 <h1>Collections</h1>
-<p class="lede">A collection is the schema: field definitions plus the API rules
-that guard them. PocketBase stores each one as a JSON row in
-<code>_collections</code> and materializes a physical SQLite table (or view)
-for its records; Ferrobase keeps that model, so the same data
-directory opens in either server.</p>
-<h2 id="types">Collection types</h2>
-<p>PocketBase v0.42.3 defines three types. The type fixes how records are
-stored, which endpoints exist and which options apply.</p>
-<div class="table-wrap"><table><thead><tr><th>Type</th><th>Physical</th><th>Default fields</th><th>Behavior</th></tr></thead><tbody><tr><td><code>base</code></td><td>Table</td><td><code>id</code> (15-char text primary key)</td><td>Records, files, relations and all five rules</td></tr><tr><td><code>auth</code></td><td>Table</td><td><code>id</code>, <code>password</code>, <code>tokenKey</code>, <code>email</code>, <code>emailVisibility</code>, <code>verified</code></td><td>Adds the auth endpoints and the auth options; unique indexes on <code>tokenKey</code> and <code>email</code></td></tr><tr><td><code>view</code></td><td>SQLite view</td><td>Derived from <code>viewQuery</code></td><td>Read-only, no indexes, only <code>listRule</code> and <code>viewRule</code></td></tr></tbody></table></div>
-<p>The seeded system collections are <code>_superusers</code>,
-<code>_authOrigins</code>, <code>_externalAuths</code>, <code>_mfas</code> and
-<code>_otps</code>. They carry <code>system: true</code>: name, type, system flag and API rules are
-frozen and deletion answers <code>400</code>; their system fields cannot be
-removed or renamed, but their records (including truncation) stay writable.</p>
-<p>Neither a collection's type nor a field's type can be changed after creation
-(<code>validation_collection_type_change</code>,
-<code>validation_field_type_change</code>); to change a field's type, add a new
-field, backfill it, then drop the old one.</p>
-<h2 id="fields">Fields</h2>
-<p>All 14 field types are implemented. A field lives in the collection JSON and
-becomes a column of the record table, so schema exports round-trip without
-translation.</p>
-<div class="table-wrap"><table><thead><tr><th>Type</th><th>Column</th><th>Notes</th></tr></thead><tbody><tr><td><code>text</code></td><td>TEXT</td><td>Optional length bounds, regex <code>pattern</code>, <code>autogeneratePattern</code>; also the type of the <code>id</code> primary key</td></tr><tr><td><code>editor</code></td><td>TEXT</td><td>Rich-text HTML, optional <code>maxSize</code> and <code>convertURLs</code></td></tr><tr><td><code>number</code></td><td>NUMERIC</td><td><code>min</code>/<code>max</code> and <code>onlyInt</code>; safe-integer bounded</td></tr><tr><td><code>bool</code></td><td>BOOLEAN</td><td>Always one of <code>true</code>/<code>false</code></td></tr><tr><td><code>email</code></td><td>TEXT</td><td>Email syntax plus <code>onlyDomains</code>/<code>exceptDomains</code></td></tr><tr><td><code>url</code></td><td>TEXT</td><td>URL syntax plus the same domain filters</td></tr><tr><td><code>date</code></td><td>TEXT</td><td><code>YYYY-MM-DD HH:MM:SS.sssZ</code>, optional <code>min</code>/<code>max</code></td></tr><tr><td><code>autodate</code></td><td>TEXT</td><td>Server-maintained timestamp on create and/or update; client values are ignored</td></tr><tr><td><code>select</code></td><td>TEXT or JSON</td><td>Values from <code>values</code>, capped by <code>maxSelect</code></td></tr><tr><td><code>file</code></td><td>TEXT or JSON</td><td>Stored filenames; see <a href="/ferrobase/docs/files-handling/">Files upload and handling</a></td></tr><tr><td><code>relation</code></td><td>TEXT or JSON</td><td>Record id(s) of another collection; see <a href="/ferrobase/docs/working-with-relations/">Working with relations</a></td></tr><tr><td><code>json</code></td><td>JSON</td><td>Any JSON value, bounded by <code>maxSize</code></td></tr><tr><td><code>geoPoint</code></td><td>JSON</td><td><code>{ &quot;lon&quot;: .., &quot;lat&quot;: .. }</code>, served as JSON and filterable through <code>point.lat</code></td></tr><tr><td><code>password</code></td><td>TEXT</td><td>Bcrypt hash, hidden by default and never returned to clients</td></tr></tbody></table></div>
-<h3 id="field-options">Type options and defaults</h3>
-<div class="table-wrap"><table><thead><tr><th>Type</th><th>Options</th><th>Default when omitted</th></tr></thead><tbody><tr><td><code>text</code></td><td><code>min</code>, <code>max</code>, <code>pattern</code>, <code>autogeneratePattern</code>, <code>primaryKey</code></td><td><code>max</code> 5000 characters, no pattern</td></tr><tr><td><code>number</code></td><td><code>min</code>, <code>max</code>, <code>onlyInt</code></td><td>Unbounded, decimals allowed</td></tr><tr><td><code>email</code> / <code>url</code></td><td><code>onlyDomains</code>, <code>exceptDomains</code></td><td>Empty lists, no restriction</td></tr><tr><td><code>date</code></td><td><code>min</code>, <code>max</code></td><td>Empty strings, no restriction</td></tr><tr><td><code>autodate</code></td><td><code>onCreate</code>, <code>onUpdate</code></td><td>Both false</td></tr><tr><td><code>select</code></td><td><code>values</code>, <code>maxSelect</code></td><td><code>maxSelect</code> 1 (single value)</td></tr><tr><td><code>file</code></td><td><code>maxSize</code>, <code>maxSelect</code>, <code>mimeTypes</code>, <code>thumbs</code>, <code>protected</code></td><td>5 MiB per file, one file, any type, no thumbnails, public</td></tr><tr><td><code>relation</code></td><td><code>collectionId</code>, <code>cascadeDelete</code>, <code>minSelect</code>, <code>maxSelect</code></td><td>One reference, no cascade, <code>minSelect</code> 0</td></tr><tr><td><code>json</code></td><td><code>maxSize</code></td><td>1 MiB of serialized JSON</td></tr><tr><td><code>editor</code></td><td><code>maxSize</code>, <code>convertURLs</code></td><td>5 MiB, URL conversion off</td></tr><tr><td><code>password</code></td><td><code>pattern</code>, <code>min</code>, <code>max</code>, <code>cost</code></td><td><code>min</code> 8, <code>max</code> 71, library default bcrypt cost</td></tr></tbody></table></div>
-<p>Field names must match <code>^\w+$</code> (up to 100 characters) and be unique
-within the collection, compared case-insensitively. <code>null</code>,
-<code>true</code>, <code>false</code>, <code>_rowid_</code>,
-<code>collectionId</code>, <code>collectionName</code> and <code>expand</code>
-are reserved, every non-view collection must keep its <code>id</code>
-primary-key field, <code>passwordConfirm</code> and <code>oldPassword</code> are
-virtual auth fields, and <code>_via_</code> is rejected everywhere because it
-names back relations. Every field also accepts <code>required</code>,
-<code>hidden</code> (omitted from non-superuser responses),
-<code>presentable</code> and <code>help</code>.</p>
-<h2 id="schema">Schema synchronization</h2>
-<p>Creating a collection writes the <code>_collections</code> row and, in the
-same transaction, creates the record table and its indexes. Updating one
-performs an in-place migration: the table is renamed when the
-collection name changed, removed columns are dropped, new columns are added,
-renamed columns are copied through temporary names to avoid swap collisions,
-single&harr;multiple conversions are normalized, and every index is recreated
-with the new table name.</p>
-<p>Because the metadata row and the DDL share one transaction, a failure leaves
-both untouched: a bad index expression or view query rolls the whole save
-back. When the save runs inside a transaction (batch, import), the sync uses a
-<code>SAVEPOINT</code> instead of a second <code>BEGIN</code>, so the outer
-transaction decides the commit.</p>
-<p>Ferrobase does not replay PocketBase migrations on open. An existing data
-directory is used as-is: the tables already exist, the <code>_migrations</code>
-baseline is recorded, and no column is rewritten. That is what makes a shared data directory safe.</p>
-<p>View collections are handled differently. On create and on every save of
-<code>viewQuery</code>, the query is validated and executed against a temporary
-view to learn the result columns; every field is cloned from its source
-collection, so a view field keeps the original type and options. The query must
-expose an <code>id</code> column (cast to text when it is not), must not use
-<code>*</code>, and must be a <code>SELECT</code> (optionally preceded by
-<code>WITH</code>). The stored
-<code>viewQuery</code> is never rewritten — only the derived fields and the
-physical view are. Saving a collection also re-derives the fields of every dependent
-view, so a retyped source field cannot leave a stale schema behind.</p>
-<h2 id="rules">Rules and options</h2>
-<div class="table-wrap"><table><thead><tr><th>Key</th><th>Guards</th><th><code>null</code></th><th><code>&quot;&quot;</code></th></tr></thead><tbody><tr><td><code>listRule</code></td><td>List, search and realtime list filters</td><td>Superusers only</td><td>Public</td></tr><tr><td><code>viewRule</code></td><td>Single-record reads, expand and protected file downloads</td><td>Superusers only</td><td>Public</td></tr><tr><td><code>createRule</code></td><td>Record creation</td><td>Superusers only</td><td>Public</td></tr><tr><td><code>updateRule</code></td><td>Record updates</td><td>Superusers only</td><td>Public</td></tr><tr><td><code>deleteRule</code></td><td>Record deletion</td><td>Superusers only</td><td>Public</td></tr></tbody></table></div>
-<p>A rule is a filter expression compiled against the collection schema, so a
-typo is rejected at save time with <code>validation_invalid_rule</code>
-instead of failing at runtime. Rules may use <code>@request.auth.*</code>,
-<code>@request.context</code> and <code>@collection.*</code> joins;
-<code>@collection.*</code> and <code>@request.*</code> are superuser-only in
-client <code>?filter=</code> and <code>?sort=</code> parameters, but
-unrestricted inside rules. See
-<a href="/ferrobase/docs/api-rules-and-filters/">API rules and filters</a> for
-the expression language. View collections may only keep <code>listRule</code>
-and <code>viewRule</code>; a non-null write rule is rejected with
-<code>validation_nil</code>.</p>
-<h2 id="indexes">Indexes</h2>
-<p>Indexes are stored as raw <code>CREATE INDEX</code> strings in the
-collection's <code>indexes</code> array, exactly like PocketBase, so custom
-unique, composite and partial (<code>WHERE</code>) indexes survive an export
-unchanged. The name must be unique across the whole database
-(<code>validation_existing_index_name</code>) and is rewritten automatically
-when the collection is renamed. View collections cannot define indexes
-(<code>validation_indexes_not_supported</code>). The <code>validation_not_unique</code> check is driven by unique indexes, so
-adding one to a collection with duplicate rows fails the save.</p>
-<h2 id="auth-options">Auth collection options</h2>
-<div class="table-wrap"><table><thead><tr><th>Option</th><th>Meaning</th><th>Default</th></tr></thead><tbody><tr><td><code>authRule</code></td><td>Extra filter a record must satisfy to authenticate; <code>null</code> blocks all non-superusers</td><td><code>&quot;&quot;</code></td></tr><tr><td><code>manageRule</code></td><td>Rule for managing another user's record (password or email change, impersonation); must be <code>null</code> or non-empty</td><td><code>null</code></td></tr><tr><td><code>passwordAuth.enabled</code> / <code>identityFields</code></td><td>Password login and the fields accepted as the identity</td><td>On, <code>[&quot;email&quot;]</code></td></tr><tr><td><code>oauth2.enabled</code> / <code>providers</code> / <code>mappedFields</code></td><td>OAuth2 login; <code>GET /api/collections/meta/oauth2-providers</code> lists 32 provider templates</td><td>Off, no providers</td></tr><tr><td><code>mfa.enabled</code> / <code>duration</code> / <code>rule</code></td><td>Second factor requirement; the rule limits it to matching records</td><td>Off, 600 s</td></tr><tr><td><code>otp.enabled</code> / <code>duration</code> / <code>length</code></td><td>One-time password login; duration 10–86400 s, length &ge; 4</td><td>Off, 180 s, 8 digits</td></tr><tr><td><code>authAlert.enabled</code></td><td>Email on login from a new device</td><td>On</td></tr><tr><td><code>*Template</code></td><td>Verification, password reset and email change email bodies</td><td>Built-in templates</td></tr></tbody></table></div>
-<div class="table-wrap"><table><thead><tr><th>Token</th><th>Default lifetime</th></tr></thead><tbody><tr><td><code>authToken</code></td><td>432000 s (5 days)</td></tr><tr><td><code>passwordResetToken</code></td><td>1800 s (30 minutes)</td></tr><tr><td><code>emailChangeToken</code></td><td>1800 s (30 minutes)</td></tr><tr><td><code>verificationToken</code></td><td>86400 s (1 day)</td></tr><tr><td><code>fileToken</code></td><td>180 s (3 minutes)</td></tr></tbody></table></div>
-<p>Every token secret must be 30–255 characters and a lifetime may not be
-shorter than 10 seconds. Changing <code>authRule</code> rotates the
-auth-token secret (PocketBase's save hook), so outstanding tokens for that
-collection stop validating and live realtime clients are detached. OAuth2 client secrets are redacted in API responses, and a
-<code>PATCH</code> that omits them keeps the stored values.</p>
-<h2 id="view-query">View query</h2>
-<p>A view collection is a read-only SQL projection. The query must be a
-<code>SELECT</code> statement (optionally preceded by <code>WITH</code>), must
-not use wildcard columns, and must return an <code>id</code>. When the source
-rows have no natural id, generate one in the query:</p>
-<pre><code>SELECT (ROW_NUMBER() OVER ()) AS id, title, created
-FROM posts
-WHERE published = 1</code></pre>
-<p><code>POST /api/collections/meta/dry-run-view</code> takes
-<code>{ &quot;query&quot;: &quot;...&quot; }</code> and returns the derived
-fields plus a 10-record sample before anything is persisted. Missing ids are
-reported with PocketBase's hint, and wildcard projections with
-<code>wildcard columns (*) are not supported - manually type the collection
-field names you want the view query to have</code>. Views cannot be truncated
-(<code>400</code>), cannot hold indexes, and their records cannot be created,
-updated or deleted through the API.</p>
-<h2 id="api">Collections API</h2>
-<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/collections</code></td><td>Paginated list; supports <code>page</code>, <code>perPage</code>, <code>skipTotal</code>, <code>sort</code> and a <code>filter</code> over <code>id</code>/<code>name</code>/<code>type</code>/<code>system</code>/<code>created</code>/<code>updated</code></td></tr><tr><td>POST</td><td><code>/api/collections</code></td><td>Create a collection</td></tr><tr><td>GET</td><td><code>/api/collections/{collection}</code></td><td>View one collection (by name or id)</td></tr><tr><td>PATCH</td><td><code>/api/collections/{collection}</code></td><td>Update, rename or change the schema; <code>PUT</code> answers <code>404</code></td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}</code></td><td>Drop the collection, its table and its file directory</td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}/truncate</code></td><td>Delete all records, keep the schema</td></tr><tr><td>PUT</td><td><code>/api/collections/import</code></td><td>Upsert a collections configuration</td></tr><tr><td>GET</td><td><code>/api/collections/meta/scaffolds</code></td><td>Empty base/auth/view templates</td></tr><tr><td>GET</td><td><code>/api/collections/meta/oauth2-providers</code></td><td>Provider metadata and logos</td></tr><tr><td>POST</td><td><code>/api/collections/meta/dry-run-view</code></td><td>Validate a view query and sample its fields</td></tr></tbody></table></div>
-<p>Collection mutations require a superuser token. Import takes
-<code>{ &quot;collections&quot;: [ ... ], &quot;deleteMissing&quot;: true }</code>,
-matches existing rows by id or name, saves views after the collections they
-reference, and runs everything in one transaction: <code>204</code> on success,
-<code>400</code> when the array is empty or any collection fails. Truncate pages
-records (500 at a time) and deletes them through the record delete/cascade path
-in one transaction, so <code>cascadeDelete</code>, stored-file cleanup and
-realtime delete events all run; a failure rolls the whole truncate back.
-Deleting a collection with live relation references is refused with PocketBase's
-<code>probably due to existing reference in &lt;names&gt;</code> message.</p>
-<h3 id="examples">Examples</h3>
+<p class="lede">A collection is the schema for one table: its field definitions
+plus the API rules that guard access.</p>
+<p>Create one whenever you need a new table with its own record endpoints.</p>
+<h2 id="quick-links">Quick Links</h2>
+<ul>
+<li><a href="#create">Create a collection</a> — one <code>POST</code> with fields and rules.</li>
+<li><a href="#schema">Change a schema later</a> — what a rename or a column change does to the table.</li>
+</ul>
+<p>Three collection types and 14 field types are implemented; the JSON schema
+round-trips with PocketBase.</p>
+<h2 id="create">Create a collection</h2>
+<p>Send a name, a type and the field list to <code>POST /api/collections</code>.
+Collection mutations require a superuser token.</p>
 <pre><code># A base collection with one text and one relation field
 curl -s -X POST http://127.0.0.1:8090/api/collections \
   -H &quot;Authorization: $TOKEN&quot; -H &#x27;Content-Type: application/json&#x27; \
@@ -133,13 +26,184 @@ curl -s -X POST http://127.0.0.1:8090/api/collections \
        &quot;collectionId&quot;: &quot;pbc_3142635823&quot;, &quot;maxSelect&quot;: 1}
     ],
     &quot;indexes&quot;: [&quot;CREATE UNIQUE INDEX idx_posts_title ON posts (title)&quot;]
-  }&#x27;
-
-# Later: tighten one rule; omitted keys keep their stored value
+  }&#x27;</code></pre>
+<p>PocketBase stores the collection as a JSON row in <code>_collections</code> and
+materializes a physical SQLite table (or a view) for its records. Ferrobase keeps
+that model, so the same data directory opens in either server.</p>
+<p>Omitted top-level keys keep their stored value, so a rules-only
+<code>PATCH</code> does not need the schema. A submitted <code>fields</code> array
+is the exception: it replaces the whole list, so resend every field you want to
+keep.</p>
+<h2 id="types">Collection types</h2>
+<p>The type fixes how records are stored, which endpoints exist and which options
+apply. PocketBase defines three: <code>base</code>, <code>auth</code> and
+<code>view</code>.</p>
+<div class="table-wrap"><table><thead><tr><th>Type</th><th>Physical</th><th>Default fields</th><th>Behavior</th></tr></thead><tbody><tr><td><code>base</code></td><td>Table</td><td><code>id</code> (15-char text primary key)</td><td>Records, files, relations and all five rules</td></tr><tr><td><code>auth</code></td><td>Table</td><td><code>id</code>, <code>password</code>, <code>tokenKey</code>, <code>email</code>, <code>emailVisibility</code>, <code>verified</code></td><td>Adds the auth endpoints and the auth options; unique indexes on <code>tokenKey</code> and <code>email</code></td></tr><tr><td><code>view</code></td><td>SQLite view</td><td>Derived from <code>viewQuery</code></td><td>Read-only, no indexes, only <code>listRule</code> and <code>viewRule</code></td></tr></tbody></table></div>
+<p>A <code>view</code> collection is read-only and keeps only two rules; seeded
+system collections are locked down. Both are covered in
+<a href="#limits">Limits</a>.</p>
+<h2 id="fields">Fields</h2>
+<p>A field lives in the collection JSON and becomes a column of the record table,
+so a schema export round-trips without translation. All 14 field types are
+implemented.</p>
+<pre><code>{&quot;name&quot;: &quot;title&quot;, &quot;type&quot;: &quot;text&quot;, &quot;required&quot;: true, &quot;max&quot;: 120}</code></pre>
+<p>The full type list and the per-type options are in
+<a href="#field-types">Limits</a>, and the name rules are in
+<a href="#field-names">Field names</a>.</p>
+<h2 id="schema">Schema synchronization</h2>
+<p>Creating a collection writes the <code>_collections</code> row and, in the
+same transaction, creates the record table and its indexes. Updating one performs
+an in-place migration.</p>
+<pre><code># Rename a collection: the table is renamed in the same transaction
+curl -s -X PATCH http://127.0.0.1:8090/api/collections/posts \
+  -H &quot;Authorization: $TOKEN&quot; -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;name&quot;: &quot;articles&quot;}&#x27;</code></pre>
+<p>The migration renames the table when the collection name changed and recreates
+every index with the new table name. It also:</p>
+<ul>
+<li>drops removed columns and adds new ones;</li>
+<li>copies renamed columns through temporary names to avoid swap collisions;</li>
+<li>normalizes single&harr;multiple conversions.</li>
+</ul>
+<p>Because the metadata row and the DDL share one transaction, a failure leaves
+both untouched: a bad index expression or view query rolls the whole save back.</p>
+<p>Inside an outer transaction (batch, import) the sync uses a
+<code>SAVEPOINT</code> instead of a second <code>BEGIN</code>, and the outer
+transaction decides the commit.</p>
+<p>A <code>view</code> collection is the exception: its fields come from its query,
+so a <code>SELECT</code> — optionally preceded by <code>WITH</code> — must expose
+an <code>id</code> column and is validated before the schema lands. See
+<a href="#view-query">View query</a>.</p>
+<h2 id="rules">Rules</h2>
+<p>A rule is a filter expression compiled against the collection schema, so a typo
+is rejected at save time with <code>validation_invalid_rule</code> instead of
+failing at runtime. A <code>null</code> rule restricts the operation to
+superusers; an empty string makes it public.</p>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Guards</th><th><code>null</code></th><th><code>&quot;&quot;</code></th></tr></thead><tbody><tr><td><code>listRule</code></td><td>List, search and realtime list filters</td><td>Superusers only</td><td>Public</td></tr><tr><td><code>viewRule</code></td><td>Single-record reads, expand and protected file downloads</td><td>Superusers only</td><td>Public</td></tr><tr><td><code>createRule</code></td><td>Record creation</td><td>Superusers only</td><td>Public</td></tr><tr><td><code>updateRule</code></td><td>Record updates</td><td>Superusers only</td><td>Public</td></tr><tr><td><code>deleteRule</code></td><td>Record deletion</td><td>Superusers only</td><td>Public</td></tr></tbody></table></div>
+<pre><code># Later: tighten one rule; omitted keys keep their stored value
 curl -s -X PATCH http://127.0.0.1:8090/api/collections/posts \
   -H &quot;Authorization: $TOKEN&quot; -H &#x27;Content-Type: application/json&#x27; \
   -d &#x27;{&quot;viewRule&quot;: &quot;@request.auth.id != \&quot;\&quot;&quot;}&#x27;</code></pre>
-<p>Omitted top-level keys keep their stored value, so a rules-only
-<code>PATCH</code> does not need the schema. A submitted <code>fields</code>
-array is the exception: it replaces the whole list, so resend every field you
-want to keep.</p>
+<p>Rules may use <code>@request.auth.*</code>, <code>@request.context</code> and
+<code>@collection.*</code> joins. <code>@collection.*</code> and
+<code>@request.*</code> are superuser-only in client <code>?filter=</code> and
+<code>?sort=</code> parameters, but unrestricted inside rules.</p>
+<p>View collections may only keep <code>listRule</code> and
+<code>viewRule</code>; a non-null write rule is rejected with
+<code>validation_nil</code>. The expression language is covered in
+<a href="/ferrobase/docs/api-rules-and-filters/">API rules and filters</a>.</p>
+<h2 id="indexes">Indexes</h2>
+<p>Indexes are stored as raw <code>CREATE INDEX</code> strings in the collection's
+<code>indexes</code> array, exactly like PocketBase, so custom unique, composite
+and partial (<code>WHERE</code>) indexes survive an export unchanged.</p>
+<pre><code>{&quot;indexes&quot;: [&quot;CREATE UNIQUE INDEX idx_posts_title ON posts (title)&quot;]}</code></pre>
+<p>The name must be unique across the whole database
+(<code>validation_existing_index_name</code>) and is rewritten automatically when
+the collection is renamed. View collections cannot define indexes
+(<code>validation_indexes_not_supported</code>).</p>
+<p><code>validation_not_unique</code> is driven by unique indexes, so adding one
+to a collection with duplicate rows fails the save.</p>
+<h2 id="auth-options">Auth collection options</h2>
+<p>An <code>auth</code> collection adds the auth endpoints and the options below.
+<code>authRule</code> and <code>manageRule</code> take the same filter syntax as
+the other rules.</p>
+<pre><code># Turn on one-time-password login for one collection
+curl -s -X PATCH http://127.0.0.1:8090/api/collections/users \
+  -H &quot;Authorization: $TOKEN&quot; -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;otp&quot;: {&quot;enabled&quot;: true, &quot;duration&quot;: 300}}&#x27;</code></pre>
+<div class="table-wrap"><table><thead><tr><th>Option</th><th>Meaning</th><th>Default</th></tr></thead><tbody><tr><td><code>authRule</code></td><td>Extra filter a record must satisfy to authenticate; <code>null</code> blocks all non-superusers</td><td><code>&quot;&quot;</code></td></tr><tr><td><code>manageRule</code></td><td>Rule for managing another user's record (password or email change, impersonation); must be <code>null</code> or non-empty</td><td><code>null</code></td></tr><tr><td><code>passwordAuth.enabled</code> / <code>identityFields</code></td><td>Password login and the fields accepted as the identity</td><td>On, <code>[&quot;email&quot;]</code></td></tr><tr><td><code>oauth2.enabled</code> / <code>providers</code> / <code>mappedFields</code></td><td>OAuth2 login; <code>GET /api/collections/meta/oauth2-providers</code> lists 32 provider templates</td><td>Off, no providers</td></tr><tr><td><code>mfa.enabled</code> / <code>duration</code> / <code>rule</code></td><td>Second factor requirement; the rule limits it to matching records</td><td>Off, 600 s</td></tr><tr><td><code>otp.enabled</code> / <code>duration</code> / <code>length</code></td><td>One-time password login; duration 10–86400 s, length &ge; 4</td><td>Off, 180 s, 8 digits</td></tr><tr><td><code>authAlert.enabled</code></td><td>Email on login from a new device</td><td>On</td></tr><tr><td><code>*Template</code></td><td>Verification, password reset and email change email bodies</td><td>Built-in templates</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Token</th><th>Default lifetime</th></tr></thead><tbody><tr><td><code>authToken</code></td><td>432000 s (5 days)</td></tr><tr><td><code>passwordResetToken</code></td><td>1800 s (30 minutes)</td></tr><tr><td><code>emailChangeToken</code></td><td>1800 s (30 minutes)</td></tr><tr><td><code>verificationToken</code></td><td>86400 s (1 day)</td></tr><tr><td><code>fileToken</code></td><td>180 s (3 minutes)</td></tr></tbody></table></div>
+<p>Every token secret must be 30–255 characters and a lifetime may not be shorter
+than 10 seconds.</p>
+<p>Changing <code>authRule</code> rotates the auth-token secret (PocketBase's save
+hook), so outstanding tokens for that collection stop validating and live realtime
+clients are detached.</p>
+<p>OAuth2 client secrets are redacted in API responses, and a
+<code>PATCH</code> that omits them keeps the stored values.</p>
+<h2 id="view-query">View query</h2>
+<p>A view collection is a read-only SQL projection. The query must be a
+<code>SELECT</code> statement (optionally preceded by <code>WITH</code>), must not
+use <code>*</code>, and must return an <code>id</code> column (cast to text when it
+is not).</p>
+<p>When the source rows have no natural id, generate one in the query:</p>
+<pre><code>SELECT (ROW_NUMBER() OVER ()) AS id, title, created
+FROM posts
+WHERE published = 1</code></pre>
+<p><code>POST /api/collections/meta/dry-run-view</code> takes
+<code>{ &quot;query&quot;: &quot;...&quot; }</code> and returns the derived fields plus a 10-record
+sample before anything is persisted.</p>
+<p>Missing ids are reported with PocketBase's hint, and wildcard projections with
+<code>wildcard columns (*) are not supported - manually type the collection field names you want the view query to have</code>.</p>
+<p>Views cannot be truncated (<code>400</code>), cannot hold indexes, and their
+records cannot be created, updated or deleted through the API.</p>
+<p>Every save of <code>viewQuery</code> runs the query against a temporary view to
+learn the result columns. Each field is then cloned from its source collection, so
+a view field keeps the original type and options.</p>
+<p>The stored <code>viewQuery</code> is never rewritten — only the derived fields
+and the physical view are. Saving a collection also re-derives the fields of every
+dependent view, so a retyped source field cannot leave a stale schema behind.</p>
+<h2 id="api">Collections API</h2>
+<p>Collection mutations require a superuser token.</p>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/collections</code></td><td>Paginated list; supports <code>page</code>, <code>perPage</code>, <code>skipTotal</code>, <code>sort</code> and a <code>filter</code> over <code>id</code>/<code>name</code>/<code>type</code>/<code>system</code>/<code>created</code>/<code>updated</code></td></tr><tr><td>POST</td><td><code>/api/collections</code></td><td>Create a collection</td></tr><tr><td>GET</td><td><code>/api/collections/{collection}</code></td><td>View one collection (by name or id)</td></tr><tr><td>PATCH</td><td><code>/api/collections/{collection}</code></td><td>Update, rename or change the schema; <code>PUT</code> answers <code>404</code></td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}</code></td><td>Drop the collection, its table and its file directory</td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}/truncate</code></td><td>Delete all records, keep the schema</td></tr><tr><td>PUT</td><td><code>/api/collections/import</code></td><td>Upsert a collections configuration</td></tr><tr><td>GET</td><td><code>/api/collections/meta/scaffolds</code></td><td>Empty base/auth/view templates</td></tr><tr><td>GET</td><td><code>/api/collections/meta/oauth2-providers</code></td><td>Provider metadata and logos</td></tr><tr><td>POST</td><td><code>/api/collections/meta/dry-run-view</code></td><td>Validate a view query and sample its fields</td></tr></tbody></table></div>
+<p>Import takes
+<code>{ &quot;collections&quot;: [ ... ], &quot;deleteMissing&quot;: true }</code>, matches existing rows by
+id or name, and saves views after the collections they reference.</p>
+<p>Import runs everything in one transaction: <code>204</code> on success,
+<code>400</code> when the array is empty or any collection fails.</p>
+<p>Truncate pages records (500 at a time) and deletes them through the record
+delete/cascade path in one transaction, so <code>cascadeDelete</code>, stored-file
+cleanup and realtime delete events all run; a failure rolls the whole truncate
+back.</p>
+<p>Deleting a collection with live relation references is refused with
+PocketBase's <code>probably due to existing reference in &lt;names&gt;</code>
+message.</p>
+<h3 id="examples">Examples</h3>
+<pre><code># Empty a collection but keep its schema
+curl -s -X DELETE http://127.0.0.1:8090/api/collections/posts/truncate \
+  -H &quot;Authorization: $TOKEN&quot;</code></pre>
+<h2 id="limits">Limits</h2>
+<p>What a collection cannot change, plus the full field inventory. The
+per-endpoint reference is
+<a href="/ferrobase/docs/api-collections/">API Collections</a>.</p>
+<h3 id="field-types">Field types</h3>
+<p>All 14 field types are implemented. A field lives in the collection JSON, so
+it becomes a column of the record table.</p>
+<div class="table-wrap"><table><thead><tr><th>Type</th><th>Column</th><th>Notes</th></tr></thead><tbody><tr><td><code>text</code></td><td>TEXT</td><td>Optional length bounds, regex <code>pattern</code>, <code>autogeneratePattern</code>; also the type of the <code>id</code> primary key</td></tr><tr><td><code>editor</code></td><td>TEXT</td><td>Rich-text HTML, optional <code>maxSize</code> and <code>convertURLs</code></td></tr><tr><td><code>number</code></td><td>NUMERIC</td><td><code>min</code>/<code>max</code> and <code>onlyInt</code>; safe-integer bounded</td></tr><tr><td><code>bool</code></td><td>BOOLEAN</td><td>Always one of <code>true</code>/<code>false</code></td></tr><tr><td><code>email</code></td><td>TEXT</td><td>Email syntax plus <code>onlyDomains</code>/<code>exceptDomains</code></td></tr><tr><td><code>url</code></td><td>TEXT</td><td>URL syntax plus the same domain filters</td></tr><tr><td><code>date</code></td><td>TEXT</td><td><code>YYYY-MM-DD HH:MM:SS.sssZ</code>, optional <code>min</code>/<code>max</code></td></tr><tr><td><code>autodate</code></td><td>TEXT</td><td>Server-maintained timestamp on create and/or update; client values are ignored</td></tr><tr><td><code>select</code></td><td>TEXT or JSON</td><td>Values from <code>values</code>, capped by <code>maxSelect</code></td></tr><tr><td><code>file</code></td><td>TEXT or JSON</td><td>Stored filenames; see <a href="/ferrobase/docs/files-handling/">Files upload and handling</a></td></tr><tr><td><code>relation</code></td><td>TEXT or JSON</td><td>Record id(s) of another collection; see <a href="/ferrobase/docs/working-with-relations/">Working with relations</a></td></tr><tr><td><code>json</code></td><td>JSON</td><td>Any JSON value, bounded by <code>maxSize</code></td></tr><tr><td><code>geoPoint</code></td><td>JSON</td><td><code>{ &quot;lon&quot;: .., &quot;lat&quot;: .. }</code>, served as JSON and filterable through <code>point.lat</code></td></tr><tr><td><code>password</code></td><td>TEXT</td><td>Bcrypt hash, hidden by default and never returned to clients</td></tr></tbody></table></div>
+<h3 id="field-options">Type options and defaults</h3>
+<p>Options per type, and the value each one falls back to when the key is
+omitted.</p>
+<div class="table-wrap"><table><thead><tr><th>Type</th><th>Options</th><th>Default when omitted</th></tr></thead><tbody><tr><td><code>text</code></td><td><code>min</code>, <code>max</code>, <code>pattern</code>, <code>autogeneratePattern</code>, <code>primaryKey</code></td><td><code>max</code> 5000 characters, no pattern</td></tr><tr><td><code>number</code></td><td><code>min</code>, <code>max</code>, <code>onlyInt</code></td><td>Unbounded, decimals allowed</td></tr><tr><td><code>email</code> / <code>url</code></td><td><code>onlyDomains</code>, <code>exceptDomains</code></td><td>Empty lists, no restriction</td></tr><tr><td><code>date</code></td><td><code>min</code>, <code>max</code></td><td>Empty strings, no restriction</td></tr><tr><td><code>autodate</code></td><td><code>onCreate</code>, <code>onUpdate</code></td><td>Both false</td></tr><tr><td><code>select</code></td><td><code>values</code>, <code>maxSelect</code></td><td><code>maxSelect</code> 1 (single value)</td></tr><tr><td><code>file</code></td><td><code>maxSize</code>, <code>maxSelect</code>, <code>mimeTypes</code>, <code>thumbs</code>, <code>protected</code></td><td>5 MiB per file, one file, any type, no thumbnails, public</td></tr><tr><td><code>relation</code></td><td><code>collectionId</code>, <code>cascadeDelete</code>, <code>minSelect</code>, <code>maxSelect</code></td><td>One reference, no cascade, <code>minSelect</code> 0</td></tr><tr><td><code>json</code></td><td><code>maxSize</code></td><td>1 MiB of serialized JSON</td></tr><tr><td><code>editor</code></td><td><code>maxSize</code>, <code>convertURLs</code></td><td>5 MiB, URL conversion off</td></tr><tr><td><code>password</code></td><td><code>pattern</code>, <code>min</code>, <code>max</code>, <code>cost</code></td><td><code>min</code> 8, <code>max</code> 71, library default bcrypt cost</td></tr></tbody></table></div>
+<h3 id="field-names">Field names</h3>
+<p>Field names must match <code>^\w+$</code> (up to 100 characters) and be unique
+within the collection, compared case-insensitively.</p>
+<p><code>null</code>, <code>true</code>, <code>false</code>, <code>_rowid_</code>,
+<code>collectionId</code>, <code>collectionName</code> and <code>expand</code>
+are reserved, and every non-view collection must keep its <code>id</code>
+primary-key field.</p>
+<p><code>passwordConfirm</code> and <code>oldPassword</code> are virtual auth
+fields, and <code>_via_</code> is rejected everywhere because it names back
+relations.</p>
+<p>Every field also accepts <code>required</code>, <code>hidden</code> (omitted
+from non-superuser responses), <code>presentable</code> and <code>help</code>.</p>
+<h3 id="type-changes">Type changes</h3>
+<p>Neither a collection's type nor a field's type can be changed after creation
+(<code>validation_collection_type_change</code>,
+<code>validation_field_type_change</code>). To change a field's type, add a new
+field, backfill it, then drop the old one.</p>
+<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>Dropping a field is destructive and immediate: there is no soft-delete or undo. Take a backup (see <a href="/ferrobase/docs/api-backups/">API Backups</a>) or copy the column through a migration before removing it from <code>fields</code>.</p></div></div>
+<h3 id="system-collections">System collections</h3>
+<p>The seeded system collections are <code>_superusers</code>,
+<code>_authOrigins</code>, <code>_externalAuths</code>, <code>_mfas</code> and
+<code>_otps</code>. They carry <code>system: true</code>: name, type, system flag
+and API rules are frozen and deletion answers <code>400</code>.</p>
+<p>Their system fields cannot be removed or renamed, but their records (including
+truncation) stay writable.</p>
+<h2 id="status">Status</h2>
+<p>Ferrobase targets PocketBase v0.42.3: three collection types, all 14 field
+types, and 32 OAuth2 provider templates behind
+<code>GET /api/collections/meta/oauth2-providers</code>.</p>
+<p>Ferrobase does not replay PocketBase migrations on open. An existing data
+directory is used as-is: the tables already exist, the <code>_migrations</code>
+baseline is recorded, and no column is rewritten.</p>
+<p>That is what makes a shared data directory safe, and why the same directory
+opens in either server.</p>

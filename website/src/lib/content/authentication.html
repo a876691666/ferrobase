@@ -1,51 +1,64 @@
 <h1>Authentication</h1>
 <p class="lede">Ferrobase implements PocketBase v0.42.3 auth collections and
-<code>_superusers</code> with the same endpoints, JWT claims and bcrypt hashes, so
-stock PocketBase SDKs work unchanged.</p>
-<p>Authentication is stateless: a client is authenticated while it sends a valid
-<code>Authorization</code> header, there is no session table and no logout
-endpoint. To sign out, discard the token locally
-(<code>pb.authStore.clear()</code>).</p>
+<code>_superusers</code> with the same endpoints, JWT claims and bcrypt hashes,
+so stock PocketBase SDKs work unchanged.</p>
+<p>Reach for it whenever a request must prove who is calling: sign-in, token
+refresh, a second factor, social login, or email verification.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#quick-start">Password login in one request</a> — the shortest
+  path to a working token.</li>
+  <li><a href="#methods">Authentication methods</a> — every flow in one
+  table.</li>
+</ul>
+<p>Authentication is stateless: send a valid <code>Authorization</code> header,
+and there is no session table and no logout endpoint.</p>
+
+<h2 id="quick-start">Quick start</h2>
+<p>Sign in an existing <code>users</code> record with its email and password:</p>
+<pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/users/auth-with-password \
+  -H 'Content-Type: application/json' \
+  -d '{"identity":"user@example.com","password":"secret"}'
+
+{
+  "token": "&lt;JWT&gt;",
+  "record": { "id": "b3k9...", "collectionId": "pbc_...", "collectionName": "users",
+              "email": "user@example.com", "verified": true, "emailVisibility": true }
+}</code></pre>
+<p>The response shape is uniform: a <code>token</code> plus the freshly loaded
+<code>record</code>, optionally with <code>expand</code> applied.</p>
 
 <h2 id="principals">Two kinds of principals</h2>
+<p>Every auth record belongs to one of two kinds of principal:</p>
 <div class="table-wrap"><table><thead><tr><th>Principal</th><th>Stored in</th><th>Auth endpoints</th></tr></thead><tbody><tr><td>Application users</td><td>Any <code>auth</code>-type collection (the scaffolded <code>users</code>)</td><td><code>/api/collections/{collection}/*</code></td></tr><tr><td>Superusers</td><td>The system <code>_superusers</code> auth collection</td><td><code>/api/collections/_superusers/*</code></td></tr></tbody></table></div>
 <p>Superusers are ordinary auth records with one extraordinary privilege: they
 bypass every collection rule. The dashboard at <code>/_/</code> signs in through
 <code>/api/collections/_superusers/auth-with-password</code> and keeps its token
 in the <code>__pb_superusers__/&lt;mount&gt;</code> store, separate from
 application-user sessions.</p>
-<p>Three rules are specific to <code>_superusers</code>. OAuth2 is unavailable:
-saving the collection forces <code>oauth2.enabled</code> to <code>false</code>
-and clears its providers, and the OAuth2 create path refuses to mint superuser
-records. Enabling OTP forces MFA on as well, because one emailed code is not an
-adequate sole factor for an all-powerful account. And every superuser is verified
-by construction: <code>request-verification</code> and
-<code>request-email-change</code> answer <code>400</code> with <em>All superusers
-are verified by default.</em> / <em>All superusers can change their emails
-directly.</em></p>
-<p>Superuser password login also honours the <code>superuserIPs</code> setting.
-When the list is non-empty and the client IP matches no entry (address or CIDR
-subnet), the request fails with <code>403 superuser IP is not whitelisted</code>.
-Empty means any IP.</p>
+<p>Four rules are specific to <code>_superusers</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Rule</th><th>Effect</th></tr></thead><tbody><tr><td>OAuth2</td><td>Unavailable: saving the collection forces <code>oauth2.enabled</code> to <code>false</code> and clears its providers, and the OAuth2 create path refuses to mint superuser records</td></tr><tr><td>OTP</td><td>Enabling it forces MFA on as well, because one emailed code is not an adequate sole factor for an all-powerful account</td></tr><tr><td>Verification</td><td>Every superuser is verified by construction: <code>request-verification</code> and <code>request-email-change</code> answer <code>400</code> with <em>All superusers are verified by default.</em> / <em>All superusers can change their emails directly.</em></td></tr><tr><td>Login IP</td><td><code>superuserIPs</code> gates password login: a non-empty list that matches no entry (address or CIDR subnet) fails with <code>403 superuser IP is not whitelisted</code>; empty means any IP</td></tr></tbody></table></div>
 
 <h2 id="record-fields">Auth record fields</h2>
 <p>Creating an <code>auth</code> collection adds five system fields and two
 unique indexes (<code>tokenKey</code> and <code>email</code>) on top of
 <code>id</code> and the autodate columns:</p>
 <div class="table-wrap"><table><thead><tr><th>Field</th><th>Type</th><th>Role</th></tr></thead><tbody><tr><td><code>password</code></td><td>password</td><td>bcrypt hash (cost 10, <code>$2a$</code> prefix). Never returned by the API; at most 71 bytes of input</td></tr><tr><td><code>tokenKey</code></td><td>text</td><td>Per-record secret mixed into the JWT signing key. Rotating it revokes every token issued to that record</td></tr><tr><td><code>email</code></td><td>email</td><td>Unique. The default password identity and the address used by every email flow</td></tr><tr><td><code>emailVisibility</code></td><td>bool</td><td>When false, other users do not see this record's email in API responses or client filters</td></tr><tr><td><code>verified</code></td><td>bool</td><td>Set by email confirmation or OTP delivery; rules commonly require it</td></tr></tbody></table></div>
-<p>Application fields (display name, avatar, role, tenant) are added like fields on
-any collection, and relation fields work normally — an auth record can be
+<p>Application fields (display name, avatar, role, tenant) are added like fields
+on any collection, and relation fields work normally — an auth record can be
 traversed from filter expressions (see <a
 href="/ferrobase/docs/api-rules-and-filters/#relations">relation
 traversal</a>).</p>
 
 <h2 id="options">Auth collection options</h2>
+<p>These options shape the whole flow set and are exposed by the collections API
+with token and OAuth2 secrets redacted.</p>
 <div class="table-wrap"><table><thead><tr><th>Option</th><th>Effect</th></tr></thead><tbody><tr><td><code>passwordAuth</code></td><td><code>enabled</code> plus the <code>identityFields</code> allowed as login identities</td></tr><tr><td><code>otp</code></td><td><code>enabled</code>, <code>duration</code>, <code>length</code> and <code>emailTemplate</code></td></tr><tr><td><code>mfa</code></td><td><code>enabled</code>, session <code>duration</code> and the record <code>rule</code> that requires a second factor</td></tr><tr><td><code>oauth2</code></td><td><code>enabled</code>, <code>providers</code> and <code>mappedFields</code></td></tr><tr><td><code>authToken</code> / email-flow tokens</td><td>Secret and duration per token type. Zero falls back to 432,000 s (<code>authToken</code>) or 180 s (<code>fileToken</code>); set explicit email-flow durations</td></tr><tr><td><code>authRule</code> / <code>manageRule</code></td><td>Who may authenticate, and who may manage the collection's records</td></tr><tr><td><code>verificationTemplate</code> / <code>resetPasswordTemplate</code> / <code>confirmEmailChangeTemplate</code></td><td>Email subject and body per flow</td></tr></tbody></table></div>
-<p>The collections API exposes these options with token and OAuth2 secrets
-redacted.</p>
 
 <h2 id="methods">Authentication methods</h2>
-<div class="table-wrap"><table><thead><tr><th>Method</th><th>Endpoints</th><th>Anchor</th></tr></thead><tbody><tr><td>Password</td><td><code>auth-with-password</code>, <code>auth-refresh</code></td><td><a href="#password">Password</a></td></tr><tr><td>OTP</td><td><code>request-otp</code>, <code>auth-with-otp</code></td><td><a href="#otp">One-time passwords</a></td></tr><tr><td>OAuth2</td><td><code>auth-with-oauth2</code>, <code>/api/oauth2-redirect</code></td><td><a href="#oauth2">OAuth2</a></td></tr><tr><td>MFA</td><td>Password/OTP/OAuth2 login plus <code>mfaId</code></td><td><a href="#mfa">MFA</a></td></tr><tr><td>Impersonation</td><td><code>impersonate/{id}</code> (superuser only)</td><td><a href="#impersonation">Impersonation</a></td></tr></tbody></table></div>
+<p>Pick the methods a collection should allow; all of them return the same
+token-plus-record response.</p>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>What it does</th><th>Read more</th></tr></thead><tbody><tr><td>Password</td><td>Exchanges <code>auth-with-password</code> for a token; renews it with <code>auth-refresh</code></td><td><a href="#password">Password</a></td></tr><tr><td>OTP</td><td><code>request-otp</code> emails a code and <code>auth-with-otp</code> trades it for a token</td><td><a href="#otp">One-time passwords</a></td></tr><tr><td>OAuth2</td><td><code>auth-with-oauth2</code> plus the <code>/api/oauth2-redirect</code> relay</td><td><a href="#oauth2">OAuth2</a></td></tr><tr><td>MFA</td><td>Adds a second factor to password, OTP or OAuth2 login through <code>mfaId</code></td><td><a href="#mfa">MFA</a></td></tr><tr><td>Impersonation</td><td><code>impersonate/{id}</code> mints a token for another record (superuser only)</td><td><a href="#impersonation">Impersonation</a></td></tr></tbody></table></div>
 
 <h3 id="auth-methods">Discovering methods</h3>
 <p>Methods are enabled per collection, and <code>auth-methods</code> reports what
@@ -64,10 +77,11 @@ front.</p>
 <p>Each OAuth2 provider entry carries its <code>name</code>,
 <code>displayName</code>, SVG <code>logo</code>, a fresh <code>state</code>, and
 an <code>authURL</code> already containing the state plus an empty trailing
-<code>redirect_uri=</code>. PKCE providers add <code>codeVerifier</code>,
-<code>codeChallenge</code> and <code>codeChallengeMethod: "S256"</code>. A
-provider that cannot build a valid URL is omitted rather than returned broken;
-<code>authProviders</code> mirrors the entries for older clients.</p>
+<code>redirect_uri=</code>.</p>
+<p>PKCE providers add <code>codeVerifier</code>, <code>codeChallenge</code> and
+<code>codeChallengeMethod: "S256"</code>. A provider that cannot build a valid
+URL is omitted rather than returned broken; <code>authProviders</code> mirrors
+the entries for older clients.</p>
 
 <h2 id="password">Password authentication</h2>
 <p>Password login is enabled by default with <code>email</code> as the sole
@@ -75,37 +89,27 @@ identity field. <code>passwordAuth.identityFields</code> may list any unique tex
 field of the collection (for example <code>email</code> and
 <code>username</code>); the client may pick one explicitly with
 <code>identityField</code>, and when it does not, the server tries each
-configured field in turn until one matches. The submitted password is checked
-against the stored bcrypt hash.</p>
-<pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/users/auth-with-password \
-  -H 'Content-Type: application/json' \
-  -d '{"identity":"user@example.com","password":"secret"}'
-
-{
-  "token": "&lt;JWT&gt;",
-  "record": { "id": "b3k9...", "collectionId": "pbc_...", "collectionName": "users",
-              "email": "user@example.com", "verified": true, "emailVisibility": true }
-}</code></pre>
-<p>The response shape is uniform: a <code>token</code> plus the freshly loaded
-<code>record</code>, optionally with <code>expand</code> applied. The record is
-serialized as its own owner, so the email is visible even when
-<code>emailVisibility</code> is off, and hidden fields stay hidden unless the
-caller is a superuser.</p>
+configured field in turn.</p>
+<p>The submitted password is checked against the stored bcrypt hash. From the
+SDK, the same call is one line:</p>
 <pre><code>import PocketBase from 'pocketbase';
 
 const pb = new PocketBase('http://127.0.0.1:8090');
 const auth = await pb.collection('users').authWithPassword('user@example.com', 'secret');
 console.log(pb.authStore.isValid, auth.record.id);</code></pre>
-<p>A failed login is deliberately vague: <code>400 Failed to authenticate.</code>
-whether the identity is unknown or the password is wrong; missing fields and an
-invalid <code>identityField</code> use the validation envelope instead. Accepted
-credentials then pass the <a href="#rules"><code>authRule</code></a>
+<p>Accepted credentials then pass the <a href="#rules"><code>authRule</code></a>
 (<code>403</code> if the record no longer qualifies), then MFA, and only then is
 a token issued.</p>
+<p>The record is serialized as its own owner, so the email is visible even when
+<code>emailVisibility</code> is off, and hidden fields stay hidden unless the
+caller is a superuser.</p>
+<p>A failed login is deliberately vague: <code>400 Failed to authenticate.</code>
+whether the identity is unknown or the password is wrong; missing fields and an
+invalid <code>identityField</code> use the validation envelope instead.</p>
 
 <h2 id="otp">One-time passwords</h2>
-<p>OTP login is a two-call flow. The collection option controls the code
-lifetime (<code>otp.duration</code>, default 180 seconds), its length
+<p>OTP login is a two-call flow. The collection option controls the code lifetime
+(<code>otp.duration</code>, default 180 seconds), its length
 (<code>otp.length</code>, default 8, minimum 4) and the email template
 (<code>otp.emailTemplate</code>), which receives <code>{OTP}</code> and
 <code>{OTP_ID}</code>. Codes are stored bcrypt-hashed in the <code>_otps</code>
@@ -119,22 +123,23 @@ curl -s -X POST http://127.0.0.1:8090/api/collections/users/request-otp \
 curl -s -X POST http://127.0.0.1:8090/api/collections/users/auth-with-otp \
   -H 'Content-Type: application/json' \
   -d '{"otpId":"...","password":"74829105"}'</code></pre>
-<p><code>request-otp</code> always returns an <code>otpId</code>, even for an
-unknown address, where the value is a random id no code will match — enumeration
-protection. For a real record only the newest code is delivered, and a record
-with more than nine live requests reuses its latest row instead of creating
-another. Codes are single-use and deleted on validation.</p>
-<p>Successful OTP validation marks the email verified, because the code went to
-that address. When MFA is disabled it also rotates the password and
-<code>tokenKey</code>, so a password that existed before the OTP login stops
-working — PocketBase's pre-hijacking guard. Attempts are limited independently
-of the settings rules: five per record and IP in 180 seconds, then
-<code>429</code> <em>Too many attempts, please try again later with a new
-OTP.</em> Unknown, expired, wrong-collection or reused codes are
-<code>400</code> <em>Invalid or expired OTP.</em></p>
 <pre><code>const { otpId } = await pb.collection('users').requestOTP('user@example.com');
 // ...ask the user for the code from the email...
 const auth = await pb.collection('users').authWithOTP(otpId, code);</code></pre>
+<p><code>request-otp</code> always returns an <code>otpId</code>, even for an
+unknown address, where the value is a random id no code will match — enumeration
+protection.</p>
+<p>For a real record only the newest code is delivered, and a record with more
+than nine live requests reuses its latest row instead of creating another. Codes
+are single-use and deleted on validation.</p>
+<p>Successful OTP validation marks the email verified, because the code went to
+that address. When MFA is disabled it also rotates the password and
+<code>tokenKey</code>, so a password that existed before the OTP login stops
+working — PocketBase's pre-hijacking guard.</p>
+<p>Attempts are limited independently of the settings rules: five per record and
+IP in 180 seconds, then <code>429</code> <em>Too many attempts, please try again
+later with a new OTP.</em> Unknown, expired, wrong-collection or reused codes are
+<code>400</code> <em>Invalid or expired OTP.</em></p>
 
 <h2 id="oauth2">OAuth2</h2>
 <p>OAuth2 providers are configured per collection under
@@ -144,8 +149,7 @@ const auth = await pb.collection('users').authWithOTP(otpId, code);</code></pre>
 <code>displayName</code>, a <code>pkce</code> override and a free-form
 <code>extra</code> object for provider-specific settings such as OIDC's
 <code>jwksURL</code>/<code>issuers</code> or Microsoft's
-<code>idTokenEmailClaim</code>. Collection switch:
-<code>oauth2.enabled</code>.</p>
+<code>idTokenEmailClaim</code>.</p>
 <p>Ferrobase ships the same 32 providers as PocketBase v0.42.3:
 <code>apple</code>, <code>google</code>, <code>microsoft</code>,
 <code>yandex</code>, <code>facebook</code>, <code>instagram2</code>,
@@ -157,50 +161,52 @@ const auth = await pb.collection('users').authWithOTP(otpId, code);</code></pre>
 <code>trakt</code>, <code>twitch</code>, <code>patreon</code>,
 <code>strava</code>, <code>wakatime</code>, <code>livechat</code>,
 <code>mailcow</code>, <code>planningcenter</code>, plus generic OIDC slots
-<code>oidc</code>, <code>oidc2</code>, <code>oidc3</code>. Names are wire
-contract: the Instagram entry is <code>instagram2</code>, unknown names are
-rejected at validation time, and <code>mailcow</code>/OIDC need explicit
-endpoints. Each user-info response is normalized to id, email, name, username
-and avatar URL, mapped onto record fields by
-<code>oauth2.mappedFields</code>.</p>
-
-<h3 id="oauth2-redirect">Redirect URL and the redirect relay</h3>
-<p>Register <code>{PUBLIC_URL}/api/oauth2-redirect</code> with the provider
-(locally <code>http://127.0.0.1:8090/api/oauth2-redirect</code>). It accepts
-<code>GET</code> and <code>POST</code> — Apple posts a form because it uses
-<code>response_mode=form_post</code> — and does not exchange the code itself.
-Instead it finds the realtime subscription client whose id equals the
-<code>state</code>, checks that it is connected to the <code>@oauth2</code>
-topic, cross-checks the redirect IP against the IP that opened that connection,
-and relays <code>{state, code, error}</code> to it. The browser then lands on
-<code>/_/#/auth/oauth2-redirect-success</code> or
-<code>/_/#/auth/oauth2-redirect-failure</code>, so a missing or mismatched state
-never reaches the token exchange.</p>
-
-<h3 id="oauth2-flow">Authorization URL, state and PKCE</h3>
-<p>Start from <code>auth-methods</code>. Each provider entry contains a
-single-use <code>state</code> (30 alphanumeric characters) and, for PKCE
-providers, a <code>codeVerifier</code> to keep client-side. Open
-<code>provider.authURL + redirectURL</code> in a popup or a redirect; the URL
-already contains <code>response_type=code</code>, <code>client_id</code>,
-<code>scope</code>, <code>state</code> and, when enabled,
-<code>code_challenge</code>/<code>code_challenge_method=S256</code>, with an
-empty trailing <code>redirect_uri=</code> for the client to fill. PKCE is
-forwarded as the token endpoint's <code>code_verifier</code>.</p>
+<code>oidc</code>, <code>oidc2</code>, <code>oidc3</code>.</p>
+<p>Names are wire contract: the Instagram entry is <code>instagram2</code>,
+unknown names are rejected at validation time, and <code>mailcow</code>/OIDC need
+explicit endpoints. Each user-info response is normalized to id, email, name,
+username and avatar URL, mapped onto record fields by
+<code>oauth2.mappedFields</code>. The collection switch is
+<code>oauth2.enabled</code>.</p>
 
 <h3 id="oauth2-auth">Exchanging the code</h3>
-<div class="table-wrap"><table><thead><tr><th>Body field</th><th>Required</th><th>Meaning</th></tr></thead><tbody><tr><td><code>provider</code></td><td>yes</td><td>Enabled provider of the collection (max 100 characters)</td></tr><tr><td><code>code</code></td><td>yes</td><td>The authorization code from the callback</td></tr><tr><td><code>codeVerifier</code></td><td>for PKCE</td><td>The verifier returned by <code>auth-methods</code></td></tr><tr><td><code>redirectURL</code></td><td>recommended</td><td>Callback used in the authorization request; the deprecated <code>redirectUrl</code> alias is accepted</td></tr><tr><td><code>createData</code></td><td>no</td><td>Extra fields applied when a new auth record is created</td></tr></tbody></table></div>
+<p>Post the callback code and the exchange returns <code>token</code>,
+<code>record</code> and a <code>meta</code> object whose <code>isNew</code> says
+whether the account was created or reused:</p>
 <pre><code>curl -s -X POST http://127.0.0.1:8090/api/collections/users/auth-with-oauth2 \
   -H 'Content-Type: application/json' \
   -d '{"provider":"github","code":"&lt;code&gt;","codeVerifier":"&lt;verifier&gt;",
        "redirectURL":"http://127.0.0.1:8090/redirect.html",
        "createData":{"emailVisibility":true}}'</code></pre>
-<p>A successful exchange returns <code>token</code>, <code>record</code> and a
-<code>meta</code> object whose <code>isNew</code> says whether the account was
-created or reused. Failures surface as <em>Failed to fetch OAuth2 token.</em>,
-<em>Failed to fetch OAuth2 user.</em> or <em>Failed to authenticate.</em>, and
-body problems use the standard <code>{status, message, data}</code> envelope,
-including <code>validation_invalid_provider</code>.</p>
+<div class="table-wrap"><table><thead><tr><th>Body field</th><th>Required</th><th>Meaning</th></tr></thead><tbody><tr><td><code>provider</code></td><td>yes</td><td>Enabled provider of the collection (max 100 characters)</td></tr><tr><td><code>code</code></td><td>yes</td><td>The authorization code from the callback</td></tr><tr><td><code>codeVerifier</code></td><td>for PKCE</td><td>The verifier returned by <code>auth-methods</code></td></tr><tr><td><code>redirectURL</code></td><td>recommended</td><td>Callback used in the authorization request; the deprecated <code>redirectUrl</code> alias is accepted</td></tr><tr><td><code>createData</code></td><td>no</td><td>Extra fields applied when a new auth record is created</td></tr></tbody></table></div>
+<p>Failures surface as <em>Failed to fetch OAuth2 token.</em>, <em>Failed to
+fetch OAuth2 user.</em> or <em>Failed to authenticate.</em>, and body problems
+use the standard <code>{status, message, data}</code> envelope, including
+<code>validation_invalid_provider</code>.</p>
+
+<h3 id="oauth2-redirect">Redirect URL and the redirect relay</h3>
+<p>Register <code>{PUBLIC_URL}/api/oauth2-redirect</code> with the provider
+(locally <code>http://127.0.0.1:8090/api/oauth2-redirect</code>). It accepts
+<code>GET</code> and <code>POST</code> — Apple posts a form because it uses
+<code>response_mode=form_post</code> — and does not exchange the code itself.</p>
+<p>Instead it finds the realtime subscription client whose id equals the
+<code>state</code>, checks that it is connected to the <code>@oauth2</code>
+topic, cross-checks the redirect IP against the IP that opened that connection,
+and relays <code>{state, code, error}</code> to it.</p>
+<p>The browser then lands on <code>/_/#/auth/oauth2-redirect-success</code> or
+<code>/_/#/auth/oauth2-redirect-failure</code>, so a missing or mismatched state
+never reaches the token exchange.</p>
+
+<h3 id="oauth2-flow">Authorization URL, state and PKCE</h3>
+<p>Start from <code>auth-methods</code>. Each provider entry contains a single-use
+<code>state</code> (30 alphanumeric characters) and, for PKCE providers, a
+<code>codeVerifier</code> to keep client-side.</p>
+<p>Open <code>provider.authURL + redirectURL</code> in a popup or a redirect. The
+URL already contains <code>response_type=code</code>, <code>client_id</code>,
+<code>scope</code>, <code>state</code> and, when enabled,
+<code>code_challenge</code>/<code>code_challenge_method=S256</code>, with an
+empty trailing <code>redirect_uri=</code> for the client to fill.</p>
+<p>PKCE is forwarded as the token endpoint's <code>code_verifier</code>.</p>
 
 <h3 id="oauth2-linking">Account linking and <code>createData</code></h3>
 <p>The exchange resolves the target record in a fixed order:</p>
@@ -220,26 +226,27 @@ including <code>validation_invalid_provider</code>.</p>
 <code>recordRef</code>, <code>provider</code> and <code>providerId</code> rows,
 readable through the records API; the JS SDK adds
 <code>listExternalAuths(recordId)</code> and
-<code>unlinkExternalAuth(recordId, provider)</code>. Reusing an existing record
-carries PocketBase's pre-hijacking protections: an unverified record that is not
-the caller's own gets a random password and loses its previous links before the
-new link is written, and it is marked verified when the provider email matches
-(or the record has none). Set <code>createRule</code> accordingly: empty for
-public sign-up, narrower for invite-only deployments.</p>
+<code>unlinkExternalAuth(recordId, provider)</code>.</p>
 <pre><code>const auth = await pb.collection('users').authWithOAuth2Code(
   'github', code, codeVerifier, redirectURL, { emailVisibility: true }
 );
 const links = await pb.collection('users').listExternalAuths(auth.record.id);</code></pre>
+<p>Reusing an existing record carries PocketBase's pre-hijacking protections: an
+unverified record that is not the caller's own gets a random password and loses
+its previous links before the new link is written, and it is marked verified when
+the provider email matches (or the record has none).</p>
+<p>Set <code>createRule</code> accordingly: empty for public sign-up, narrower for
+invite-only deployments.</p>
 
-<h3 id="oauth2-web">Web integration example</h3>
+<h3 id="oauth2-web">Web integration</h3>
 <p>The all-in-one helper opens a popup, subscribes to the realtime relay and
 completes the exchange for you:</p>
 <pre><code>const auth = await pb.collection('users').authWithOAuth2({ provider: 'google' });
 console.log(auth.meta?.isNew, auth.record.email);</code></pre>
 <p>Without the helper, build links from
 <code>methods.oauth2.providers</code> with <code>p.authURL + redirectURL</code>
-and store the whole provider entry in <code>sessionStorage</code> on click. The
-redirect page compares <code>provider.state</code> with the returned
+and store the whole provider entry in <code>sessionStorage</code> on click.</p>
+<p>The redirect page compares <code>provider.state</code> with the returned
 <code>state</code>, then exchanges the code and saves the session:</p>
 <pre><code>const provider = JSON.parse(sessionStorage.getItem('provider'));
 const params = new URL(location).searchParams;
@@ -255,16 +262,14 @@ exchange.</p>
 <h2 id="mfa">Multi-factor authentication</h2>
 <p>MFA is per-collection: <code>mfa.enabled</code> turns it on,
 <code>mfa.duration</code> sets the session lifetime (default 600 seconds) and
-<code>mfa.rule</code> limits which records must use it — empty means everyone.
-The rule is a filter evaluated with the attempt's request macros, so
-<code>@request.context = "oauth2"</code> can force a second factor only for
-social logins, and a record field can exempt service accounts.</p>
-<p>The flow never introduces a new endpoint. The first factor succeeds and the
-API answers <code>401</code> with a body containing only
+<code>mfa.rule</code> limits which records must use it — empty means everyone.</p>
+<p>The rule is a filter evaluated with the attempt's request macros, so
+<code>@request.context = "oauth2"</code> can force a second factor only for social
+logins, and a record field can exempt service accounts.</p>
+<p>The flow never introduces a new endpoint. The first factor succeeds and the API
+answers <code>401</code> with a body containing only
 <code>{"mfaId":"..."}</code>. An <code>_mfas</code> row records the collection,
-record, method and creation time. The client then authenticates again through a
-<strong>different</strong> enabled method, passing the same <code>mfaId</code> in
-the JSON body or the query string:</p>
+record, method and creation time.</p>
 <pre><code>try {
   await pb.collection('users').authWithPassword(email, password);
 } catch (err) {
@@ -274,11 +279,15 @@ the JSON body or the query string:</p>
   const { otpId } = await pb.collection('users').requestOTP(email);
   await pb.collection('users').authWithOTP(otpId, code, { mfaId });
 }</code></pre>
-<p>The second factor can be password, OTP or OAuth2. Reusing the opening method is
+<p>The client authenticates again through a <strong>different</strong> enabled
+method, passing the same <code>mfaId</code> in the JSON body or the query string.
+The second factor can be password, OTP or OAuth2.</p>
+<p>Reusing the opening method is
 <code>400 A different authentication method is required.</code>; an unknown or
 expired id is <em>Invalid or expired MFA session.</em>, and an id for another
-record is <em>Invalid MFA session.</em> Success consumes the session and returns
-the normal token response; <code>__pbMFACleanup__</code> removes expired rows.</p>
+record is <em>Invalid MFA session.</em></p>
+<p>Success consumes the session and returns the normal token response;
+<code>__pbMFACleanup__</code> removes expired rows.</p>
 
 <h2 id="impersonation">Impersonation and API keys</h2>
 <p>Superusers can mint a token for any auth record, including another
@@ -289,38 +298,42 @@ superuser:</p>
   -d '{"duration": 3600}'</code></pre>
 <p><code>duration</code> is in seconds, must be zero or positive, and defaults to
 the collection's <code>authToken.duration</code> (or five days when that is
-unset). The response is a normal <code>{token, record}</code> pair. The token
-carries <code>refreshable: false</code>, so <code>auth-refresh</code> cannot
-extend it — it simply returns the same token until it expires. A negative
-duration is a validation error on <code>duration</code>.</p>
-<p>This is also how "API keys" work: there is no separate key object, so generate a
-long-lived impersonation token for a superuser and use it for server-to-server
-calls. Treat it as a root credential — it can read and modify everything, cannot
-be renewed, and is invalidated by changing that superuser's password or rotating
-the collection's auth token secret. Use one dedicated superuser per integration
-so a key can be revoked independently.</p>
+unset). The response is a normal <code>{token, record}</code> pair.</p>
+<p>The token carries <code>refreshable: false</code>, so
+<code>auth-refresh</code> cannot extend it — it simply returns the same token
+until it expires. A negative duration is a validation error on
+<code>duration</code>.</p>
+<p>This is also how "API keys" work: there is no separate key object, so generate
+a long-lived impersonation token for a superuser and use it for server-to-server
+calls.</p>
+<p>Treat it as a root credential — it can read and modify everything, cannot be
+renewed, and is invalidated by changing that superuser's password or rotating the
+collection's auth token secret. Use one dedicated superuser per integration so a
+key can be revoked independently.</p>
 
-<h2 id="tokens">Token types and claims</h2>
-<p>All record tokens are HS256 JWTs with PocketBase's claim names. The signing
-key is the record's <code>tokenKey</code> concatenated with the relevant
-collection secret (<code>authToken.secret</code> for auth tokens,
-<code>fileToken.secret</code> for file tokens, and one secret per email flow),
-so a token is only valid for the record and flow it was issued for.</p>
+<h2 id="tokens">Tokens and claims</h2>
+<p>All record tokens are HS256 JWTs with PocketBase's claim names. The signing key
+is the record's <code>tokenKey</code> concatenated with the relevant collection
+secret (<code>authToken.secret</code> for auth tokens, <code>fileToken.secret</code>
+for file tokens, and one secret per email flow), so a token is only valid for the
+record and flow it was issued for.</p>
 <h3 id="token-types">Token types</h3>
 <div class="table-wrap"><table><thead><tr><th>Type</th><th>Issued by</th><th>Default TTL</th></tr></thead><tbody><tr><td><code>auth</code></td><td>Every successful auth flow, and <code>auth-refresh</code></td><td>432,000 s (5 days)</td></tr><tr><td><code>file</code></td><td><code>POST /api/files/token</code>, for protected file URLs</td><td>180 s</td></tr><tr><td><code>verification</code></td><td><code>request-verification</code> email links</td><td>86,400 s (24 h)</td></tr><tr><td><code>passwordReset</code></td><td><code>request-password-reset</code> email links</td><td>1,800 s (30 min)</td></tr><tr><td><code>emailChange</code></td><td><code>request-email-change</code> email links</td><td>1,800 s (30 min)</td></tr></tbody></table></div>
 <p>Durations live in the collection options (<code>authToken</code>,
 <code>fileToken</code>, <code>verificationToken</code>,
 <code>passwordResetToken</code>, <code>emailChangeToken</code>).
 <code>authToken</code> and <code>fileToken</code> fall back to their defaults when
-zero; a zero email-flow duration issues an already expired token.
-<code>POST /api/files/token</code> is the only endpoint using the short-lived
+zero; a zero email-flow duration issues an already expired token.</p>
+<p><code>POST /api/files/token</code> is the only endpoint using the short-lived
 <code>file</code> type: it exchanges the current auth token for one that can be
 appended to protected file URLs as <code>?token=</code>.</p>
 <h3 id="token-claims">Claims</h3>
 <div class="table-wrap"><table><thead><tr><th>Claim</th><th>Present in</th><th>Value</th></tr></thead><tbody><tr><td><code>id</code>, <code>type</code>, <code>exp</code></td><td>all</td><td>Record id, token type and Unix-seconds expiry</td></tr><tr><td><code>collectionId</code></td><td>all record tokens</td><td>Owning collection id</td></tr><tr><td><code>refreshable</code></td><td>auth tokens</td><td><code>true</code> for normal logins, <code>false</code> for impersonation</td></tr><tr><td><code>email</code> / <code>newEmail</code></td><td>email flows</td><td>Address the link was issued for / the address being confirmed</td></tr></tbody></table></div>
-<p>There is no separate "refresh token": refreshing re-issues an
-<code>auth</code> token with <code>refreshable: true</code>. Tokens are sent as
+<p>There is no separate "refresh token": refreshing re-issues an <code>auth</code>
+token with <code>refreshable: true</code>. Tokens are sent as
 <code>Authorization: &lt;token&gt;</code>; <code>Bearer</code> is accepted too.</p>
+<p>To sign out, discard the token locally with <code>pb.authStore.clear()</code>;
+server-side, nothing is revoked until the <code>tokenKey</code> rotates.</p>
 
 <h2 id="refresh">Refresh and expiry</h2>
 <p><code>auth-refresh</code> requires a valid token from the collection in the
@@ -332,15 +345,16 @@ record data.</p>
 <p>This is also the supported token check, since there is no verification route:
 an invalid or expired token gets <code>401</code>, and a token from another
 collection gets <code>403</code> <em>The request requires auth record from
-{collection} collection.</em> A non-refreshable token is returned unchanged,
-which is what makes impersonation tokens expire on schedule.</p>
+{collection} collection.</em></p>
+<p>A non-refreshable token is returned unchanged, which is what makes
+impersonation tokens expire on schedule.</p>
 <h3 id="revocation">Revocation</h3>
-<p>Refreshing does not invalidate previously issued tokens. Revocation requires
-a <code>tokenKey</code> change, which happens automatically when a password is
-reset or changed, an email change is confirmed, verification completes with
-password auth disabled, or the collection's <code>authRule</code> is edited
-(rotating <code>authToken.secret</code> and with it every token of the
-collection, superusers included).</p>
+<p>Refreshing does not invalidate previously issued tokens. Revocation requires a
+<code>tokenKey</code> change, which happens automatically when a password is reset
+or changed, an email change is confirmed, verification completes with password
+auth disabled, or the collection's <code>authRule</code> is edited (rotating
+<code>authToken.secret</code> and with it every token of the collection,
+superusers included).</p>
 <p>A token-key rotation also deletes the record's pending OTPs and detaches its
 live realtime connections; rotating <code>authToken.secret</code> drops the
 collection's realtime clients. Deleting a record revokes its tokens implicitly,
@@ -349,74 +363,85 @@ because the signing key no longer exists.</p>
 <h2 id="email-flows">Email flows</h2>
 <p>Verification, password reset and email change are request/confirm pairs.
 Verification and password-reset requests never disclose whether an address
-exists, and confirms answer <code>204</code> on success — v0.42.3 returns no auth
-token from them, so the client logs in again after a reset.</p>
+exists, and confirms answer <code>204</code> on success.</p>
+<p>v0.42.3 returns no auth token from a confirm, so the client logs in again after
+a reset.</p>
 <div class="table-wrap"><table><thead><tr><th>Flow</th><th>Request body</th><th>Confirm body</th></tr></thead><tbody><tr><td>Verification</td><td><code>email</code></td><td><code>token</code></td></tr><tr><td>Password reset</td><td><code>email</code></td><td><code>token</code>, <code>password</code>, <code>passwordConfirm</code></td></tr><tr><td>Email change</td><td><code>newEmail</code> (auth required)</td><td><code>token</code>, <code>password</code></td></tr></tbody></table></div>
 <h3 id="email-verification">Verification</h3>
 <p><code>request-verification</code> mails unverified records only; an unknown
 address, an already verified record or a request inside the resend window still
-answers <code>204</code>. <code>confirm-verification</code> checks the
-<code>verification</code> token, sets <code>verified = true</code>, and is
-idempotent. If password auth is disabled it also assigns a random password and
-rotates <code>tokenKey</code>, so an email-only account cannot be pre-hijacked
-with an attacker-chosen password.</p>
+answers <code>204</code>.</p>
+<p><code>confirm-verification</code> checks the <code>verification</code> token,
+sets <code>verified = true</code>, and is idempotent. If password auth is
+disabled it also assigns a random password and rotates <code>tokenKey</code>, so
+an email-only account cannot be pre-hijacked with an attacker-chosen password.</p>
 <h3 id="email-password-reset">Password reset</h3>
 <p><code>request-password-reset</code> requires password auth and sends a
-<code>passwordReset</code> token. The confirm call validates
-<code>password</code>/<code>passwordConfirm</code> against the field constraints
-(field minimum, 255 characters, bcrypt's 71-byte limit), replaces the hash,
-rotates <code>tokenKey</code> — revoking all sessions — and marks the record
-verified when the token was issued for its current email.</p>
+<code>passwordReset</code> token.</p>
+<p>The confirm call validates <code>password</code>/<code>passwordConfirm</code>
+against the field constraints (field minimum, 255 characters, bcrypt's 71-byte
+limit), replaces the hash, rotates <code>tokenKey</code> — revoking all sessions —
+and marks the record verified when the token was issued for its current email.</p>
 <h3 id="email-change">Email change</h3>
 <p><code>request-email-change</code> requires a token for a record of the same
 collection. It rejects an empty, malformed, unchanged or already-taken
 <code>newEmail</code> and mails the link to the <strong>new</strong> address,
-while <code>{RECORD:*}</code> placeholders still render the old record.
-<code>confirm-email-change</code> needs the token and current password,
+while <code>{RECORD:*}</code> placeholders still render the old record.</p>
+<p><code>confirm-email-change</code> needs the token and current password,
 re-checks that the address is still free, writes <code>email</code>, sets
 <code>verified = true</code> and rotates <code>tokenKey</code>, invalidating old
 tokens.</p>
 <h3 id="email-templates">Templates and resend limits</h3>
 <p>Each collection owns <code>verificationTemplate</code>,
 <code>resetPasswordTemplate</code>, <code>confirmEmailChangeTemplate</code> and
-<code>otp.emailTemplate</code>. Placeholders: <code>{APP_NAME}</code>,
-<code>{APP_URL}</code>, <code>{RECORD:fieldName}</code>, <code>{TOKEN}</code>,
-<code>{OTP}</code>, <code>{OTP_ID}</code> and <code>{ALERT_INFO}</code>.
-Delivery uses <code>settings.smtp</code>; see <a
+<code>otp.emailTemplate</code>.</p>
+<p>Placeholders: <code>{APP_NAME}</code>, <code>{APP_URL}</code>,
+<code>{RECORD:fieldName}</code>, <code>{TOKEN}</code>, <code>{OTP}</code>,
+<code>{OTP_ID}</code> and <code>{ALERT_INFO}</code>. Delivery uses
+<code>settings.smtp</code>; see <a
 href="/ferrobase/docs/going-to-production/#smtp">Going to production</a>.</p>
 <p>Verification and password reset send at most once per record per two minutes.
 A repeat inside the window answers <code>204</code> without sending, so the first
-token stays valid; verification arms the window even when delivery fails,
-password reset only after a successful send. Email-change sends synchronously
-and answers <code>400 Failed to request email change.</code> on transport
-failure.</p>
+token stays valid.</p>
+<p>Verification arms the window even when delivery fails, password reset only
+after a successful send. Email-change sends synchronously and answers
+<code>400 Failed to request email change.</code> on transport failure.</p>
 
 <h2 id="rules">authRule and manageRule</h2>
 <p>Two rules in a collection's auth options are unrelated to the five CRUD
 rules:</p>
 <div class="table-wrap"><table><thead><tr><th>Rule</th><th>Controls</th><th>Default</th></tr></thead><tbody><tr><td><code>authRule</code></td><td>Whether a record may authenticate at all. Checked after the credentials, OTP or OAuth2 exchange succeed, and again on every refresh</td><td>empty (everyone)</td></tr><tr><td><code>manageRule</code></td><td>Which non-superuser may manage other records of this auth collection: change their email or password, set <code>verified</code>, and see their email</td><td><code>null</code> (nobody)</td></tr></tbody></table></div>
-<p>A <code>null</code> <code>authRule</code> denies authentication to everyone
-but superusers; an empty string allows any record that proves its credentials; a
+<p>A <code>null</code> <code>authRule</code> denies authentication to everyone but
+superusers; an empty string allows any record that proves its credentials; a
 non-empty expression is evaluated against the authenticating record, with the
-usual request macros available. A common pattern is
-<code>@request.auth.id != "" || verified = true</code>-style gating on a
-<code>status</code> field, or <code>disabled = false</code> to block banned
-accounts:</p>
+usual request macros available.</p>
+<p>A common pattern is <code>@request.auth.id != "" || verified = true</code>-style
+gating on a <code>status</code> field, or <code>disabled = false</code> to block
+banned accounts:</p>
 <pre><code>authRule:   "disabled = false"
 manageRule: "@request.auth.id != \"\" &amp;&amp; role = \"admin\""</code></pre>
 <p>Because <code>authRule</code> participates in every login, changing it is
 security-sensitive: saving a collection with a different <code>authRule</code>
-rotates the auth token secret and invalidates all outstanding tokens. An
-<code>authRule</code> denial is <code>403</code>; a rule that cannot be compiled
-is treated the same way, because the safe default is to refuse authentication.</p>
-<p><code>manageRule</code> does not grant record access — <code>viewRule</code> and
-<code>updateRule</code> still decide that — but once a caller reaches a record, a
-matching <code>manageRule</code> lifts the owner-only restrictions: password and
-email can be written without the old password, <code>verified</code> can be set
-directly, and the email is shown even when <code>emailVisibility</code> is false.
-Hidden fields stay hidden, and an empty <code>manageRule</code> manages nothing.</p>
+rotates the auth token secret and invalidates all outstanding tokens.</p>
+<p>An <code>authRule</code> denial is <code>403</code>; a rule that cannot be
+compiled is treated the same way, because the safe default is to refuse
+authentication.</p>
+<p><code>manageRule</code> does not grant record access — <code>viewRule</code>
+and <code>updateRule</code> still decide that — but once a caller reaches a
+record, a matching <code>manageRule</code> lifts the owner-only restrictions:
+password and email can be written without the old password, <code>verified</code>
+can be set directly, and the email is shown even when
+<code>emailVisibility</code> is false.</p>
+<p>Hidden fields stay hidden, and an empty <code>manageRule</code> manages
+nothing.</p>
 
 <h2 id="errors">Error reference</h2>
+<p>The messages you are most likely to branch on:</p>
 <div class="table-wrap"><table><thead><tr><th>Status</th><th>Message</th><th>When</th></tr></thead><tbody><tr><td>400</td><td>Failed to authenticate.</td><td>Wrong identity/password, rejected OAuth2 record, failed MFA rule</td></tr><tr><td>400</td><td>Invalid or expired OTP.</td><td>Unknown, expired, reused or wrong-collection OTP</td></tr><tr><td>400</td><td>Invalid or expired MFA session. / Invalid MFA session. / A different authentication method is required.</td><td>MFA state machine violations</td></tr><tr><td>401</td><td>The request requires valid record authorization token.</td><td>Missing or invalid token</td></tr><tr><td>401</td><td><code>{"mfaId":"..."}</code></td><td>First factor accepted, second factor required</td></tr><tr><td>403</td><td>The request doesn't satisfy the collection requirements to authenticate.</td><td><code>authRule</code> rejected the record</td></tr><tr><td>403</td><td>superuser IP is not whitelisted</td><td>Superuser login outside <code>superuserIPs</code></td></tr><tr><td>429</td><td>Too many attempts, please try again later with a new OTP.</td><td>OTP attempt limit</td></tr></tbody></table></div>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Auth endpoints are also covered by <code>settings.rateLimits</code>: the default <code>auth</code> tag rule is 2 requests per 3 seconds and the global <code>/api/</code> rule is 300 per 10 seconds. Rate limiting is disabled by default.</p></div></div>
+
+<h2 id="limits">Limits and security</h2>
+<p>Auth endpoints are also covered by <code>settings.rateLimits</code>: the
+default <code>auth</code> tag rule is 2 requests per 3 seconds and the global
+<code>/api/</code> rule is 300 per 10 seconds. Rate limiting is disabled by
+default.</p>
 <div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>Auth tokens are bearer credentials: serve the API over TLS, keep <code>authToken.duration</code> short, and never ship superuser tokens to browsers. Ownership and role rules are covered in <a href="/ferrobase/docs/api-rules-and-filters/">API rules and filters</a>.</p></div></div>

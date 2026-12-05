@@ -1,18 +1,34 @@
 <h1>API Collections</h1>
 <p class="lede">Collection endpoints read and mutate the schema: the physical
 SQLite table or view, the field list, the per-rule authorization expressions and
-the type-specific options. Every route in this page requires a superuser token
-and answers with the collection object or the paginated envelope.</p>
+the type-specific options.</p>
+<p>Use them to provision a schema from a deployment script, or to change fields,
+rules and indexes without the dashboard. Every route here requires a superuser
+token and answers with the collection object or the paginated envelope.</p>
+<p><strong>Quick Links:</strong> <a href="#list">List your collections</a> &middot;
+<a href="#collection-model">Collection JSON shape</a> &middot;
+<a href="#limits">Limits</a></p>
+<pre><code>curl -s http://127.0.0.1:8090/api/collections/posts \
+  -H &quot;Authorization: $SUPERUSER_TOKEN&quot;
+
+{ &quot;id&quot;: &quot;pbc_1125843985&quot;, &quot;system&quot;: false, &quot;type&quot;: &quot;base&quot;,
+  &quot;name&quot;: &quot;posts&quot;, &quot;fields&quot;: [ ... ], &quot;indexes&quot;: [ ... ],
+  &quot;listRule&quot;: &quot;&quot;, &quot;viewRule&quot;: &quot;&quot;, &quot;createRule&quot;: &quot;@request.auth.id != &#x27;&#x27;&quot; }</code></pre>
 
 <h2 id="endpoints">Endpoints</h2>
 <div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th><th>Success</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/collections</code></td><td>Paginated list</td><td><code>200</code></td></tr><tr><td>POST</td><td><code>/api/collections</code></td><td>Create</td><td><code>200</code></td></tr><tr><td>GET</td><td><code>/api/collections/{collection}</code></td><td>View by id or name</td><td><code>200</code></td></tr><tr><td>PATCH</td><td><code>/api/collections/{collection}</code></td><td>Update</td><td><code>200</code></td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}</code></td><td>Delete</td><td><code>204</code></td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}/truncate</code></td><td>Delete all records</td><td><code>204</code></td></tr><tr><td>PUT</td><td><code>/api/collections/import</code></td><td>Bulk upsert</td><td><code>204</code></td></tr><tr><td>GET</td><td><code>/api/collections/meta/scaffolds</code></td><td>Base/auth/view templates</td><td><code>200</code></td></tr><tr><td>GET</td><td><code>/api/collections/meta/oauth2-providers</code></td><td>Provider metadata</td><td><code>200</code></td></tr><tr><td>POST</td><td><code>/api/collections/meta/dry-run-view</code></td><td>Validate a view query</td><td><code>200</code></td></tr></tbody></table></div>
 <p><code>{collection}</code> accepts either the collection id (<code>pbc_...</code>,
 except the bootstrap <code>users</code> collection, which keeps the legacy
 <code>_pb_users_auth_</code> id) or its name; both resolve through the same
-cache lookup, so a rename is immediately visible under the new name. <code>OPTIONS</code> on any of these
-paths answers <code>204</code> with no body, and a method the route does not
-register answers <code>404</code> rather than <code>405</code>.</p>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Record CRUD under <code>/api/collections/{collection}/records</code> is documented in <a href='/ferrobase/docs/api-records/'>API Records</a>; the filter and rule grammar shared by both pages is documented in <a href='/ferrobase/docs/api-rules-and-filters/'>API rules and filters</a>.</p></div></div>
+cache lookup, so a rename is immediately visible under the new name.</p>
+<p><code>OPTIONS</code> on any of these paths answers <code>204</code> with no
+body, and a method the route does not register answers <code>404</code> rather
+than <code>405</code>.</p>
+<p>Record CRUD under <code>/api/collections/{collection}/records</code> is
+documented in <a href='/ferrobase/docs/api-records/'>API Records</a>; the filter
+and rule grammar shared by both pages is documented in
+<a href='/ferrobase/docs/api-rules-and-filters/'>API rules and filters</a>.</p>
+
 
 <h2 id="collection-model">The collection JSON shape</h2>
 <p>Every single-collection response — view, create, update — returns the same
@@ -46,8 +62,8 @@ client can send back exactly what it received.</p>
 API never returns it. The five token secrets (<code>authToken.secret</code>,
 <code>passwordResetToken.secret</code>, <code>emailChangeToken.secret</code>,
 <code>verificationToken.secret</code>, <code>fileToken.secret</code>) and each
-OAuth2 provider's <code>clientSecret</code> are stripped from responses. A
-<code>PATCH</code> that omits a secret keeps the stored one; a
+OAuth2 provider's <code>clientSecret</code> are stripped from responses.</p>
+<p>A <code>PATCH</code> that omits a secret keeps the stored one; a
 <code>PATCH</code> that submits a non-empty secret replaces it (submitting an
 empty string is a validation error, not an omission). Because a
 client cannot read the old value back, treat every save of these keys as a
@@ -90,7 +106,8 @@ dry-run</a>.</p>
 base collections <code>_mfas</code>, <code>_otps</code>,
 <code>_externalAuths</code> and <code>_authOrigins</code> — while the default
 auth collection <code>users</code> is <strong>not</strong> a system collection
-(its id is the legacy <code>_pb_users_auth_</code>). For the five system
+(its id is the legacy <code>_pb_users_auth_</code>).</p>
+<p>For the five system
 collections, type, name, system flag and the five API rules cannot be changed
 through <code>PATCH</code>, and <code>DELETE</code> refuses them outright. They
 are still listed by <code>GET /api/collections</code> and readable by id or
@@ -180,8 +197,8 @@ plus the date macros <code>@now</code>, <code>@yesterday</code>,
 <code>@monthStart</code>, <code>@monthEnd</code>, <code>@yearStart</code>,
 <code>@yearEnd</code> and the numeric ones (<code>@second</code>,
 <code>@minute</code>, <code>@hour</code>, <code>@day</code>,
-<code>@weekday</code>, <code>@month</code>, <code>@year</code>).
-<code>@request.*</code> and <code>@collection.*</code> are not resolvable here;
+<code>@weekday</code>, <code>@month</code>, <code>@year</code>).</p>
+<p><code>@request.*</code> and <code>@collection.*</code> are not resolvable here;
 both fail with a 400.</p>
 
 <p>The list and view endpoints read <code>page</code>, <code>perPage</code>,
@@ -205,7 +222,8 @@ relying on a trimmed body.</p>
 <code>{"status":404,"message":"The requested resource wasn't found.","data":{}}</code>
 for an unknown id or name. A collection that exists in the database but not in
 the in-memory cache is reported as <code>404</code> because the lookup only
-reads the cache. The reverse is not a 404 for <code>GET</code>: a phantom cache
+reads the cache.</p>
+<p>The reverse is not a 404 for <code>GET</code>: a phantom cache
 entry left behind by a rolled back write is still served from memory with
 <code>200</code>; only <code>PATCH</code> and <code>DELETE</code> re-probe the
 <code>_collections</code> row and turn such an entry into <code>404</code> until
@@ -275,7 +293,11 @@ server has already filled generated ids, system fields, normalised index table
 names and timestamps. The physical table, its columns and its indexes are
 created in the same transaction as the <code>_collections</code> row, so a
 failed table sync rolls the row back and leaves no cache entry behind.</p>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Sending an explicit <code>id</code> is allowed. It must be a <code>\w</code> string of at most 100 characters; a malformed or over-long id uses the usual <code>id</code> format/length validation codes, while an id that is already taken yields <code>data.id</code> with <code>validation_invalid_or_existing_id</code>.</p></div></div>
+<p>Sending an explicit <code>id</code> is allowed. It must be a <code>\w</code>
+string of at most 100 characters; a malformed or over-long id uses the usual
+<code>id</code> format/length validation codes, while an id that is already
+taken yields <code>data.id</code> with
+<code>validation_invalid_or_existing_id</code>.</p>
 
 <h3 id="create-auth">Create an auth collection</h3>
 <p>An auth collection is created through the same route. The submitted field
@@ -418,7 +440,8 @@ existing column instead of dropping and recreating it.</p>
 <h3 id="update-rename">Rename and data preservation</h3>
 <p>A collection rename renames the physical table and rewrites the index table
 names in the same save. A field rename is carried out through a temporary
-column name so that two fields swapping names cannot collide. Existing records
+column name so that two fields swapping names cannot collide.</p>
+<p>Existing records
 keep their data unless a field is actually removed. Changing a field's type is
 rejected, so no value rewriting ever happens on update; switching between
 single-value and multiple-value storage (for example lowering
@@ -441,12 +464,16 @@ HTTP/1.1 204 No Content</code></pre>
 the collection's upload directory and detaches the realtime clients that
 authenticated against it. It pre-scans relation references <strong>before</strong>
 the write transaction; if any collection still points at the target, the delete
-is refused. A system collection answers <code>400</code> with
+is refused.</p>
+<p>A system collection answers <code>400</code> with
 <code>Failed to delete collection.</code>; a referenced collection answers
 <code>400</code> with
 <code>Failed to delete collection probably due to existing reference in &lt;names&gt;.</code>
 (names sorted by collection name); an unknown name answers <code>404</code>.</p>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Reference pre-scan landed.</strong> The check runs outside the write transaction (SQLite's <code>SQLITE_LOCKED</code> reason), produces the message and ordering described above, and the collection cache is only reloaded after the transaction commits. Remove or re-point relation fields first; there is no force-delete.</p></div></div>
+<p>The reference check runs outside the write transaction (SQLite's
+<code>SQLITE_LOCKED</code> reason), produces the message and ordering described
+above, and the collection cache is only reloaded after the transaction commits.
+Remove or re-point relation fields first; there is no force-delete.</p>
 
 <h2 id="truncate">Truncate</h2>
 <pre><code>curl -s -i -X DELETE http://127.0.0.1:8090/api/collections/posts/truncate \
@@ -506,7 +533,8 @@ array of objects; anything else answers <code>400</code> with
 <code>An error occurred while validating the submitted data.</code> with
 <code>data.collections</code> when the array is missing or empty.
 <code>deleteMissing</code> must be a boolean; a missing or <code>null</code>
-value means <code>false</code>. There is no <code>?dryRun</code> parameter: a
+value means <code>false</code>.</p>
+<p>There is no <code>?dryRun</code> parameter: a
 <code>dryRun</code> query flag is ignored and the import still runs.</p>
 <h3 id="import-matching">Matching and merging</h3>
 <p>Each entry is matched against the existing schema by <code>id</code> first
@@ -547,13 +575,15 @@ does not mention. Omitting <code>fields</code> on an entry while the flag is set
 keeps only the system fields, which drops the user columns and their values.</p>
 <h3 id="import-transaction">One transaction, views last</h3>
 <p>The entire import — deletes, row upserts, table syncs, index creation and
-view creation — runs inside one transaction. A failure rolls the writes back
+view creation — runs inside one transaction.</p>
+<p>A failure rolls the writes back
 and reloads the collections cache from the committed state, with one
 exception: when the very first save failed there is no
 completion callback to undo the cache publication, so the uncommitted row can
 stay visible through <code>GET /api/collections/{name}</code> until the next
 collection save (a <code>PATCH</code> or <code>DELETE</code> of that phantom
-entry answers <code>404</code>). View collections are saved after the base and
+entry answers <code>404</code>).</p>
+<p>View collections are saved after the base and
 auth collections because their query may reference collections created by the
 same request; after the commit, every view is re-derived from the new schema
 and the ones whose fields changed are resaved.</p>
@@ -648,13 +678,15 @@ configured.</p>
 up to ten sample records. The derived <code>id</code> field is
 <code>system: true</code>, and every sample record is prefixed with the
 temporary probe collection's <code>collectionId</code> and
-<code>collectionName</code> (both vary per request). A missing or <code>null</code>
+<code>collectionName</code> (both vary per request).</p>
+<p>A missing or <code>null</code>
 <code>query</code>, or a non-string value, fails request binding with
 <code>400</code> and the generic
 <code>An error occurred while loading the submitted data.</code> with empty
 <code>data</code>; a present but blank string gives <code>data.query</code> with
 <code>validation_required</code>, and a value over 5000 characters gives
-<code>validation_length_too_long</code>. The derivation is the same code path
+<code>validation_length_too_long</code>.</p>
+<p>The derivation is the same code path
 the collection create/update uses, so the preview and the stored schema cannot
 disagree. Errors answer <code>400</code> with
 <code>Invalid view query. Raw error: </code> followed by the parser or SQLite
@@ -667,7 +699,8 @@ transaction as the row write. The operations, in order:</p>
 <p>All of it is transactional. A failure at any step — an index over a missing
 column, a duplicate index name, a table name that collides with an internal
 table such as <code>_migrations</code> — rolls the row and the DDL back
-together. The sync helper is nesting-aware: when a collection is saved inside
+together.</p>
+<p>The sync helper is nesting-aware: when a collection is saved inside
 an already open transaction (the import endpoint, or a batch), it uses a
 <code>SAVEPOINT</code> instead of a second <code>BEGIN</code>, keeping the
 outer transaction in control of the commit.</p>
@@ -746,7 +779,8 @@ above: <code>authRule</code> is an extra record constraint checked before a
 token is issued (<code>""</code> allows any record of the collection,
 <code>null</code> disables the collection's authentication entirely), and
 <code>manageRule</code> grants its matching records management rights over the
-other auth records of the same collection. When MFA is enabled, its
+other auth records of the same collection.</p>
+<p>When MFA is enabled, its
 <code>mfa.rule</code> is validated as well and is exposed at
 <code>data.mfa.rule</code>.</p>
 
@@ -811,7 +845,8 @@ appears in <code>meta/oauth2-providers</code>, a non-empty
 <code>clientId</code> and a non-empty <code>clientSecret</code>; duplicates
 yield <code>validation_duplicated_provider</code>, unknown names
 <code>validation_missing_provider</code>. With OAuth2 disabled the provider
-entries are stored without those checks. Optional keys override the
+entries are stored without those checks.</p>
+<p>Optional keys override the
 provider's endpoints (<code>authURL</code>, <code>tokenURL</code>,
 <code>userInfoURL</code>), force <code>pkce</code> on or off, set
 <code>displayName</code> and carry a free-form <code>extra</code> object that is
@@ -872,7 +907,8 @@ constraints it can infer), persists that list, normalises the query and creates
 the SQLite view in the same transaction. Because the field list is derived, a
 view's schema follows its source tables when the view is saved again — views
 that were not part of an import are re-derived automatically after a schema
-change. <code>PATCH</code>ing a view's <code>fields</code> is pointless: the
+change.</p>
+<p><code>PATCH</code>ing a view's <code>fields</code> is pointless: the
 derived list replaces whatever was submitted.</p>
 <p><code>POST /api/collections/meta/dry-run-view</code> is the preview path. It
 runs the same derivation and then samples ten rows, so an editor can show the
@@ -900,11 +936,16 @@ object that is either empty or a tree of field errors.</p>
 <div class="table-wrap"><table><thead><tr><th>Status</th><th>When</th><th>Message</th></tr></thead><tbody><tr><td><code>200</code></td><td>list/view/create/update/scaffolds/providers/dry-run</td><td>—</td></tr><tr><td><code>204</code></td><td>delete/truncate/import, and every <code>OPTIONS</code></td><td>empty body</td></tr><tr><td><code>400</code></td><td>validation failure, malformed body, failed DDL, bad view query, invalid truncate</td><td><code>Failed to create collection.</code>, <code>Failed to update collection.</code>, <code>Failed to load the submitted data due to invalid formatting.</code>, <code>Failed to delete collection.</code>, <code>Failed to import collections.</code>, <code>View collections cannot be truncated since they don't store their own records.</code>, <code>Invalid view query. Raw error: ...</code></td></tr><tr><td><code>401</code></td><td>no bearer token; an unparsable/expired one on <code>GET</code>/<code>HEAD</code></td><td><code>The request requires valid record authorization token.</code></td></tr><tr><td><code>401</code></td><td>an invalid/expired token on <code>POST</code>/<code>PATCH</code>/<code>DELETE</code> (the global middleware rejects before the handler)</td><td><code>Missing or invalid authentication.</code></td></tr><tr><td><code>403</code></td><td>a valid token that does not belong to a superuser</td><td><code>The authorized record is not allowed to perform this action.</code></td></tr><tr><td><code>404</code></td><td>unknown collection, or a method the route does not register</td><td><code>The requested resource wasn't found.</code> — or <code>File not found.</code> for a <code>GET</code> on the truncate path</td></tr><tr><td><code>500</code></td><td>cache/database failure while loading a row</td><td><code>Something went wrong while processing your request.</code></td></tr></tbody></table></div>
 <p>Two details matter when writing client code. A generic 400 carries the raw
 reason only in the request log, not in the body: the message is the status
-default, so do not parse it — read <code>data</code> instead. And a permission
+default, so do not parse it — read <code>data</code> instead.</p>
+<p>A permission
 problem is a <code>404</code> for records but a <code>403</code> here: the
 collection endpoints authenticate before anything else, so an anonymous request
 is always <code>401</code> and a non-superuser token is always
 <code>403</code>.</p>
+
+<h2 id="limits">Limits</h2>
+<p>Hard bounds that schema validation and the list endpoint enforce:</p>
+<div class="table-wrap"><table><thead><tr><th>Bound</th><th>Value</th></tr></thead><tbody><tr><td>Collection <code>name</code></td><td>1&ndash;255 characters, <code>\w</code> only, cannot contain <code>_via_</code></td></tr><tr><td>Explicit collection <code>id</code></td><td>A <code>\w</code> string of at most 100 characters</td></tr><tr><td>Field <code>help</code></td><td>At most 300 characters</td></tr><tr><td><code>text</code> field <code>max</code></td><td><code>0</code> means the 5000-character default</td></tr><tr><td>File <code>maxSize</code></td><td><code>0</code> means 5 MB</td></tr><tr><td>List <code>perPage</code></td><td>1&ndash;1000; a non-integer is a <code>400</code></td></tr><tr><td>List <code>sort</code></td><td>At most 8 expressions of 255 characters each</td></tr><tr><td>List <code>filter</code></td><td>At most 3500 characters</td></tr><tr><td>Dry-run <code>query</code></td><td>At most 5000 characters; samples at most 10 rows</td></tr><tr><td>Token durations</td><td>10&ndash;94,670,856 seconds; every secret is 30&ndash;255 characters</td></tr><tr><td><code>otp</code> / <code>mfa</code> durations</td><td>10&ndash;86,400 seconds; <code>otp.length</code> at least 4</td></tr><tr><td>View query</td><td>One <code>SELECT</code> or <code>WITH ... SELECT</code> that returns an <code>id</code> column, with no <code>*</code> projection</td></tr></tbody></table></div>
 
 <h2 id="related">Related</h2>
 <ul>

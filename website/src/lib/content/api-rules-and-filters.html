@@ -2,13 +2,23 @@
 <p class="lede">Rules and filters use the same PocketBase expression language: a
 single parser powers collection rules, <code>?filter=</code>, sort resolution and
 realtime subscription filters.</p>
+<p>Reach for it when you need to gate access to a collection or narrow a list;
+the same expression serves both.</p>
+<p><strong>Quick Links:</strong> <a href="#syntax">Filter syntax</a> &middot;
+<a href="#macros">Request macros</a> &middot;
+<a href="#common-recipes">Common recipes</a></p>
+<pre><code>curl -s -G &quot;http://127.0.0.1:8090/api/collections/posts/records&quot; \
+  --data-urlencode &#x27;filter=published = true &amp;&amp; owner = @request.auth.id&#x27;
+
+# the same expression as a collection rule:
+listRule: &quot;published = true &amp;&amp; owner = @request.auth.id&quot;</code></pre>
+
+<h2 id="rules">Rule semantics</h2>
 <p>A rule is a boolean filter expression evaluated per request against a record.
 Because the expression is also a filter, a <code>listRule</code> such as
 <code>status = "active"</code> both grants access and limits the rows returned.
 Superusers bypass rules entirely, which is why the five collection rules are
 locked by default.</p>
-
-<h2 id="rules">Rule semantics</h2>
 <p>Every collection has five rules. Each is either <code>null</code>, an empty
 string, or a filter expression:</p>
 <div class="table-wrap"><table><thead><tr><th>Rule</th><th>Applied to</th><th>Denied request</th></tr></thead><tbody><tr><td><code>listRule</code></td><td>List and search; non-matching rows are omitted, and the rule is AND-ed with <code>?filter=</code></td><td><code>403</code> when locked, <code>200</code> with an empty list when the filter matches nothing</td></tr><tr><td><code>viewRule</code></td><td>Single-record view, protected file downloads and expanded relations</td><td><code>404</code></td></tr><tr><td><code>createRule</code></td><td>Create, evaluated against the submitted data</td><td><code>400 Failed to create record.</code></td></tr><tr><td><code>updateRule</code></td><td>Update and patch</td><td><code>404</code></td></tr><tr><td><code>deleteRule</code></td><td>Delete</td><td><code>404</code></td></tr></tbody></table></div>
@@ -21,7 +31,8 @@ described below.</p>
 runs against a synthetic one-row record containing the submitted values and
 <code>NULL</code> for fields that were not submitted; <code>verified</code> is
 forced to <code>false</code> and a temporary id is used, so a create rule cannot
-be satisfied by manager flags. An <strong>update rule</strong> runs against the
+be satisfied by manager flags.</p>
+<p>An <strong>update rule</strong> runs against the
 existing stored row, not the merged result — the patch is visible only through
 <code>@request.body.*</code>:</p>
 <pre><code>// Deny a self-service status escalation: the old row has status "draft",
@@ -49,7 +60,8 @@ title ~ "iron" || tags ?= "rust"
 matches prefixes, while <code>_</code> is escaped and matched literally. SQLite's
 <code>LIKE</code> is case-insensitive for ASCII only, so accented letters need
 <code>:lower</code> on the field plus a lowercase literal, or a normalized copy of
-the field. There is no <code>in (...)</code>, arithmetic or unary
+the field.</p>
+<p>There is no <code>in (...)</code>, arithmetic or unary
 <code>!</code> operator; use explicit comparisons and parentheses instead.</p>
 
 <h2 id="modifiers">Field modifiers</h2>
@@ -76,7 +88,8 @@ example allowing a record to be read when expanding a relation but not directly:
 <p><code>@request.body.*</code> sees the payload as submitted (arrays and nested
 objects compare as their JSON text) and is available to create, update, OAuth2,
 MFA and batch rules; on update it contains only the patch, not the merged
-record. For relation fields, <code>@request.body.author.name</code> joins the
+record.</p>
+<p>For relation fields, <code>@request.body.author.name</code> joins the
 referenced collection and compares against the submitted relation ids, so a
 payload cannot smuggle a mismatched id. Missing request keys resolve to
 <code>NULL</code>, not a compile error, which keeps rules working for requests
@@ -147,11 +160,13 @@ paths apart. A list or view rule is evaluated for each batch of records a
 realtime subscription asks about, using a mock GET request whose headers and
 query come from the subscription and whose context is <code>realtime</code>;
 subscriptions whose filter references hidden fields or a joined collection
-without a <code>listRule</code> are denied. Record expansion evaluates the target
+without a <code>listRule</code> are denied.</p>
+<p>Record expansion evaluates the target
 collection's <code>viewRule</code> with context <code>expand</code> and the
 caller's identity, so a user cannot read through a relation what they cannot read
 directly. Protected file downloads use <code>viewRule</code> with context
-<code>protectedFile</code>, or accept a short-lived file token instead. Each item
+<code>protectedFile</code>, or accept a short-lived file token instead.</p>
+<p>Each item
 in a <code>POST /api/batch</code> request runs its normal rules under context
 <code>batch</code>, with the item's own method and payload, so batching never
 bypasses access control.</p>
@@ -169,7 +184,8 @@ bypasses access control.</p>
 <code>403 Only superusers can filter by @request.</code> (the message names the
 macro that was used), and an unknown or hidden field returns the generic
 <code>400 {"status":400,"message":"Something went wrong while processing your
-request.","data":{}}</code>. Expansion enforces the target collection's
+request.","data":{}}</code>.</p>
+<p>Expansion enforces the target collection's
 <code>viewRule</code> for the caller; a path that cannot be resolved is dropped
 from <code>expand</code> instead of failing the request.</p>
 
@@ -223,4 +239,11 @@ indexing for. A few guidelines:</p>
 indexed query slow. Check the query plan with <code>EXPLAIN QUERY PLAN</code> on
 the compiled statement when a rule combines several relation paths.</p>
 <div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>Rules are compiled with hidden-field access for collection rules and with it disabled for non-superuser client filters. A rule that references a hidden field still works; the same expression pasted into <code>?filter=</code> returns the generic <code>400</code>.</p></div></div>
-<div class="alert alert-warning"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.5h.01"/></svg></span><div class="alert-body"><p>A locked rule is not an error state you can debug from the client. If a request unexpectedly returns <code>403</code> for a list or <code>404</code> for a record, check the rule on the collection first, then whether the record matches it. Rules never fall back to "allow" on a compile error.</p></div></div>
+<p>A locked rule is not an error state you can debug from the client. If a
+request unexpectedly returns <code>403</code> for a list or <code>404</code> for
+a record, check the rule on the collection first, then whether the record
+matches it. Rules never fall back to "allow" on a compile error.</p>
+
+<h2 id="limits">Limits</h2>
+<p>Bounds and non-features to design around:</p>
+<div class="table-wrap"><table><thead><tr><th>Bound</th><th>Value</th></tr></thead><tbody><tr><td><code>?filter=</code> length</td><td>At most 3,500 characters</td></tr><tr><td><code>expand</code> depth</td><td>Nested up to 6 levels</td></tr><tr><td><code>page</code> / <code>perPage</code></td><td>Defaults 1 / 30; <code>perPage</code> capped at 1000; non-numeric values are <code>400</code></td></tr><tr><td>Client filters</td><td>A non-superuser <code>filter</code> or <code>sort</code> naming <code>@request.</code> or <code>@collection.</code> is <code>403</code>; a hidden field is the generic <code>400</code></td></tr><tr><td>Operators</td><td>No <code>in (...)</code>, arithmetic or unary <code>!</code></td></tr><tr><td>Time macros</td><td>No <code>@weekStart</code>/<code>@weekEnd</code>, <code>@dayStart</code>/<code>@dayEnd</code> or bare <code>@week</code></td></tr><tr><td>Functions</td><td>Only <code>strftime(...)</code> and <code>geoDistance(...)</code>; <code>@random</code> and <code>@rowid</code> are sort keys only</td></tr><tr><td><code>:changed</code></td><td>Accepted by the parser but not implemented — do not rely on it in update rules</td></tr><tr><td>Realtime subscriptions</td><td>Denied when the filter references hidden fields or a joined collection without a <code>listRule</code></td></tr><tr><td>Compile errors</td><td>A rule that fails to compile fails the request; it never falls back to "allow"</td></tr></tbody></table></div>

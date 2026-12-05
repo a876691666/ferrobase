@@ -1,22 +1,32 @@
 <h1>API Records</h1>
-<p class="lede">Records are the rows of a collection, and the record endpoints are
-the part of the API most clients touch first. Every action takes the collection
-id or name in the path, the same
+<p class="lede">Records are the rows of a collection. These endpoints read and
+write them under <code>/api/collections/{collection}/records</code>.</p>
+<p>Reach for them whenever a client lists, views, creates, updates or deletes a
+row. Every action takes the collection id or name in the path and the same
 <code>filter</code>/<code>sort</code>/<code>expand</code>/<code>fields</code>
-parameters on the query string, and answers with the record object or the
-paginated envelope. The examples below use the official
-<code>pocketbase</code> SDK where one exists and plain HTTP otherwise.</p>
+parameters on the query string.</p>
+<p><strong>Quick Links:</strong> <a href="#list">Fetch your first page</a> &middot;
+<a href="#endpoints">Endpoint inventory</a> &middot;
+<a href="#errors">Error envelope</a></p>
+<pre><code>curl -s &quot;http://127.0.0.1:8090/api/collections/posts/records?perPage=2&quot; \
+  -H &quot;Authorization: $TOKEN&quot;
+
+{ &quot;page&quot;: 1, &quot;perPage&quot;: 2, &quot;totalItems&quot;: 137, &quot;totalPages&quot;: 69,
+  &quot;items&quot;: [ { &quot;id&quot;: &quot;7k3m9q1tz0abcd&quot;, &quot;title&quot;: &quot;Rust in production&quot; } ] }</code></pre>
 
 <h2 id="endpoints">Endpoints</h2>
+<p>Examples use the official <code>pocketbase</code> SDK where one exists and
+plain HTTP otherwise. The response is either the record object or the paginated
+envelope.</p>
 <div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/collections/{collection}/records</code></td><td>List and search records</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/records</code></td><td>Create one record</td></tr><tr><td>GET</td><td><code>/api/collections/{collection}/records/{id}</code></td><td>View one record</td></tr><tr><td>PATCH</td><td><code>/api/collections/{collection}/records/{id}</code></td><td>Partially update one record</td></tr><tr><td>DELETE</td><td><code>/api/collections/{collection}/records/{id}</code></td><td>Delete one record</td></tr><tr><td>POST</td><td><code>/api/batch</code></td><td>Several record operations in one transaction</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/impersonate/{id}</code></td><td>Mint a static token for another auth record (superusers only)</td></tr><tr><td>GET</td><td><code>/api/collections/{collection}/auth-methods</code></td><td>Which login methods an auth collection offers</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-with-password</code></td><td>Password login</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-with-oauth2</code></td><td>OAuth2 login</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-otp</code></td><td>Send a one-time code</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-with-otp</code></td><td>OTP login (also the MFA second factor)</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/auth-refresh</code></td><td>Extend the current auth token</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-verification</code> / <code>confirm-verification</code></td><td>Verify an auth record email</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-password-reset</code> / <code>confirm-password-reset</code></td><td>Reset a forgotten password</td></tr><tr><td>POST</td><td><code>/api/collections/{collection}/request-email-change</code> / <code>confirm-email-change</code></td><td>Change the email of a signed-in record</td></tr></tbody></table></div>
 <p>A <code>{collection}</code> segment accepts either the collection id
 (<code>pbc_1217859034</code>) or its name (<code>posts</code>). Unknown
 collections answer <code>404</code>, with a message that depends on the method:
 <code>POST</code> and <code>PATCH</code> report
 <code>Missing or invalid collection context.</code> while <code>GET</code> and
-<code>DELETE</code> report <code>Missing collection context.</code>. The
-asymmetry comes from the body-limit middleware, which is bound only on the
-write routes, and is reproduced deliberately.</p>
+<code>DELETE</code> report <code>Missing collection context.</code></p>
+<p>That asymmetry comes from the body-limit middleware, which is bound only on
+the write routes, and is reproduced deliberately.</p>
 
 <h2 id="authentication">Authentication and rules</h2>
 <h3 id="auth-header">The Authorization header</h3>
@@ -31,8 +41,8 @@ what a guest may see.</p>
 <p>A non-empty but unusable token (bad signature, wrong collection, expired,
 or a token whose record rotated its <code>tokenKey</code>) is rejected before
 any handler runs, with <code>401</code> and
-<code>{&quot;status&quot;:401,&quot;message&quot;:&quot;Missing or invalid authentication.&quot;,&quot;data&quot;:{}}</code>.
-The one exception is <code>auth-refresh</code>, which owns its own message and
+<code>{&quot;status&quot;:401,&quot;message&quot;:&quot;Missing or invalid authentication.&quot;,&quot;data&quot;:{}}</code>.</p>
+<p>The one exception is <code>auth-refresh</code>, which owns its own message and
 answers <code>401 The request requires valid record authorization token.</code>
 so a client can tell &quot;your session died, log in again&quot; from &quot;this route
 needs a session&quot;.</p>
@@ -51,11 +61,16 @@ source of confusion when reading the API responses:</p>
 <code>{&quot;status&quot;:403,&quot;message&quot;:&quot;Only superusers can perform this action.&quot;,&quot;data&quot;:{}}</code>.
 A <code>null</code> rule is not the same as an empty string: <code>&quot;&quot;</code>
 opens the action to everyone, including guests.</p>
-<div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p>View, update and delete answer <code>404</code> rather than <code>403</code> when the rule excludes a record. That is intentional: an attacker probing record ids cannot distinguish &quot;no such row&quot; from &quot;not yours&quot;. Only a <code>null</code> rule, which is visible in the schema anyway, returns <code>403</code>.</p></div></div>
+<p>View, update and delete answer <code>404</code> rather than <code>403</code>
+when the rule excludes a record. That is intentional: an attacker probing record
+ids cannot distinguish &quot;no such row&quot; from &quot;not yours&quot;. Only a
+<code>null</code> rule, which is visible in the schema anyway, returns
+<code>403</code>.</p>
 <p>Create is the odd one out. The submitted body is validated as a form for
 every caller, so a create rule that evaluates to false surfaces as a form
 failure: <code>400 Failed to create record.</code> with an empty <code>data</code>
-object, because a rule failure has no field to blame. The body is parsed
+object, because a rule failure has no field to blame.</p>
+<p>The body is parsed
 <em>before</em> the nil-rule gate, so a malformed JSON body on a
 superuser-only collection answers <code>400</code>, not <code>403</code>.</p>
 <p>Superusers bypass list, view, create, update and delete rules entirely,
@@ -87,7 +102,8 @@ a field with <code>&quot;hidden&quot;: true</code>, directly or through a
 relation path such as <code>author.secret</code>, is rejected with
 <code>400</code> and the generic
 <code>Something went wrong while processing your request.</code> body; the
-parser detail goes to the server log only. Superusers may filter and sort on
+parser detail goes to the server log only.</p>
+<p>Superusers may filter and sort on
 hidden fields, and a projection cannot re-expose a hidden field (see
 <a href="#list-fields">fields</a>).</p>
 
@@ -121,8 +137,8 @@ projection are all query parameters on the same URL.</p>
 }</code></pre>
 <p>Every serialized record carries <code>collectionId</code> and
 <code>collectionName</code> in addition to its schema fields, unless a
-<code>fields</code> projection excludes them.
-<code>created</code> and <code>updated</code> are ordinary autodate fields, so
+<code>fields</code> projection excludes them.</p>
+<p><code>created</code> and <code>updated</code> are ordinary autodate fields, so
 they appear when the collection declares them: the built-in <code>users</code>
 and <code>_superusers</code> collections do, and so does anything created with
 the dashboard's default field set. A collection created through the API with an
@@ -174,7 +190,8 @@ the specials <code>@random</code> and <code>@rowid</code>:</p>
 <p>An unknown field, a hidden field for a non-superuser, a macro such as
 <code>@now</code>, an empty key (<code>sort=,</code> or <code>sort=-</code>) or
 a stray token (<code>sort=author.name desc</code>) answers <code>400</code>
-with the generic envelope. Without a <code>sort</code> parameter the query
+with the generic envelope.</p>
+<p>Without a <code>sort</code> parameter the query
 orders by <code>_rowid_</code>: rows come back in insertion order
 (<code>@rowid</code> ascending) for base and auth collections. View
 collections have no rowid, so their order is whatever SQLite's query plan
@@ -189,7 +206,8 @@ levels; deeper segments are ignored rather than rejected:</p>
 ?expand=author.org,comments_via_post.author</code></pre>
 <p>The stored relation value is untouched: a single relation keeps the related
 id string, a multi relation keeps its id array, and <code>expand.author</code>
-is added next to it. A related record is only expanded when the requesting
+is added next to it.</p>
+<p>A related record is only expanded when the requesting
 user may view it under that collection's <code>viewRule</code> (evaluated with
 <code>@request.context = &quot;expand&quot;</code>); a denied target is simply
 absent from <code>expand</code> instead of failing the request, so expansion
@@ -259,7 +277,8 @@ common ways to break that:</p>
 </ul>
 <p>The third case needs a tie-break as well. Sorting by <code>tags.kind</code>
 on a multi-value relation orders each post by its first tag and, without a
-second key, leaves posts that share a kind in an arbitrary order. The page query
+second key, leaves posts that share a kind in an arbitrary order.</p>
+<p>The page query
 is deduplicating
 (<code>SELECT DISTINCT post.* ... ORDER BY tag.kind</code>) so that a page never
 repeats a post and no post vanishes between pages. That only fixes duplicates,
@@ -522,10 +541,11 @@ is the original filename with its path components removed (so a crafted
 <code>filename=&quot;../../evil.png&quot;</code> lands as
 <code>evil_&lt;rand&gt;.png</code>), snake-cased and lowercased
 (<code>myCover Photo.PNG</code> becomes <code>my_cover_photo_&lt;rand&gt;.PNG</code>),
-capped at 100 bytes. Double extensions survive (<code>a.tar.gz</code> keeps
+capped at 100 bytes.</p>
+<p>Double extensions survive (<code>a.tar.gz</code> keeps
 <code>.tar.gz</code>), a name too short to be useful gets an extra random
-prefix, and a name that is entirely non-ASCII falls back to a random base with
-the extension detected from the content when possible. Browsers sending
+prefix, and a name entirely non-ASCII falls back to a random base with the
+extension detected from the content when possible. Browsers sending
 <code>blob</code> or an empty filename still yield a usable name, and a
 zero-byte part is accepted and stored rather than rejected.</p>
 <p>Field options bound the upload: <code>maxSize</code> per file (default 5
@@ -582,7 +602,8 @@ collection too).</p>
 }</code></pre>
 <p>The record is serialized as its own owner, so its email is always visible
 here even when <code>emailVisibility</code> is off. Hidden fields stay hidden
-unless the caller is a superuser. Tokens are HS256 JWTs carrying the record id,
+unless the caller is a superuser.</p>
+<p>Tokens are HS256 JWTs carrying the record id,
 the collection id, a <code>refreshable</code> flag and a five-day default
 lifetime (the collection's <code>authToken.duration</code> overrides it). They
 are signed with the collection's auth secret plus the record's
@@ -609,7 +630,8 @@ freshly authenticated user as the request auth.</p>
 (the log carries <code>invalid login credentials</code>). Missing fields are a
 different, field-level <code>400</code> with
 <code>An error occurred while validating the submitted data.</code> and
-<code>identity</code>/<code>password</code> entries. If the collection's
+<code>identity</code>/<code>password</code> entries.</p>
+<p>If the collection's
 <code>authRule</code> excludes the record, the response is
 <code>403 The request doesn&#x27;t satisfy the collection requirements to
 authenticate.</code> even with correct credentials. With MFA enabled the
@@ -627,7 +649,8 @@ JSON.</p>
 envelope. It is not a no-op: the current <code>authRule</code> is re-evaluated
 before the token is minted, so a record that stopped satisfying the rule (for
 example an unverified user after verification was made mandatory) can no longer
-refresh. Token-key rotation invalidates the old token; refreshing with a revoked
+refresh.</p>
+<p>Token-key rotation invalidates the old token; refreshing with a revoked
 token answers <code>401 The request requires valid record authorization token.</code>
 A token from another auth collection answers
 <code>403 The request requires auth record from &lt;collection&gt; collection.</code>
@@ -652,8 +675,8 @@ The response shape:</p>
 <code>state</code>, an <code>authURL</code> whose
 <code>redirect_uri</code> is left empty for the client to append, an
 <code>authUrl</code> alias kept for older clients, and the PKCE triple
-<code>codeVerifier</code>/<code>codeChallenge</code>/<code>codeChallengeMethod</code>.
-The legacy <code>authProviders</code> array mirrors those entries without the
+<code>codeVerifier</code>/<code>codeChallenge</code>/<code>codeChallengeMethod</code>.</p>
+<p>The legacy <code>authProviders</code> array mirrors those entries without the
 logo. <code>usernamePassword</code> and <code>emailPassword</code> are derived
 booleans for pre-0.23 clients.</p>
 
@@ -662,7 +685,8 @@ booleans for pre-0.23 clients.</p>
 and always answers <code>204</code> for a well-formed address, whether or not a
 record exists, whether or not it is already verified, and whether or not the
 resend window is open. That is deliberate: the endpoint must not become an
-account oracle. Only an invalid or oversized address fails, with
+account oracle.</p>
+<p>Only an invalid or oversized address fails, with
 <code>400</code> and a field-level <code>email</code> error. A second request
 for the same record inside the two-minute resend window is a silent
 <code>204</code> that sends nothing. <code>_superusers</code> is exempt
@@ -672,8 +696,8 @@ from the verification email and answers <code>204</code>. An empty token is a
 field-level <code>validation_required</code>; an expired or malformed token is
 a field-level <code>validation_invalid_token</code> (<code>Invalid or expired
 token.</code>) under the
-<code>An error occurred while validating the submitted data.</code> envelope.
-Confirming twice is harmless: an already-verified record is left untouched,
+<code>An error occurred while validating the submitted data.</code> envelope.</p>
+<p>Confirming twice is harmless: an already-verified record is left untouched,
 with no <code>updated</code> bump. When password auth is disabled for the
 collection, a successful verification also rotates the token key, closing a
 pre-hijacking window.</p>
@@ -698,7 +722,8 @@ when password auth is off. <code>confirm-password-reset</code> validates
 together (<code>validation_required</code>, the collection's password
 <code>min</code> and a 255-character cap, and
 <code>passwordConfirm: validation_values_mismatch</code> when they differ),
-then answers <code>204</code>; a bad token is a field-level
+then answers <code>204</code>.</p>
+<p>A bad token is a field-level
 <code>validation_invalid_token</code> (<code>Invalid or expired token.</code>)
 under the <code>An error occurred while validating the submitted data.</code>
 envelope. A successful reset rotates <code>tokenKey</code>, so existing
@@ -718,7 +743,8 @@ token.</code>; a token from another auth collection gets <code>403</code>.
 <code>newEmail</code> is validated as an email of at most 255 characters, must
 differ from the current address
 (<code>validation_not_in_invalid</code>) and must not already belong to another
-record (<code>validation_invalid_new_email</code>). The confirmation mail goes
+record (<code>validation_invalid_new_email</code>).</p>
+<p>The confirmation mail goes
 to the <em>new</em> address and fails loudly if SMTP cannot deliver it
 (<code>400 Failed to request email change.</code>), unlike the other flows.</p>
 <p><code>confirm-email-change</code> takes
@@ -728,8 +754,8 @@ the token alone is not enough, the current password must also be supplied
 token from taking over the account. Success <code>204</code>; an expired token
 is a field-level <code>validation_invalid_token</code> (<code>Invalid or expired
 token.</code>) under the
-<code>An error occurred while validating the submitted data.</code> envelope.
-<code>_superusers</code> cannot
+<code>An error occurred while validating the submitted data.</code> envelope.</p>
+<p><code>_superusers</code> cannot
 use either endpoint (<code>400 All superusers can change their emails
 directly.</code>).</p>
 
@@ -746,14 +772,16 @@ curl -s -X POST &quot;http://127.0.0.1:8090/api/collections/users/auth-with-otp&
 <p><code>request-otp</code> answers <code>200</code> with an
 <code>otpId</code> for every well-formed address; an unknown address receives a
 synthetic id of the same shape so the endpoint stays non-enumerable. The code is
-emailed, stored only as a bcrypt hash, and is single-use. At most the ten most
+emailed, stored only as a bcrypt hash, and is single-use.</p>
+<p>At most the ten most
 recent codes per record are kept; beyond that the newest row is reused and no
 mail is sent. <code>403 The collection is not configured to allow OTP
 authentication.</code> when OTP is off.</p>
 <p><code>auth-with-otp</code> takes the id plus the code in the
 <code>password</code> field (the code is carried there, not in a <code>code</code>
 field) and returns the standard <code>{token, record}</code> envelope. A wrong, expired or
-unknown id/code pair is <code>400 Invalid or expired OTP.</code> Attempts are
+unknown id/code pair is <code>400 Invalid or expired OTP.</code></p>
+<p>Attempts are
 limited to five per 180 seconds per record and client IP, after which the sixth
 attempt answers <code>429 Too many attempts, please try again later with a new
 OTP.</code> — a limiter on top of, and independent of, the general rate limiter.</p>
@@ -776,7 +804,8 @@ returned code on the server or client:</p>
 <code>codeVerifier</code> is required when the provider uses PKCE,
 <code>redirectURL</code> must match the one used in the redirect, and
 <code>createData</code> is merged into a first-time record when the provider
-account is new. The response is the usual <code>{token, record}</code>.
+account is new.</p>
+<p>The response is the usual <code>{token, record}</code>.
 <code>403 The collection is not configured to allow OAuth2 authentication.</code>
 when OAuth2 is off, and a field-level <code>400</code> with
 <code>provider</code>/<code>code</code> entries for missing input. A record that
@@ -792,11 +821,11 @@ an auth token.</p>
 { &quot;token&quot;: &quot;...&quot;, &quot;record&quot;: { ... } }</code></pre>
 <p>Superuser only. <code>duration</code> is optional, counts seconds, and must
 be zero or positive; zero means &quot;use the collection's auth token
-duration&quot; (five days when unset). The minted token is
-<em>non-refreshable</em>: calling <code>auth-refresh</code> with it returns the
-same token instead of extending the session, so impersonation cannot outlive
-its window. A non-superuser caller gets
-<code>403 The authorized record is not allowed to perform this action.</code>;
+duration&quot; (five days when unset).</p>
+<p>The minted token is <em>non-refreshable</em>: calling
+<code>auth-refresh</code> with it returns the same token instead of extending
+the session, so impersonation cannot outlive its window. A non-superuser caller
+gets <code>403 The authorized record is not allowed to perform this action.</code>;
 a missing token is <code>401</code>; a negative duration is
 <code>400</code> with
 <code>duration: validation_min_greater_equal_than_required</code>; an unknown
@@ -883,12 +912,11 @@ the failing item nested under its index:</p>
     }
   }
 }</code></pre>
-<p>Only record actions are accepted: <code>POST .../records</code>,
-<code>PATCH .../records/{id}</code>, <code>DELETE .../records/{id}</code>, and
-the upsert <code>PUT .../records</code> whose body carries an <code>id</code>
-(create when missing, update when present). Anything else is reported under that
-item's index as <code>400 Something went wrong while processing your request.</code>
-Each item may carry its own <code>url</code> query string
+<p>Only record actions are accepted:</p>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Action</th></tr></thead><tbody><tr><td><code>POST</code></td><td><code>.../records</code></td><td>Create one record</td></tr><tr><td><code>PATCH</code></td><td><code>.../records/{id}</code></td><td>Update one record</td></tr><tr><td><code>DELETE</code></td><td><code>.../records/{id}</code></td><td>Delete one record</td></tr><tr><td><code>PUT</code></td><td><code>.../records</code></td><td>Upsert: create when the body carries no <code>id</code>, update when it does</td></tr></tbody></table></div>
+<p>Anything else is reported under that item's index as
+<code>400 Something went wrong while processing your request.</code></p>
+<p>Each item may carry its own <code>url</code> query string
 (<code>?expand=author</code> works) and its own <code>headers</code>, but the
 auth state is the outer request's: a per-item <code>Authorization</code> header
 is ignored, and every item's rules run against the same caller, with
@@ -899,7 +927,8 @@ and files use <code>requests.0.cover</code> or <code>requests[0].cover</code>
 keys. A body that is neither JSON nor multipart answers
 <code>400 Failed to read the submitted batch data.</code>; more items than
 <code>maxRequests</code> answers <code>400 Invalid batch request data.</code>
-with a <code>requests: validation_length_too_long</code> entry. Realtime events
+with a <code>requests: validation_length_too_long</code> entry.</p>
+<p>Realtime events
 for a batch are emitted only after the transaction commits, so a rolled-back
 batch broadcasts nothing.</p>
 <p>In the SDK:</p>
@@ -916,7 +945,8 @@ under the topic the client subscribed to. The record in the event is serialized
 by the same visibility rules as an HTTP response, evaluated against
 <em>that subscriber's</em> auth and the subscription's own
 <code>fields</code>/<code>expand</code> options, so a hidden field or another
-user's email cannot leak through SSE. Delivery is gated twice: a record topic
+user's email cannot leak through SSE.</p>
+<p>Delivery is gated twice: a record topic
 (<code>posts/{id}</code>) is admitted by the collection's <code>viewRule</code>,
 a collection or wildcard topic by its <code>listRule</code>, and the
 subscription's own <code>filter</code> must then match the record. A filter that
@@ -960,6 +990,10 @@ windows (a login window, a create window, a batch window, a general
 <code>/api/</code> window) and a limited request gets <code>429</code> with no
 <code>Retry-After</code> header. The OTP attempt
 limiter described above is separate and always active.</p>
+
+<h2 id="limits">Limits</h2>
+<p>Hard bounds worth knowing before you design around them:</p>
+<div class="table-wrap"><table><thead><tr><th>Bound</th><th>Value</th></tr></thead><tbody><tr><td>Record ids</td><td>15 characters from <code>[a-z0-9]</code> by default; a client-supplied id is served by the same route</td></tr><tr><td><code>page</code> / <code>perPage</code></td><td>Defaults 1 / 30; <code>perPage</code> is clamped to 1000</td></tr><tr><td><code>expand</code> depth</td><td>6 levels; deeper segments are ignored rather than rejected</td></tr><tr><td>Record write body</td><td>32 MiB plus the collection's file, JSON and editor maxima; beyond that <code>413 Request entity too large.</code></td></tr><tr><td>File field</td><td><code>maxSize</code> default 5 MiB, <code>maxSelect</code> default 1</td></tr><tr><td>Auth token lifetime</td><td>5 days by default, overridden by <code>authToken.duration</code></td></tr><tr><td>File token lifetime</td><td>180 seconds by default, one per signed-in record</td></tr><tr><td>Batch</td><td><code>maxRequests</code> 50, 3-second processing timeout, 128 MiB body; disabled by default</td></tr><tr><td>OTP</td><td>Ten most recent codes per record; five attempts per 180 seconds per record and client IP</td></tr><tr><td>Verification and reset resend</td><td>Two-minute per-record window; a repeat answers <code>204</code> and sends nothing</td></tr><tr><td>Rate limiting</td><td>Off in the default settings; the OTP attempt limiter is separate and always active</td></tr></tbody></table></div>
 
 <h2 id="scope">Scope and related pages</h2>
 <p>This page covers record CRUD, batch and the auth-record endpoints. The MFA
