@@ -2,6 +2,13 @@
 <p class="lede">Migrations are Rust functions compiled into the binary and recorded
 in <code>_migrations</code> under PocketBase's file naming, so the data directory
 stays readable by the Go binary.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#register">Register a migration</a> &mdash; one file name and two
+      closures.</li>
+  <li><a href="#order">Ordering and rollback</a> &mdash; register order wins, and
+      what a failure leaves applied.</li>
+</ul>
 <h2 id="register">Register a migration</h2>
 <p>A migration is a <code>ferrobase_db::Migration</code> value: a stable
 <code>file</code> name plus two function pointers that receive a

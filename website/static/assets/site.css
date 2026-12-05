@@ -1051,6 +1051,55 @@ kbd {
   font-size: 0.85em;
 }
 
+/* "On this page": the heading map for long reference pages.
+   Kept inline (above the article) rather than as a right-hand column so it works
+   at every breakpoint without touching the page grid. */
+.page-toc {
+  margin: 22px 0 30px;
+  padding: 14px 18px;
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--accent-line);
+  border-radius: 6px;
+  background: var(--base);
+}
+.page-toc-title {
+  margin: 0 0 8px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted, #7a7263);
+}
+.page-toc ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  columns: 2;
+  column-gap: 28px;
+}
+.page-toc li {
+  margin: 0 0 4px;
+  break-inside: avoid;
+  line-height: 1.45;
+}
+.page-toc-h3 {
+  padding-left: 14px;
+  font-size: 0.94em;
+}
+.page-toc a {
+  color: var(--text, inherit);
+  text-decoration: none;
+}
+.page-toc a:hover {
+  color: var(--accent, inherit);
+  text-decoration: underline;
+}
+@media (max-width: 720px) {
+  .page-toc ul {
+    columns: 1;
+  }
+}
+
 .docs-footer {
   display: flex;
   justify-content: flex-end;

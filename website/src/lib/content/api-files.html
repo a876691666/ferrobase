@@ -2,6 +2,13 @@
 <p class="lede">Files are uploaded through record requests and downloaded from
 <code>/api/files/...</code>, with short-lived tokens, thumbnails and byte-range
 streaming.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#download">Download a stored file</a> &mdash; one GET, with
+  <code>thumb</code> and <code>download</code> flags.</li>
+  <li><a href="#rules">Protected files</a> &mdash; token-only access, rules
+  checked per download.</li>
+</ul>
 <h2 id="endpoints">Endpoints</h2>
 <div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>POST</td><td><code>/api/files/token</code></td><td>Mint a short-lived file token for the caller</td></tr><tr><td>GET</td><td><code>/api/files/{collection}/{recordId}/{filename}</code></td><td>Download or stream one stored file</td></tr></tbody></table></div>
 <p><code>{collection}</code> accepts a name or an id; <code>{filename}</code> is

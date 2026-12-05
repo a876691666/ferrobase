@@ -1,6 +1,13 @@
 <h1>API Crons</h1>
 <p class="lede">Cron jobs expose PocketBase's scheduler as a read-only list plus
 an immediate-run trigger. Schedules use standard five-field cron expressions.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#response">List the scheduled jobs</a> &mdash; one GET, a bare
+  array.</li>
+  <li><a href="#schedules">How scheduling works</a> &mdash; five fields, one
+  tick a minute.</li>
+</ul>
 <h2 id="endpoints">Endpoints</h2>
 <div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead><tbody><tr><td>GET</td><td><code>/api/crons</code></td><td>List the registered jobs</td></tr><tr><td>POST</td><td><code>/api/crons/{id}</code></td><td>Fire one job now and return <code>204</code></td></tr></tbody></table></div>
 <p>Both endpoints are superuser-only. There is no create, update or delete

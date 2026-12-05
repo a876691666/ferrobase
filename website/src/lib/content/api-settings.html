@@ -2,6 +2,13 @@
 <p class="lede">Application settings are one JSON row in <code>_params</code>,
 exposed to superusers as <code>/api/settings</code>. Reads are redacted, updates
 are partial merges, and validation runs on the merged result.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#patch">Change a setting</a> &mdash; one PATCH, merged then
+  validated.</li>
+  <li><a href="#keys">Settings keys</a> &mdash; what each part of the object
+  means.</li>
+</ul>
 <h2 id="read">List settings</h2>
 <pre><code>GET /api/settings
 Authorization: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...</code></pre>

@@ -1,6 +1,13 @@
 <h1>How to use Ferrobase</h1>
 <p class="lede">From a fresh binary to a running API and dashboard in a few
 commands &mdash; then point an existing PocketBase client at it.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#serve">Run the server</a> &mdash; one command, then a healthy
+      <code>/api/health</code>.</li>
+  <li><a href="#first-run">What the first start creates</a> &mdash; data directory,
+      bootstrap schema, installer placeholder.</li>
+</ul>
 <h2 id="serve">Run the server</h2>
 <pre><code>./ferrobase serve --http 127.0.0.1:8090 --dir pb_data
 

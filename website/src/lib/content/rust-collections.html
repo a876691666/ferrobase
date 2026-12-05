@@ -2,6 +2,13 @@
 <p class="lede">Collections are the application schema. The cache is an atomic
 snapshot; saving a collection syncs the physical table in the same
 transaction.</p>
+<p><strong>Quick Links</strong></p>
+<ul>
+  <li><a href="#save">Save a collection</a> &mdash; build the
+      <code>Collection</code>, validate it, then write the table.</li>
+  <li><a href="#fields">Fields and indexes</a> &mdash; the collection model and how
+      field ids stay stable.</li>
+</ul>
 <h2 id="read">Read the schema</h2>
 <pre><code>let collections = app.collections();
 
