@@ -22,8 +22,9 @@
 2. 重量页面在**渲染层**把白名单里的章节变成**抽屉**（`<details>`/`<summary>`）：进页全部收起，
    展开时把 URL hash 写成该节 id（PocketBase 的实际行为），标题行可带从节内请求示例推断出的
    HTTP 方法标签。`content/*.html` **一个字节都不改**。
-3. 白名单是**页 + 章节锚点**的显式清单（`drawerSections`），只折「自成一体的条目」
-   （端点、方法簇、hook 类别），不折连贯解释与参考表。
+3. 白名单是**页 + 章节锚点**的显式清单（`drawerSections`），只折**条目集合**：章节下
+   有 2 个以上各自带标题、能独立阅读的条目（端点、方法簇、hook 类别、设置键组、字段类型组）；
+   单张表或单段解释不折。
 
 ## User Stories
 
@@ -52,12 +53,12 @@
 
 ### 导航形态
 
-- **右侧固定大纲栏**：桌面（≥1080px）为正文右侧 200px 的 sticky 列，标题 “On this page”；
+- **右侧固定大纲栏**：桌面（>1080px）为正文右侧 200px 的 sticky 列，标题 “On this page”；
   只列 `h2`/`h3`，`h3` 缩进。条目数 < 4 时不渲染（沿用现有阈值）。
 - **折叠节只列一级**：被折叠的节在大纲里只出现它自己的标题行；它内部的 `h3` 不进大纲
   （展开后也不进）。渲染时即可确定，不做 JS 重排。
 - **滚动高亮**：IntersectionObserver 观察当前页的可见标题，高亮最近的一条；无 JS 时退化为静态列表。
-- **窄屏（<1080px）**：大纲变成正文顶部的一个原生 `<details>`（label “On this page”），
+- **窄屏（≤1080px）**：大纲变成正文顶部的一个原生 `<details>`（label “On this page”），
   桌面右栏隐藏；不引入覆盖层与焦点管理。
 - **内联 TOC 删除**：`DocsArticle` 不再渲染 `.page-toc` 卡片，相关 CSS 一并移除。
 
@@ -83,6 +84,12 @@
 
 - 配置形如 `drawerSections = { '<slug>': ['<anchor>', ...] }`，放在站点侧栏 taxonomy 同一处，
   不进内容文件。
+- 判定问的是“折起来以后读者还能不能按条目找”，不是“正文里有没有 `<table>`”：`api-settings#keys`
+  （9 个设置键组）、`api-collections#field-types` / `#collection-types`（表格但各带 `h3`）在
+  白名单内；`#limits`、`#errors` 这种单表/单段不在。
+- 这份名单来自 grill 阶段逐页选定：用户选的是“api 参考页 + 指南里的方法簇 + hooks/rust 重页”，
+  所以 `#keys`、`#collection-types`、`#field-types` 在名单内。初稿把规则写成“不折参考表”，
+  与选定名单冲突；按名单把规则修正为“条目集合”，并在 ADR D3 记录这次修正。
 - 本轮纳入：`api-records`、`api-collections`、`api-collections-config`、`api-settings`、
   `api-records-auth`、`authentication`、`files-handling`、`rust-event-hooks`、`rust-testing`、
   `rust-routing`（具体锚点见工单）。
@@ -95,7 +102,11 @@
 - **保持 1140px 栅格**：正文列由 ~845px 收窄到 ~620px，右栏 200px；代码块已有横向滚动，
   接受这一代价，换取 header / landing 与现有视觉完全不动。
 - 站点仍是 `csr = false` 的静态输出；不新增依赖、不新增构建步骤；客户端脚本只扩展现有
-  `static/assets/app.js`（搜索与落地页 tabs 已经在里面）。
+  `static/assets/app.js`（搜索、落地页 tabs、文档导航）。
+- 组件 `<style>`（`OutlineRail`）会让 SvelteKit 产出
+  `_app/immutable/assets/*.css` 并在预渲染 HTML 里引用；`tools/postbuild.mjs` 因此从
+  “删掉整个 `_app`”改为“只删运行时、保留 `immutable/assets/`”。这是本次实现暴露的构建
+  假设，不是新功能；`check-links.mjs` 会因缺失的 CSS 链接失败，`site:build` 即验证。
 - 抽屉用原生 `<details>`，折叠本身不需要 JS；JS 只负责 hash 同步、反向着陆与滚动高亮。
 - 搜索索引（`tools/prepare.mjs`）继续从标题派生，不感知抽屉；它指向的节由反向着陆打开。
 
@@ -106,7 +117,9 @@
 - **组件缝**：沿用现有“读组件源码断言结构”的做法（已有测试就是这样锁 `DocsArticle` 的渲染顺序），
   新增大纲组件的结构断言；不新增 Svelte 测试运行时。
 - **构建缝**：`npm run site:build`（含 `check-links.mjs`）在集成门里跑，验证产物里的锚点、
-  404、sitemap 与每个抽屉标题行仍在 HTML 里。
+  404、sitemap，并**机器校验白名单**：每个 `drawerSections` 锚点在对应页面的产物里必须有一条
+  `<details class="drawer" data-anchor="…">`，且不允许多出未列入白名单的抽屉、不允许内联
+  `.page-toc` 卡片回来。
 - 测试只断言外部可观察行为：给定 HTML 与白名单，得到哪些块、哪些方法标签、哪些大纲条目；
   不断言内部实现细节（正则写法、函数拆分）。
 - 反例必须能红：白名单写错锚点、父子同折、method 推断误判，都要有 fixture 级别的失败用例。

@@ -346,6 +346,33 @@ function headingSpans(html) {
 }
 
 /**
+ * Sections nested directly inside `parent`: a heading deeper than the parent
+ * whose start sits between the parent's heading and its end.
+ *
+ * @param {ReturnType<typeof headingSpans>} spans
+ * @param {{ level: number, start: number, end: number }} parent
+ * @returns {ReturnType<typeof headingSpans>}
+ */
+function childSpansOf(spans, parent) {
+  return spans.filter(
+    (span) => span.level > parent.level && span.start > parent.start && span.start < parent.end
+  );
+}
+
+/**
+ * The nearest section that encloses `child`, if any.
+ *
+ * @param {ReturnType<typeof headingSpans>} spans
+ * @param {{ level: number, start: number }} child
+ * @returns {ReturnType<typeof headingSpans>[number] | undefined}
+ */
+function parentSpanOf(spans, child) {
+  return spans.find(
+    (span) => span.level < child.level && span.start < child.start && child.start < span.end
+  );
+}
+
+/**
  * The section's own content: everything after its heading up to its first
  * subsection. A folded `h2`'s badge describes the examples it owns, not the
  * ones inside its `h3`s — that is why `#list` says GET while `#authentication`
@@ -454,10 +481,10 @@ export function drawerBlocks(html, foldedIds = []) {
       pushDrawer(section);
       continue;
     }
-    for (const item of spans.filter(
-      (span) => span.level === 3 && span.start > section.start && span.start < section.end
-    )) {
-      if (folded.has(item.id)) pushDrawer(item);
+    for (const item of childSpansOf(spans, section)) {
+      // Only h3 fold points exist: a folded h2 is handled above and takes its
+      // subsections with it, so anything deeper is body text.
+      if (item.level === 3 && folded.has(item.id)) pushDrawer(item);
     }
   }
 
@@ -536,10 +563,7 @@ export function drawerConfigProblems(sections = {}, pages = [], bodies = {}) {
     const spans = headingSpans(body).filter((span) => DRAWER_LEVELS.includes(span.level));
     for (const span of spans) {
       if (!seen.has(span.id)) continue;
-      const parent = spans.find(
-        (candidate) =>
-          candidate.level < span.level && candidate.start < span.start && span.start < candidate.end
-      );
+      const parent = parentSpanOf(spans, span);
       if (parent && seen.has(parent.id)) {
         problems.push(`drawerSections["${slug}"]: #${span.id} is inside the folded #${parent.id}`);
       }

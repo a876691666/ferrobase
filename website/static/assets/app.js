@@ -164,54 +164,100 @@
     document.querySelectorAll(".page-outline .outline-link")
   );
   if (outlineLinks.length) {
-    var linkById = {};
+    // The desktop rail and the narrow-screen drawer render the same ids, so
+    // keep one ordered target list and match links by href: matching by node
+    // identity would only ever highlight the mobile copy.
+    var linkIds = [];
+    var seenIds = Object.create(null);
     outlineLinks.forEach(function (link) {
       var id = (link.getAttribute("href") || "").replace(/^#/, "");
-      if (id) linkById[id] = link;
+      if (id && !seenIds[id]) {
+        seenIds[id] = true;
+        linkIds.push(id);
+      }
     });
-    var outlineTargets = Object.keys(linkById)
+    var outlineTargets = linkIds
       .map(function (id) {
         return document.getElementById(id);
       })
       .filter(Boolean);
     var currentId = "";
-    var ticking = false;
 
-    var highlight = function () {
-      ticking = false;
-      var nextId = outlineTargets.length ? outlineTargets[0].id : "";
-      for (var i = 0; i < outlineTargets.length; i += 1) {
-        var target = outlineTargets[i];
-        // A heading inside a closed drawer has no box; ignoring it keeps the
-        // highlight on the drawer's own summary row.
-        if (!target.getClientRects().length) continue;
-        if (target.getBoundingClientRect().top <= 96) nextId = target.id;
-      }
-      // A short last section may never cross the offset line. At the bottom of
-      // the page the last entry is what the reader is looking at, so claim it.
-      if (
-        outlineTargets.length &&
-        window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2
-      ) {
-        nextId = outlineTargets[outlineTargets.length - 1].id;
-      }
-      if (nextId === currentId) return;
-      currentId = nextId;
-      // The desktop rail and the narrow-screen drawer render the same ids, so
-      // match by href, not by node identity — the last node for an id is the
-      // mobile copy and would leave the desktop rail unhighlighted.
+    var apply = function (id) {
+      if (!id || id === currentId) return;
+      currentId = id;
       outlineLinks.forEach(function (link) {
-        var id = (link.getAttribute("href") || "").replace(/^#/, "");
-        link.classList.toggle("current", id !== "" && id === currentId);
+        var linkId = (link.getAttribute("href") || "").replace(/^#/, "");
+        link.classList.toggle("current", linkId === currentId);
       });
     };
-    var schedule = function () {
-      if (ticking) return;
-      ticking = true;
-      window.requestAnimationFrame(highlight);
+
+    // A short last section may never cross the observation band. At the bottom
+    // of a scrolled page the last entry is what the reader is looking at.
+    var atBottom = function () {
+      return (
+        window.scrollY > 0 &&
+        window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2
+      );
     };
-    window.addEventListener("scroll", schedule, { passive: true });
-    window.addEventListener("resize", schedule);
-    highlight();
+
+    // The heading being read is the first one visible in the band below the
+    // fixed header. With nothing in the band (a long table between two
+    // headings) fall back to the last heading above it, so scrolling up never
+    // leaves the highlight stuck on a section the reader already left.
+    var nearest = function (visible) {
+      var i;
+      for (i = 0; i < outlineTargets.length; i += 1) {
+        if (visible[outlineTargets[i].id]) return outlineTargets[i].id;
+      }
+      var above = "";
+      for (i = 0; i < outlineTargets.length; i += 1) {
+        var target = outlineTargets[i];
+        if (!target.getClientRects().length) continue;
+        if (target.getBoundingClientRect().top <= 96) above = target.id;
+      }
+      return above || (outlineTargets.length ? outlineTargets[0].id : "");
+    };
+
+    if ("IntersectionObserver" in window) {
+      var visible = Object.create(null);
+      var observer = new IntersectionObserver(
+        function (entries) {
+          entries.forEach(function (entry) {
+            if (entry.isIntersecting) visible[entry.target.id] = true;
+            else delete visible[entry.target.id];
+          });
+          apply(nearest(visible));
+        },
+        // Band: starts under the fixed header, ends before the lower half.
+        { rootMargin: "-96px 0px -55% 0px", threshold: 0 }
+      );
+      outlineTargets.forEach(function (target) {
+        observer.observe(target);
+      });
+      apply(outlineTargets.length ? outlineTargets[0].id : "");
+      window.addEventListener(
+        "scroll",
+        function () {
+          if (atBottom()) apply(outlineTargets[outlineTargets.length - 1].id);
+        },
+        { passive: true }
+      );
+    } else {
+      // Older browsers: the same rule from scroll math, rAF-throttled.
+      var ticking = false;
+      var highlight = function () {
+        ticking = false;
+        apply(nearest(Object.create(null)));
+      };
+      var schedule = function () {
+        if (ticking) return;
+        ticking = true;
+        window.requestAnimationFrame(highlight);
+      };
+      window.addEventListener("scroll", schedule, { passive: true });
+      window.addEventListener("resize", schedule);
+      highlight();
+    }
   }
 })();

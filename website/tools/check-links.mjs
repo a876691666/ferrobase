@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
 
+import { drawerSections } from '../src/lib/site.js';
+
 const root = path.resolve(import.meta.dirname, '..');
 const build = path.join(root, 'build');
 const base = 'https://ferrobase.invalid/ferrobase/';
@@ -50,6 +52,27 @@ for (const file of pages) {
 
 for (const required of ['index.html', '404.html', 'docs/index.html', 'sitemap.xml', 'robots.txt', '.nojekyll']) {
   if (!fs.existsSync(path.join(build, required))) issues.push(`missing build/${required}`);
+}
+
+// The drawer whitelist and the rendered output are two halves of one contract:
+// a whitelisted anchor that never became a <details data-anchor> is a page
+// that silently lost its fold (a renamed heading, a config typo, a component
+// that stopped consulting `drawerSections`). Checking it here means the build
+// gate — not a browser session — proves the seam.
+for (const [slug, anchors] of Object.entries(drawerSections)) {
+  const file = path.join(build, 'docs', slug, 'index.html');
+  if (!fs.existsSync(file)) {
+    issues.push(`drawer whitelist: docs/${slug}/ is not in the build`);
+    continue;
+  }
+  const html = idsFor(file);
+  if (html.includes('class="page-toc"')) issues.push(`docs/${slug}/: the inline TOC card is back`);
+  const rendered = [...html.matchAll(/<details class="drawer" data-anchor="([^"]+)"/g)].map((match) => match[1]);
+  for (const anchor of anchors) {
+    if (!rendered.includes(anchor)) issues.push(`docs/${slug}/: whitelisted #${anchor} is not a drawer in the build`);
+  }
+  const extra = rendered.filter((anchor) => !anchors.includes(anchor));
+  if (extra.length) issues.push(`docs/${slug}/: drawers for non-whitelisted anchors: ${extra.join(', ')}`);
 }
 
 if (issues.length) {
