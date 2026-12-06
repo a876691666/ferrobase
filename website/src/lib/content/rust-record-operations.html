@@ -16,7 +16,7 @@ rules, validation, files, realtime — instead of raw SQL.</p>
 <h2 id="quick-start">Quick start</h2>
 <p>Save a record, read it back by id, then delete it — all through the same
 pipeline as the REST endpoints.</p>
-<pre><code>use ferrobase_api::record_service::RecordAppExt;
+<pre><code class="language-rust">use ferrobase_api::record_service::RecordAppExt;
 use ferrobase_record::Record;
 
 let mut record = Record::new(collection);
@@ -56,7 +56,7 @@ the future is routed through the same SQLite connection (the database layer's
 task-local transaction scope), so <code>Ok</code> commits all writes and
 <code>Err</code> rolls back all of them; nested record calls reuse the
 surrounding scope instead of opening a second transaction.</p>
-<pre><code>let service = app.record_service();
+<pre><code class="language-rust">let service = app.record_service();
 service
     .transaction(async {
         service.save(&amp;mut first, None).await?;
@@ -73,7 +73,7 @@ file name, size and optional content type; attach bytes with
 <code>with_bytes(...)</code>, which keeps <code>size</code> in sync. The record
 crate never interprets the bytes — <code>save</code> forwards them to the shared
 upload pipeline:</p>
-<pre><code>use ferrobase_record::{Record, StagedFile};
+<pre><code class="language-rust">use ferrobase_record::{Record, StagedFile};
 
 let mut record = Record::new(collection);
 record.set(&quot;title&quot;, &quot;Quarterly report&quot;);

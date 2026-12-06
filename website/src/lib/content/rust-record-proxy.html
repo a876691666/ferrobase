@@ -15,7 +15,7 @@ job, your own binary — without hand-indexing a JSON map.</p>
 
 <h2 id="quick-start">Quick start</h2>
 <p>Save a record through the service, then wrap it in the dynamic proxy:</p>
-<pre><code>use std::sync::Arc;
+<pre><code class="language-rust">use std::sync::Arc;
 
 use ferrobase_api::record_service::RecordAppExt;
 use ferrobase_record::{ProxyRecord, Record, RecordProxy, TableName};
@@ -49,7 +49,7 @@ async fn demo(
 <h2 id="example">Typed projections</h2>
 <p>Typed projections implement the trait explicitly instead of relying on a
 generated field table:</p>
-<pre><code>use ferrobase_record::{ProxyError, Record, RecordProxy, TableName};
+<pre><code class="language-rust">use ferrobase_record::{ProxyError, Record, RecordProxy, TableName};
 
 struct PostRecord {
     record: Record,

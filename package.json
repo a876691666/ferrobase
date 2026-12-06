@@ -35,6 +35,7 @@
     "agents:brief": "node tools/agents/wave.mjs brief",
     "agents:test": "node --test tools/agents/*.test.mjs",
     "site:lint": "node tools/site/lint-content.mjs",
-    "site:test": "node tools/site/test-toc.mjs && node tools/site/test-outline.mjs"
+    "site:test": "node tools/site/test-toc.mjs && node tools/site/test-outline.mjs",
+    "site:test:highlight": "node tools/site/test-highlight.mjs"
   }
 }

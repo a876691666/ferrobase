@@ -2,7 +2,7 @@
 <p class="lede">A Ferrobase test bootstraps the real <code>App</code> against a
 throw-away data directory, drives the real router, and asserts on rows or on the
 wire. There is no <code>tests.TestApp</code> equivalent in the framework crates.</p>
-<pre><code>use ferrobase_api::hook_registry::{AppInstallExt, Selector};
+<pre><code class="language-rust">use ferrobase_api::hook_registry::{AppInstallExt, Selector};
 use ferrobase_testkit::TestApp;
 
 #[tokio::test]
@@ -49,7 +49,7 @@ every plugin's <code>register</code>, then triggers
 seeds the <code>__pbinstaller@example.com</code> placeholder later, so a directly
 bootstrapped test app starts with an empty <code>_superusers</code> table.</p>
 <h2 id="app">Bootstrap a test app</h2>
-<pre><code>use ferrobase_core::{App, Config};
+<pre><code class="language-rust">use ferrobase_core::{App, Config};
 
 fn test_data_dir(label: &amp;str) -&gt; std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -95,7 +95,7 @@ SPA fallback.</p>
 <p>A plugin test additionally registers the plugin before bootstrapping, which
 also proves the ordering guarantee that <code>register</code> runs before the
 <code>on_bootstrap</code> hooks:</p>
-<pre><code>use std::sync::Arc;
+<pre><code class="language-rust">use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ferrobase_core::{App, Config, Plugin, Result};
@@ -175,7 +175,7 @@ the builder's <code>with_app_setup</code>, which runs before
 then <code>bootstrap()</code>. Handlers installed in
 <code>with_app_setup</code> are therefore in place before the
 <code>on_bootstrap</code> hooks fire.</p>
-<pre><code>use ferrobase_api::hook_registry::{AppInstallExt, Selector};
+<pre><code class="language-rust">use ferrobase_api::hook_registry::{AppInstallExt, Selector};
 use ferrobase_testkit::{Fixture, TestApp};
 
 #[tokio::test]
@@ -233,7 +233,7 @@ and installs every <code>#[hook]</code> the linker collected from
 behaviour would fire on its requests and their event counts would show up in its
 assertions, so the test would depend on what else happened to be linked. That is
 the leak the explicit form exists to prevent.</p>
-<pre><code>// WRONG in a test: this binds every `#[hook]` linked into the binary.
+<pre><code class="language-rust">// WRONG in a test: this binds every `#[hook]` linked into the binary.
 app.install_all();
 </code></pre>
 <p><code>install_module(name)</code> is the same discovery narrowed to one
@@ -251,7 +251,7 @@ application's <code>main</code> should install everything.</p>
 <p>It returns a <code>TestApp</code>, so the corpus helpers
 (<code>post_json</code>, <code>get</code>, <code>create_base</code>) apply as
 usual.</p>
-<pre><code>use ferrobase_api::hook_registry::{AppInstallExt, Selector};
+<pre><code class="language-rust">use ferrobase_api::hook_registry::{AppInstallExt, Selector};
 
 #[tokio::test]
 async fn bonus_grant_recomputes_the_owner_total() {
@@ -290,7 +290,7 @@ owns the loopback server and the bootstrapped app and carries the HTTP helpers
 <p>Because installation needs <code>&amp;mut App</code> and the fixture only
 hands out <code>&amp;TestApp</code>, install while the app is still a builder
 and wrap it afterwards:</p>
-<pre><code>use ferrobase_api::hook_registry::{AppInstallExt, Selector};
+<pre><code class="language-rust">use ferrobase_api::hook_registry::{AppInstallExt, Selector};
 use ferrobase_testkit::{Fixture, TestApp};
 
 let app = TestApp::builder()
@@ -324,7 +324,7 @@ is this exact shape.</p>
   <li>Create the directory through <code>App::bootstrap</code>, not before it. Bootstrap is what creates the schema and the <code>.notify</code> directory, and it tolerates an existing directory.</li>
 </ul>
 <h2 id="http">HTTP tests</h2>
-<pre><code>use std::sync::Arc;
+<pre><code class="language-rust">use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -360,7 +360,7 @@ from its request-log row; use a real server when the peer address matters.</p>
 <p><code>router</code> starts the request-log writer with the production 3-second
 cadence. To assert on log rows deterministically, use
 <code>router_with_request_log</code> with a short interval and flush explicitly:</p>
-<pre><code>use std::time::Duration;
+<pre><code class="language-rust">use std::time::Duration;
 
 let (router, logs) =
     ferrobase_api::router_with_request_log(Arc::clone(&amp;app), Duration::from_millis(50));
@@ -393,7 +393,7 @@ uploads (<code>crates/ferrobase-api/tests/body_limit.rs</code>).</p>
 <p>There is no <code>NewAuthToken()</code>, because there is no record model.
 Two patterns work. The one the API tests use signs a token directly for a row
 inserted by hand:</p>
-<pre><code>use std::time::Duration;
+<pre><code class="language-rust">use std::time::Duration;
 
 use ferrobase_auth::{jwt, now_unix};
 use ferrobase_core::App;
@@ -452,7 +452,7 @@ curl -s -X POST http://127.0.0.1:8090/api/collections/_superusers/auth-with-pass
 the <code>__pbinstaller@example.com</code> placeholder when a real superuser is
 created.</p>
 <h2 id="db">Asserting on state</h2>
-<pre><code>let rows: Vec&lt;String&gt; = app
+<pre><code class="language-rust">let rows: Vec&lt;String&gt; = app
     .db()
     .with_conn(|conn| {
         let mut stmt = conn.prepare(&quot;SELECT name FROM _collections ORDER BY name&quot;)?;
@@ -476,7 +476,7 @@ issuing DDL by hand — that also updates the cache the API reads.</p>
 <p>Behaviour that depends on process startup, argument parsing or real sockets
 is tested against the binary. Integration tests in the CLI package get the path
 from Cargo:</p>
-<pre><code>const BIN: &amp;str = env!(&quot;CARGO_BIN_EXE_ferrobase&quot;);
+<pre><code class="language-rust">const BIN: &amp;str = env!(&quot;CARGO_BIN_EXE_ferrobase&quot;);
 
 let port = std::net::TcpListener::bind(&quot;127.0.0.1:0&quot;)
     .expect(&quot;bind&quot;)

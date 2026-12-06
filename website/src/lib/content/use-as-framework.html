@@ -4,7 +4,7 @@ binary through a typed plugin boundary, so a plugin is ordinary Rust code with
 the same build and type checking as the server.</p>
 <p>Implement <code>ferrobase_core::Plugin</code> and register it with
 <code>App::use_plugin</code> before bootstrap:</p>
-<pre><code>use ferrobase_core::{App, Config, Plugin, Result};
+<pre><code class="language-rust">use ferrobase_core::{App, Config, Plugin, Result};
 
 struct Hello;
 
@@ -44,7 +44,7 @@ carrying its module, slot, tags and priority. <code>default</code> opts it into
 construction with <code>Default::default()</code>;
 <code>build = Self::from_app</code> constructs it from the running app instead
 (for a handler that snapshots settings), and the two are mutually exclusive.</p>
-<pre><code>use ferrobase_api::hook_registry::AppInstallExt;
+<pre><code class="language-rust">use ferrobase_api::hook_registry::AppInstallExt;
 use ferrobase_core::events::RecordEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
 use ferrobase_core::{App, Error, Plugin};
@@ -97,7 +97,7 @@ installs every declaration linked into the binary. Both are
 through <code>install_with_app</code>, so <code>default</code> and
 <code>build</code> handlers are constructible either way.</p>
 <p>In an application binary, install once before <code>bootstrap</code>:</p>
-<pre><code>use ferrobase_api::hook_registry::AppInstallExt;
+<pre><code class="language-rust">use ferrobase_api::hook_registry::AppInstallExt;
 use ferrobase_core::App;
 
 let mut app = App::new(config);
@@ -119,7 +119,7 @@ conflict reports and per-slot detail.</p>
 needs an HTTP surface implements the API-level
 <code>ferrobase_api::server::RoutePlugin</code> trait and installs it with
 <code>ServerBuilder::route_plugin</code>:</p>
-<pre><code>use ferrobase_api::server::{RoutePlugin, RouteSpec, ServeEvent};
+<pre><code class="language-rust">use ferrobase_api::server::{RoutePlugin, RouteSpec, ServeEvent};
 
 struct AuditHttp;
 
@@ -164,7 +164,7 @@ run through <code>trigger</code> or <code>trigger_tagged</code>.</p>
 <code>Plugin::register</code>), when a handler must be removed later by its
 <code>HandlerId</code>, or for your own event types — the declarative registry
 only targets <code>AppHooks</code> slots. The same types work for your events:</p>
-<pre><code>use ferrobase_core::Hook;
+<pre><code class="language-rust">use ferrobase_core::Hook;
 
 struct MyEvent { value: i32 }
 
@@ -292,14 +292,14 @@ ferrobase-hook-derive = { path = &quot;../ferrobase/crates/ferrobase-hook-derive
 <p>To ship it inside the standard CLI, add the crate as a dependency of
 <code>ferrobase-cli</code> and register it in the <code>serve</code> path,
 immediately after <code>App::new</code> and before <code>bootstrap</code>:</p>
-<pre><code>let mut app = App::new(config);
+<pre><code class="language-rust">let mut app = App::new(config);
 app.use_plugin(ferrobase_ext::AuditLog);
 app.bootstrap().await?;</code></pre>
 <pre><code>cargo build --release -p ferrobase-cli
 ./target/release/ferrobase serve --http 127.0.0.1:8090 --dir pb_data</code></pre>
 <p>Alternatively build your own binary on <code>ferrobase-core</code> and
 <code>ferrobase-api</code>:</p>
-<pre><code>use std::sync::Arc;
+<pre><code class="language-rust">use std::sync::Arc;
 use ferrobase_api::router;
 use ferrobase_core::{App, Config, Result};
 

@@ -17,7 +17,7 @@ transaction-bound <code>&amp;rusqlite::Connection</code> and return
 <code>rusqlite::Result&lt;()&gt;</code>. Both callbacks are synchronous — a
 migration cannot <code>.await</code> — and they get no <code>App</code> handle,
 so a migration is plain SQL, not a PocketBase <code>core.App</code> callback.</p>
-<pre><code>// crates/ferrobase-cli/src/migrations.rs
+<pre><code class="language-rust">// crates/ferrobase-cli/src/migrations.rs
 pub fn system_migrations() -&gt; MigrationsRunner {
     let mut runner = MigrationsRunner::new();
 

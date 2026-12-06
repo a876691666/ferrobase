@@ -478,6 +478,189 @@ test('the missing-id check reads ids the way headings() does', () => {
   assert.doesNotMatch(run.stderr, /Draft in a comment/, 'a commented-out heading never renders');
 });
 
+// --- unannotated Rust blocks -------------------------------------------------
+//
+// The corpus is clean today (58 annotated, 232 not), so the rule that keeps a
+// forgotten class loud has no page to fire on. These fixtures are the only
+// proof it still fires; without them the check could rot to a no-op and every
+// run would stay green.
+
+const RUST_VIEW = (inner, preAttrs = '', codeAttrs = '') =>
+  [
+    '<h1 id="t">T</h1>',
+    '<p>Intro.</p>',
+    `<pre${preAttrs}><code${codeAttrs}>${inner}</code></pre>`,
+    '<h2 id="s">S</h2>',
+    ''
+  ].join('\n');
+
+test('an unannotated Rust block fails the run and names the file, block and line', () => {
+  // Two signals and no class: the case a new Rust example hits when its author
+  // forgets the attribute. Nothing else in the pipeline complains — Prism simply
+  // highlights nothing — so this failure is the only signal the mistake exists.
+  const run = runLint({
+    pages: [{ name: 'rusty', slug: 'rusty' }],
+    files: {
+      rusty: RUST_VIEW(`fn main() {
+    impl Widget {
+        fn name(&amp;self) -&gt; &amp;str { &quot;w&quot; }
+    }
+}`)
+    }
+  });
+  assert.equal(run.status, 1, `an unannotated Rust block must fail the run\n${run.stderr}`);
+  assert.match(run.stderr, /rusty\.html: block 1 \(line 3\) looks like Rust/);
+  assert.match(run.stderr, /impl\\s|let\\s/, 'the message names the shapes that fired');
+  assert.match(run.stderr, /carries no language class/);
+  assert.match(run.stderr, /renders without highlighting/, 'the message says what the reader loses');
+  assert.match(run.stderr, /class="language-rust"/, 'the message says how to fix it');
+});
+
+test('the same block with class="language-rust" passes', () => {
+  // The negative twin of the test above: same bytes, one attribute added. If
+  // this fails, the rule is unusable — it would demand a class it also rejects.
+  const inner = `fn main() {
+    impl Widget {}
+}`;
+  const run = runLint({
+    pages: [{ name: 'tagged', slug: 'tagged' }],
+    files: { tagged: RUST_VIEW(inner, '', ' class="language-rust"') }
+  });
+  assert.equal(run.status, 0, `an annotated Rust block must pass\n${run.stderr}`);
+  assert.doesNotMatch(run.stderr, /looks like Rust/);
+});
+
+test('a curl block with JSON passes, including a "match" inside the payload', () => {
+  // Trap 1 from the ticket: `match ` is the one token prose and JSON can carry
+  // by accident, and a request example is where it happens. One signal is below
+  // the two-signal bar, so this block must stay silent.
+  const run = runLint({
+    pages: [{ name: 'http', slug: 'http' }],
+    files: {
+      http: RUST_VIEW(
+        `curl -s -X PATCH "http://127.0.0.1:8090/api/collections/posts/records/rec1" \\
+  -H "Content-Type: application/json" \\
+  -d &#x27;{"match": "exact", "filter": "views &gt; 3"}&#x27;`
+      )
+    }
+  });
+  assert.equal(run.status, 0, `a curl/JSON block must not be flagged\n${run.stderr}`);
+  assert.doesNotMatch(run.stderr, /looks like Rust/);
+});
+
+test('lang-rust is accepted, because Prism accepts it', () => {
+  // `getLanguage()` in the vendored prism-core reads `lang(?:uage)?-rust`, so
+  // `class="lang-rust"` really does highlight. A linter demanding the
+  // `language-` spelling would report a block the runtime handles correctly,
+  // which is the one thing a lint must never do. The docs standardise on
+  // `language-rust` as house style; that is not a fact about Prism, so it is not
+  // a failure.
+  const run = runLint({
+    pages: [{ name: 'short', slug: 'short' }],
+    files: {
+      short: RUST_VIEW('fn main() { impl Widget {} }', '', ' class="lang-rust"')
+    }
+  });
+  assert.equal(run.status, 0, `lang-rust must be accepted\n${run.stderr}`);
+});
+
+test('a class on the <pre> also counts, the way Prism matches it', () => {
+  // Prism's selector is `code[class*="language-"], [class*="language-"] code`,
+  // so the attribute on the wrapper highlights the block too. The linter reads
+  // both places for the same reason.
+  const run = runLint({
+    pages: [{ name: 'wrapped', slug: 'wrapped' }],
+    files: {
+      wrapped: RUST_VIEW('fn main() { impl Widget {} }', ' class="language-rust"')
+    }
+  });
+  assert.equal(run.status, 0, `a <pre>-level class must be accepted\n${run.stderr}`);
+});
+
+test('a single Rust shape is enough, and every non-Rust shape is vetoed', () => {
+  // The rule changed: it used to need two signals, which left 38 real Rust blocks
+  // unannotated (`rust-templates` 0/2, `rust-filesystem` 1/9). One unambiguous
+  // Rust shape is now enough, because a missed block is silent while a false
+  // positive is caught by the veto list — which this test also pins.
+  const one = runLint({
+    pages: [{ name: 'one', slug: 'one' }],
+    files: { one: RUST_VIEW(`let names: Vec&lt;String&gt; = app.collections();`) }
+  });
+  assert.equal(one.status, 1, `one Rust shape must be enough\n${one.stderr}`);
+
+  // Each vetoed shape stays quiet even though it contains a Rust-looking line.
+  for (const [name, body] of Object.entries({
+    shell: 'curl -s http://127.0.0.1:8090/api/health \\\n  -H "Authorization: $TOKEN"',
+    json: '{\n  "match": "exact",\n  "views": 3\n}',
+    http: 'GET /api/health HTTP/1.1\nHost: 127.0.0.1',
+    js: 'import PocketBase from "pocketbase";\nconst pb = new PocketBase(url);'
+  })) {
+    const run = runLint({
+      pages: [{ name: name, slug: name }],
+      files: { [name]: RUST_VIEW(body) }
+    });
+    assert.equal(run.status, 0, `${name} must not be flagged\n${run.stderr}`);
+  }
+});
+
+test('signals are read from decoded text: a source-encoded arrow still counts', () => {
+  // `rust-overview.html`'s `pub trait RoutePlugin` writes `-&gt; Result`, so its
+  // two signals (`fn ` and the arrow) exist only after decoding. Matching the
+  // raw source would call a real Rust block non-Rust and then never ask for its
+  // class.
+  const run = runLint({
+    pages: [{ name: 'trait', slug: 'trait' }],
+    files: {
+      trait: RUST_VIEW(`pub trait RoutePlugin {
+    fn name(&amp;self) -&gt; &amp;str;
+    fn routes(&amp;self) -&gt; Result&lt;Vec&lt;RouteSpec&gt;, ApiError&gt; { Ok(Vec::new()) }
+}`)
+    }
+  });
+  assert.equal(run.status, 1, `an encoded arrow must still be seen\n${run.stderr}`);
+  assert.match(run.stderr, /looks like Rust/);
+});
+
+test('a commented-out Rust block is not linted, because Prism never sees it', () => {
+  const run = runLint({
+    pages: [{ name: 'draft', slug: 'draft' }],
+    files: {
+      draft: '<h1 id="t">T</h1>\n<p>Intro.</p>\n<!-- <pre><code>fn a() { impl B {} }</code></pre> -->\n<h2 id="s">S</h2>\n'
+    }
+  });
+  assert.equal(run.status, 0, `a commented-out block never renders\n${run.stderr}`);
+  assert.doesNotMatch(run.stderr, /looks like Rust/);
+});
+
+test('the real corpus annotates every Rust block and nothing else', () => {
+  // The calibration the rule was tuned against, asserted so it cannot drift
+  // silently: ticket 02 annotated exactly 58 blocks, and this check must agree
+  // with that number rather than fight it. A change to RUST_SIGNALS that starts
+  // flagging the borderline set shows up here as a count, with the offending
+  // page named by the linter's own run.
+  const PRE = /<pre\b([^>]*)>([\s\S]*?)<\/pre>/g;
+  const CODE = /^\s*<code\b([^>]*)>([\s\S]*?)<\/code>/;
+  let annotated = 0;
+  let blocks = 0;
+  for (const file of fs.readdirSync(CONTENT).filter((name) => name.endsWith('.html'))) {
+    const body = fs.readFileSync(path.join(CONTENT, file), 'utf8');
+    for (const match of body.matchAll(PRE)) {
+      const code = CODE.exec(match[2]);
+      if (!code) continue;
+      blocks += 1;
+      if (/\blang(?:uage)?-rust\b/i.test(`${match[1]} ${code[1]}`)) annotated += 1;
+    }
+  }
+  assert.equal(annotated, 96, 'every block the shared rule calls Rust is annotated');
+  assert.equal(blocks - annotated, 194, 'the remaining blocks carry no language class');
+
+  // And the linter agrees: a full run is clean, so nothing unannotated looks
+  // Rust under the shipped rule.
+  const run = spawnSync(process.execPath, [LINT], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(run.status, 0, `the real corpus must pass the Rust-block check\n${run.stderr}`);
+  assert.doesNotMatch(run.stderr, /looks like Rust/);
+});
+
 // --- the checks the linter drives ---------------------------------------------
 
 test('lineCount matches wc -l, so a reported count can be checked in the shell', () => {

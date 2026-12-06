@@ -11,6 +11,13 @@
   <body data-base="%sveltekit.assets%/">
     <div style="display: contents">%sveltekit.body%</div>
     <script src="%sveltekit.assets%/assets/search-index.js"></script>
+    <!-- ADR 0011: Prism core + the Rust grammar only, loaded ahead of app.js
+         because app.js is what calls Prism.highlightAllUnder(document).
+         `data-manual` turns off Prism's own DOMContentLoaded auto-highlight:
+         the call in app.js is the single code path, in the same parse turn,
+         so a block is never tokenised twice. -->
+    <script src="%sveltekit.assets%/assets/prism-core.min.js" data-manual></script>
+    <script src="%sveltekit.assets%/assets/prism-rust.min.js"></script>
     <script src="%sveltekit.assets%/assets/app.js"></script>
   </body>
 </html>

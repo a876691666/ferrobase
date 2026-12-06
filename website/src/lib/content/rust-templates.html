@@ -9,7 +9,7 @@
 
 <h2 id="engine">The engine</h2>
 <p><code>ferrobase-template</code> does not depend on <code>ferrobase-core</code> and keeps no global state: an application owns a <code>TemplateRegistry</code>, registers functions in a <code>FuncMap</code>, loads reusable renderers and renders them with a <code>Value</code>.</p>
-<pre><code>use ferrobase_template::{TemplateRegistry, Value};
+<pre><code class="language-rust">use ferrobase_template::{TemplateRegistry, Value};
 
 let mut registry = TemplateRegistry::new();
 let renderer = registry.load_string(

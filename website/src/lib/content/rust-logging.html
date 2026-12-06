@@ -13,7 +13,7 @@ superuser can browse later.</p>
   <li><a href="#request-logs">Request logs</a> &mdash; what the middleware
   writes for every request.</li>
 </ul>
-<pre><code>tracing::info!(rows = count, &quot;export finished&quot;);
+<pre><code class="language-rust">tracing::info!(rows = count, &quot;export finished&quot;);
 tracing::warn!(error = %err, &quot;falling back to local storage&quot;);
 
 # The console filter is RUST_LOG; the default level is warn.
@@ -35,7 +35,7 @@ plugins.</p>
 <h2 id="tracing">Use tracing</h2>
 <p>Emit an event with one of the four level macros. Fields stay structured; the
 subscriber, not the call site, decides how to render them.</p>
-<pre><code>tracing::debug!(user = %id, &quot;processing export&quot;);
+<pre><code class="language-rust">tracing::debug!(user = %id, &quot;processing export&quot;);
 tracing::info!(rows = count, &quot;export finished&quot;);
 tracing::warn!(error = %err, &quot;falling back to local storage&quot;);
 tracing::error!(error = %err, &quot;backup failed&quot;);
@@ -169,7 +169,7 @@ snapshot; the job is registered during bootstrap and only ticks after
 <code>app.start_cron()</code>. Finally, <code>DELETE /api/logs</code> truncates
 the table on demand.</p>
 <p>For programmatic pruning, call <code>LogStore::cleanup</code> directly:</p>
-<pre><code>use chrono::Utc;
+<pre><code class="language-rust">use chrono::Utc;
 use ferrobase_jobs::logs::{LogStore, RetentionPolicy};
 
 let connection = rusqlite::Connection::open(data_dir.join(&quot;auxiliary.db&quot;))?;
@@ -190,7 +190,7 @@ from the cron behaviour.</p>
 <h2 id="app-logs">Writing application logs</h2>
 <p>A plugin that wants an entry in the dashboard writes it through
 <code>LogStore</code>. This is a direct SQLite insert, not a tracing layer.</p>
-<pre><code>use std::path::Path;
+<pre><code class="language-rust">use std::path::Path;
 
 use ferrobase_jobs::logs::{LogEntry, LogLevel, LogStore};
 
@@ -220,7 +220,7 @@ aggregate before writing or it becomes the slow path the request logger exists t
 avoid.</p>
 
 <h2 id="query">Querying logs</h2>
-<pre><code>use ferrobase_jobs::logs::{LogQuery, LogStore};
+<pre><code class="language-rust">use ferrobase_jobs::logs::{LogQuery, LogStore};
 
 let recent = store.list(
     &amp;LogQuery::default()

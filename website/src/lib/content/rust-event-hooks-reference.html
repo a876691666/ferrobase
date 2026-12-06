@@ -15,7 +15,7 @@ here apply to both surfaces.</p>
 <p><code>trigger</code> copies the handler references, sorts them stably by priority and calls each
 body with the same <code>&amp;mut E</code>. <code>trigger_tagged</code> first drops handlers whose
 tag is set and differs from the requested tag, then sorts and calls the rest.</p>
-<pre><code>// Every handler, tagged or not, in (priority, registration) order.
+<pre><code class="language-rust">// Every handler, tagged or not, in (priority, registration) order.
 app.hooks().on_bootstrap.trigger(&amp;mut event)?;
 
 // Collection and record hooks are triggered internally with the collection
@@ -38,7 +38,7 @@ lists, and every other family is asynchronous.</p>
 <p>Address a slot as a field, or by the <code>Slot</code> variant that maps to it;
 <code>Slot::ALL</code> has 88 variants, one per slot, and
 <code>docs/generated/hooks.md</code> maps each kind to its PocketBase name.</p>
-<pre><code>use ferrobase_api::hook_registry::Slot;
+<pre><code class="language-rust">use ferrobase_api::hook_registry::Slot;
 
 // A slot is a field on AppHooks…
 app.hooks_mut().on_record_create_success.bind(|event| {
@@ -76,7 +76,7 @@ queued, <em>error</em> for every failure after the before hook.</p>
 a before-hook error aborts the save and answers
 <code>400 Something went wrong while processing your request.</code>, while success and error-hook
 errors are logged because the write already committed.</p>
-<pre><code>use ferrobase_core::ModelAction;
+<pre><code class="language-rust">use ferrobase_core::ModelAction;
 
 // Model slots fire inside the pipeline: record-before → model-before →
 // model-validate → validation → model-execute → SQL → model-after-success →
@@ -111,7 +111,7 @@ app.write_other_model(
 <p>The five request kinds fire at the start of the HTTP record handlers, before body parsing, query
 parsing or row loading, and are independent of the pipeline slots.</p>
 <p>They are HTTP-only: <code>RecordService</code> calls fire the pipeline hooks, not these.</p>
-<pre><code>use ferrobase_core::events::RecordRequestEvent;
+<pre><code class="language-rust">use ferrobase_core::events::RecordRequestEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
 use ferrobase_core::Error;
 
@@ -144,7 +144,7 @@ cookies, body (<code>json&lt;T&gt;()</code>), staged uploads and a shared key/va
 <code>remote_ip()</code> is the connection address and <code>real_ip()</code> resolves the configured
 trusted-proxy headers. <code>find_uploaded_files(field)</code> selects one multipart field's
 uploads.</p>
-<pre><code>use axum::http::StatusCode;
+<pre><code class="language-rust">use axum::http::StatusCode;
 use ferrobase_api::HookResponseExt;
 use ferrobase_core::events::RecordRequestEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
@@ -189,7 +189,7 @@ once with the fully rendered message, then the transport sends whatever the last
 event.</p>
 <p>Files are observe-and-veto — the storage abstraction has no filesystem path to edit — while the
 realtime connect, subscribe and message handlers may seed subscriptions or rewrite a frame.</p>
-<pre><code>use ferrobase_core::events::MailerEvent;
+<pre><code class="language-rust">use ferrobase_core::events::MailerEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
 use ferrobase_core::Error;
 
@@ -216,7 +216,7 @@ list before it replaces the previous ones.</p>
 In a declarative handler <code>ctx.app()?</code> upgrades it in one step; on the low-level path the
 event's <code>app()</code> returns the <code>Option</code> and <code>try_app()?</code> is its
 <code>Result</code> twin.</p>
-<pre><code>use ferrobase_core::events::RecordEvent;
+<pre><code class="language-rust">use ferrobase_core::events::RecordEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
 use ferrobase_core::Error;
 
@@ -250,7 +250,7 @@ is stable. A declaration with <code>priority = 10</code>, one with <code>-5</cod
 default <code>0</code> therefore run <code>-5</code>, <code>0</code>, <code>10</code>.</p>
 <p><code>on_bootstrap</code> handlers run once per bootstrap, after every plugin registered;
 <code>on_terminate</code> handlers run once per graceful shutdown.</p>
-<pre><code>use chrono::Utc;
+<pre><code class="language-rust">use chrono::Utc;
 use ferrobase_core::events::BootstrapEvent;
 
 let mut event = BootstrapEvent { at: Utc::now() };
@@ -268,7 +268,7 @@ are logged where the write already happened.</p>
 <p>Hook bodies return <code>Result&lt;(), Error&gt;</code>; <code>ferrobase_core::hooks::hook_error(msg)</code>
 builds the message-only <code>Error::Hook(msg)</code> value, which is returned unchanged to whoever
 triggered the hook.</p>
-<pre><code>use ferrobase_core::events::RecordEvent;
+<pre><code class="language-rust">use ferrobase_core::events::RecordEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
 use ferrobase_core::Error;
 

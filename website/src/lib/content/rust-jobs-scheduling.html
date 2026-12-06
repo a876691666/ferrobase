@@ -14,7 +14,7 @@ clock rather than on a request.</p>
 <p><code>app.cron()</code> returns the shared
 <code>ferrobase_jobs::cron::Scheduler</code>. <code>add</code> takes an id, a
 five-field expression and a closure returning a future.</p>
-<pre><code>use ferrobase_core::{App, Plugin, Result};
+<pre><code class="language-rust">use ferrobase_core::{App, Plugin, Result};
 
 impl Plugin for ReportsPlugin {
     fn name(&amp;self) -&gt; &amp;'static str {
@@ -71,7 +71,7 @@ scheduler; <code>set_interval</code> also restarts it.</p>
 <div class="alert alert-info"><span class="alert-icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></svg></span><div class="alert-body"><p><strong>Schedules are evaluated in UTC.</strong> A fresh <code>Scheduler</code> defaults to UTC and nothing in <code>App</code> or <code>serve</code> changes it, so a <code>0 3 * * *</code> job runs at 03:00 UTC, not local time. Call <code>app.cron().set_timezone(chrono_tz::Europe::Berlin)</code> (or build your own scheduler with <code>with_timezone</code>) if you need wall-clock local time.</p></div></div>
 
 <h2 id="run">Run now</h2>
-<pre><code>// run_now returns the job; it has not run yet.
+<pre><code class="language-rust">// run_now returns the job; it has not run yet.
 let job = app.cron().run_now(&quot;nightlyReport&quot;)?;
 job.run().await;                         // await exactly one run
 

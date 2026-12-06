@@ -12,7 +12,7 @@ owns.</p>
       reject a save.</li>
 </ul>
 <h2 id="settings">Settings</h2>
-<pre><code>let settings = app.settings();          // Arc&lt;Settings&gt; snapshot
+<pre><code class="language-rust">let settings = app.settings();          // Arc&lt;Settings&gt; snapshot
 println!(&quot;{}&quot;, settings.meta.app_name);
 
 // Persist a change: validation, the database write and the snapshot swap all
@@ -53,7 +53,7 @@ its nested <code>data</code> envelope. Building the S3 backend validates the
 credentials and endpoint shape but never connects, so an unreachable bucket
 fails on the first storage call rather than at save time.</p>
 <h2 id="store">Expiring store</h2>
-<pre><code>use std::time::Duration;
+<pre><code class="language-rust">use std::time::Duration;
 
 app.store().set(&quot;export:rec1&quot;, Duration::from_secs(60));
 
@@ -93,7 +93,7 @@ rebuilt from settings, so use the helper below when the archive destination or
 wrap them in <code>tokio::task::spawn_blocking</code> from async code. For a
 settings-aware manager use the helper, which applies
 <code>settings.meta.appName</code> and <code>settings.backups.s3</code>:</p>
-<pre><code>let manager =
+<pre><code class="language-rust">let manager =
     ferrobase_core::backups_manager(&amp;app.config().data_dir, app.settings().as_ref())?
         .with_activity(app.backups().activity().clone());
 
@@ -102,7 +102,7 @@ println!(&quot;{} ({} bytes)&quot;, info.key, info.size);</code></pre>
 <p>For a live snapshot, run <code>create_with_snapshot</code> on the main
 connection without the query deadline, the way <code>POST /api/backups</code>
 does:</p>
-<pre><code>// `manager` as built above.
+<pre><code class="language-rust">// `manager` as built above.
 let info = app
     .db()
     .with_conn_unbounded(|conn| {
@@ -146,7 +146,7 @@ archive may then quiesce the app:</p>
 logs the outcome and re-executes the current binary with the same arguments and
 environment. Tests install a handler that records the outcome instead of
 replacing the test process:</p>
-<pre><code>use std::sync::Arc;
+<pre><code class="language-rust">use std::sync::Arc;
 
 use ferrobase_core::{RestartHandler, RestoreOutcome};
 
@@ -199,7 +199,7 @@ envelope; the constants are for code and logs.</p>
 because settings encryption uses it; random strings, hashing and comparison live
 in <code>ferrobase-auth</code>, which a plugin must depend on explicitly.</p>
 <div class="table-wrap"><table><thead><tr><th>Helper</th><th>Purpose</th></tr></thead><tbody><tr><td><code>ferrobase_auth::random::random_string(n)</code></td><td>Random string from the alphanumeric alphabet</td></tr><tr><td><code>random_string_with_alphabet(n, alphabet)</code></td><td>Random string from a caller-supplied alphabet</td></tr><tr><td><code>ferrobase_auth::crypto::constant_time_eq_str</code></td><td>Constant-time string comparison, for tokens and secrets</td></tr><tr><td><code>ferrobase_auth::crypto::sha256_hex</code></td><td>SHA-256 digest as lowercase hex</td></tr><tr><td><code>ferrobase_auth::crypto::hs256_hex</code></td><td>HS256 signature as lowercase hex</td></tr><tr><td><code>ferrobase_core::crypto::{encrypt, decrypt}</code></td><td>AES-GCM settings encryption</td></tr><tr><td><code>ferrobase_auth::password::{hash_password, verify_password}</code></td><td>bcrypt password hashing and verification</td></tr></tbody></table></div>
-<pre><code>use ferrobase_auth::crypto::constant_time_eq_str;
+<pre><code class="language-rust">use ferrobase_auth::crypto::constant_time_eq_str;
 use ferrobase_auth::random::random_string;
 use ferrobase_core::crypto::{decrypt, encrypt};
 
@@ -217,7 +217,7 @@ empty alphabet. For JWTs, use <code>ferrobase_auth::jwt</code>
 (<code>sign_record_token</code>, <code>verify</code>,
 <code>verify_allowed</code>) rather than assembling claims by hand.</p>
 <h2 id="runtime">Runtime helpers</h2>
-<pre><code>let started = app.started_at();       // DateTime&lt;Utc&gt; when App::new ran
+<pre><code class="language-rust">let started = app.started_at();       // DateTime&lt;Utc&gt; when App::new ran
 let uptime = app.uptime_seconds();    // clamped to &gt;= 0
 
 let addr = ferrobase_core::parse_http_addr(&quot;:8090&quot;)?;  // 0.0.0.0:8090

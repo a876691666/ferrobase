@@ -2,7 +2,7 @@
 <p class="lede">Hooks are typed Rust handlers that observe or change what the app does. Put
 <code>#[hook]</code> on an <code>impl Hook&lt;Event&gt;</code> to declare one, then install the
 declarations into the app.</p>
-<pre><code>use ferrobase_api::hook_registry::AppInstallExt;
+<pre><code class="language-rust">use ferrobase_api::hook_registry::AppInstallExt;
 use ferrobase_core::events::RecordEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
 use ferrobase_core::{App, Error};
@@ -38,7 +38,7 @@ optional, and the slot is a <code>Slot</code> variant from
 <code>ferrobase_api::hook_registry</code>. Any other key, such as
 <code>collection = &quot;posts&quot;</code>, is an <code>unknown #[hook] argument</code> compile
 error.</p>
-<pre><code>use ferrobase_core::Error;
+<pre><code class="language-rust">use ferrobase_core::Error;
 use ferrobase_core::events::RecordEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
 
@@ -69,7 +69,7 @@ binder targets <code>AsyncHook</code> slots; the three synchronous lifecycle slo
 result. <code>build = path</code> is the configured case: a function from <code>&amp;App</code> to the
 handler, with a leading <code>Self</code> rewritten to the concrete type.</p>
 <p>The two are mutually exclusive — writing both is a macro error, not a runtime choice.</p>
-<pre><code>use ferrobase_core::{App, Error};
+<pre><code class="language-rust">use ferrobase_core::{App, Error};
 use ferrobase_core::events::RecordRequestEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
 
@@ -107,7 +107,7 @@ neither flag. It compiles and emits its declaration constant, but no assembly en
 <code>install_all()</code> and <code>install_hooks(..)</code> skip it without a warning.</p>
 <p>Bind it yourself through the generated <code>&lt;type&gt;_with_instance_&lt;slot&gt;</code>
 function, which takes the registry and the instance.</p>
-<pre><code>use tokio::sync::mpsc::UnboundedSender;
+<pre><code class="language-rust">use tokio::sync::mpsc::UnboundedSender;
 
 use ferrobase_core::Error;
 use ferrobase_core::events::RecordEvent;
@@ -141,7 +141,7 @@ the process-wide <code>inventory</code> of linked declarations.</p>
 <p>An application <code>main</code> wants the argument-free family. A test binary must pass an
 explicit slice: every scenario in it links its declarations into the same executable, so
 <code>install_all()</code> would bind the other scenarios' handlers too.</p>
-<pre><code>use ferrobase_api::hook_registry::{AppInstallExt, Selector};
+<pre><code class="language-rust">use ferrobase_api::hook_registry::{AppInstallExt, Selector};
 use ferrobase_core::{App, Config};
 
 // `AUDIT_HOOK_RECORD_CREATE_SUCCESS_DECL` is the const the attribute generated.
@@ -179,7 +179,7 @@ declaration:</p>
 <h2 id="selector">Selector</h2>
 <p>A selector is a conjunction over the dimensions it constrains, and the values inside one dimension
 are alternatives; an unset dimension does not filter.</p>
-<pre><code>use ferrobase_api::hook_registry::{Selector, Slot};
+<pre><code class="language-rust">use ferrobase_api::hook_registry::{Selector, Slot};
 
 let all = Selector::all();                        // every declaration
 let none = Selector::none();                      // nothing
@@ -208,7 +208,7 @@ boundary separates the two.</p>
 <h2 id="install-ctx">Hooks and routes together</h2>
 <p><code>InstallCtx</code> accumulates hook and route installation for one module, so a module ships
 its handlers and its routes through one object and gets two reports.</p>
-<pre><code>use std::sync::Arc;
+<pre><code class="language-rust">use std::sync::Arc;
 
 use ferrobase_api::hook_registry::{InstallCtx, Selector};
 use ferrobase_api::server::ServerBuilder;
@@ -247,7 +247,7 @@ conflict.</p>
 <p>The report exposes <code>installed</code> (one <code>InstalledHook</code> per entry: id, module,
 slot, tags and priority), <code>installed_ids()</code>, <code>conflicts</code>,
 <code>diagnostic_lines()</code> and <code>is_empty()</code>.</p>
-<pre><code>let report = app.install_all();
+<pre><code class="language-rust">let report = app.install_all();
 
 for line in report.diagnostic_lines() {
     // The same text the INFO log carries, one line per installed declaration.
@@ -267,7 +267,7 @@ live <code>Arc&lt;App&gt;</code> and <code>has_app()</code> whether one is there
 <code>settings()</code>, <code>logger()</code> and <code>origin()</code> the surrounding
 infrastructure, and <code>next()</code> the rest of the chain; the full list is the
 <code>Ctx</code> rustdoc.</p>
-<pre><code>use ferrobase_core::Error;
+<pre><code class="language-rust">use ferrobase_core::Error;
 use ferrobase_core::events::RecordEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
 
@@ -313,7 +313,7 @@ all share the handler instance and its state.</p>
 <p>One <code>impl</code> block is one trait instance, so every slot on it must share the same event
 type. A slot with a different event type needs its own block, and implementing the same trait twice
 for one type collides (E0119).</p>
-<pre><code>use ferrobase_core::{App, Error};
+<pre><code class="language-rust">use ferrobase_core::{App, Error};
 use ferrobase_core::events::RecordEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
 
@@ -356,7 +356,7 @@ surfaces.</p>
 <p>Register directly when the handler is not a static declaration: a plugin that computes its handler
 set in <code>Plugin::register</code>, a feature switch that unbinds later, or a one-off test
 closure.</p>
-<pre><code>use ferrobase_core::async_hooks::Handler;
+<pre><code class="language-rust">use ferrobase_core::async_hooks::Handler;
 use ferrobase_core::hooks::PRIORITY_SYSTEM;
 use ferrobase_core::{App, Plugin, Result};
 

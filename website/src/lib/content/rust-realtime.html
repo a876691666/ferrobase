@@ -12,7 +12,7 @@ dashboard's live client to hear about it.</p>
   matched.</li>
 </ul>
 <h2 id="broadcast">Broadcast</h2>
-<pre><code>use ferrobase_realtime::{Message, SlowClientPolicy, record_topic_prefix};
+<pre><code class="language-rust">use ferrobase_realtime::{Message, SlowClientPolicy, record_topic_prefix};
 
 let payload = serde_json::json!({ &quot;test&quot;: 123 });
 let prefix = record_topic_prefix(&quot;posts&quot;, &quot;rec1&quot;); // &quot;posts/rec1?&quot;

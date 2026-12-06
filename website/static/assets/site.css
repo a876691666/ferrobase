@@ -1003,18 +1003,71 @@ samp {
   font-size: inherit;
   white-space: pre;
 }
-.page-content pre .c {
+/* Syntax-highlighting tokens (ADR 0011).
+   `.c` / `.p` / `.s` / `.k` are the four short names this sheet has carried
+   since the site was written, from the Prism 0.x class convention; the vendored
+   Prism 1.30 emits `<span class="token token-name">` instead, so every rule
+   below carries both spellings and the design intent survives either engine.
+   Colours are the existing theme variables only — a token never introduces a
+   colour literal, so dark mode needs no second palette.
+
+   The token names on the right of each group are exactly what the vendored
+   grammar can emit: 26 names, counting both the Rust grammar's own type and the
+   alias Prism prints next to it (`#[hook]` is `token attribute attr-name`).
+   Every one of the 26 has a rule or is named as deliberately unstyled below, so
+   a grammar bump that adds a name is a test failure rather than an invisible
+   token. */
+.page-content pre .c,
+.page-content pre .token.comment {
   color: var(--hint);
 }
-.page-content pre .p {
+.page-content pre .p,
+.page-content pre .token.punctuation,
+.page-content pre .token.fragment-specifier {
   color: var(--accent);
 }
-.page-content pre .s {
+.page-content pre .s,
+.page-content pre .token.string,
+.page-content pre .token.char {
   color: var(--success);
 }
-.page-content pre .k {
+.page-content pre .k,
+.page-content pre .token.keyword,
+.page-content pre .token.boolean {
   color: var(--accent);
 }
+/* Definitions read as names, not as syntax: the grammar separates a
+   `type-definition` from a `class-name` only in the class list, not the text. */
+.page-content pre .token.function,
+.page-content pre .token.function-definition,
+.page-content pre .token.class-name,
+.page-content pre .token.type-definition {
+  color: var(--primary);
+}
+/* Attributes (`#[hook]`), macros and literals: the parts a reader scans for
+   when comparing two snippets. */
+.page-content pre .token.attribute,
+.page-content pre .token.attr-name,
+.page-content pre .token.macro,
+.page-content pre .token.property,
+.page-content pre .token.number {
+  color: var(--warning);
+}
+/* Structure and identifiers. */
+.page-content pre .token.namespace,
+.page-content pre .token.module-declaration,
+.page-content pre .token.operator,
+.page-content pre .token.lifetime-annotation,
+.page-content pre .token.symbol,
+.page-content pre .token.closure-params,
+.page-content pre .token.closure-punctuation,
+.page-content pre .token.variable,
+.page-content pre .token.constant {
+  color: var(--accent-alt);
+}
+/* Deliberately unstyled (`rest` is grammar bookkeeping, not a visible token):
+   it inherits the block's text colour, so an unlisted token is never
+   invisible. */
 
 .table-wrap {
   width: 100%;

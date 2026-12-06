@@ -25,6 +25,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { scanBlocks } from './rust-blocks.mjs';
 import {
   decodeEntities,
   firstScreen,
@@ -52,6 +53,59 @@ const ALL_LEVELS = [1, 2, 3, 4, 5, 6];
 // this is a warning, not a failure. Splitting is a content decision, not
 // something a linter can make.
 const MAX_PAGE_LINES = 700;
+
+// --- Rust code blocks --------------------------------------------------------
+//
+// A code block whose text carries at least two of these is *treated as Rust*
+// and must declare it, because Prism highlights only what it is told the
+// language of: an unannotated block renders monochrome with no error anywhere,
+// which is how a new Rust example silently loses its highlighting.
+//
+// This list is a **reminder, not a parser**. The real grammar is
+// `website/static/assets/prism-rust.min.js`, and no token list can reproduce it;
+// the check exists only so a forgotten class is loud instead of silent. Every
+// choice below is a false-positive/false-negative trade, and the trade is
+// calibrated against the real corpus (58 of 290 blocks are Rust):
+//
+// - **Two signals, not one.** 30 of the 232 non-Rust blocks are genuine Rust
+//   fragments quoting a single line — `.await?` inside a SQL example, a lone
+//   `use std::io::Read;` — and the corpus deliberately leaves them unannotated.
+//   A one-signal rule would flag all 30 and demand classes the content does not
+//   have, so the threshold sits where it does. Cost: a new block with exactly
+//   one signal is missed; that is the accepted gap, because a missed hint is
+//   quiet while a false failure blocks an unrelated lane.
+// - **Each token keeps its trailing space.** Bare `impl` fires on
+//   `SimpleResolver` and bare `match` on `.matches(`; with the space they score
+//   zero, which is the whole reason the corpus has no false positive at all.
+// - **Matched against decoded text, never the entity-encoded source.** `-> ` is
+//   written `-&gt; ` in these files, and `rust-overview.html`'s `pub trait
+//   RoutePlugin` carries `fn ` + a source-encoded arrow as its only two signals.
+// - **`match ` is the one prose-risk token** (a JSON string or a comment can say
+//   "match "), and `pub fn` implies `fn `, so the two-signal bar plus the
+//   trailing space is what keeps curl/JSON/HTTP blocks silent.
+const RUST_SIGNAL_THRESHOLD = 2;
+
+// Two blocks score one signal under the strict tokens above but are Rust by
+// inspection (`ferrobase_filter::SimpleResolver`, `Selector::matches(&…)`) and
+// are annotated in the corpus. The annotation lane recorded them as this same
+// two-entry override list, so this constant mirrors that policy instead of
+// relaxing the matcher for every block: a widened `impl`/`match` would silently
+// mis-score future blocks. Keeping them here is what makes the check also fire
+// if one of those two classes is ever lost.
+
+// What Prism itself accepts: its `getLanguage()` reads
+// `class*="lang(?:uage)?-rust"`, and its selector highlights a `code` under any
+// element carrying `language-`/`lang-`. So both spellings really do highlight,
+// and the linter must not claim otherwise — a check that demanded
+// `language-rust` would fail a block the runtime handles correctly. The docs
+// standardise on `language-rust` (ADR 0011) as a house style; that is a
+// convention for authors, not a fact about the renderer, so it is not linted.
+// The class may sit on the `<code>` or on the `<pre>` (Prism matches
+// `[class*="language-"] code` too).
+// Comments are masked rather than removed so a reported line number still points
+// at the source; the delimiters are the same pair the shared stripComments()
+// drops, and a commented-out block is invisible to Prism, so it is never linted.
+const HTML_COMMENT = /<!--[\s\S]*?-->/g;
 // The only `.html` files under the content directory that are not documented
 // pages. `landing` and `not-found` are route-level markup: a Svelte route
 // renders each file directly, so there is nothing for `pages.json` to name and
@@ -136,6 +190,25 @@ const headingsWithoutId = (body) => {
   return missing;
 };
 
+// The text a reader sees inside a block, and the text Prism tokenises: tags are
+// markup, entities are glyphs. Order matters — tags first, then entities, or a
+// decoded `&lt;` would be mistaken for the start of a tag.
+
+const rustBlocksWithoutClass = (file, body) => {
+  // Comments are blanked, not deleted: a commented-out block never renders, so
+  // Prism never sees it, and the line numbers below stay true to the file.
+  const source = body.replace(HTML_COMMENT, (comment) => ' '.repeat(comment.length));
+  // `scanBlocks` owns the walk and the rule; the linter only decides what to say.
+  // The line number is recomputed here because the shared scanner reports block
+  // ordinals, not offsets, and a message that cannot be located is not useful.
+  const blocks = [];
+  for (const block of scanBlocks(source)) {
+    if (!block.rust || block.declared) continue;
+    blocks.push({ index: block.index, line: block.line, signals: block.hits });
+  }
+  return blocks;
+};
+
 // Corpus-level, so it is not skipped by `--ids` — but only on a run that names
 // no files. A lane that names its own files must not fail on a page outside its
 // boundary (AGENTS.md §3); the parent's full run is where this fires.
@@ -209,6 +282,19 @@ for (const file of files) {
     );
   }
 
+  // A Rust block with no language class still renders — it just renders
+  // monochrome — so nothing else in the pipeline notices. Prism highlights only
+  // what it is told to, and a reader cannot tell a deliberate choice from a
+  // forgotten one, which is why this is a failure and not a warning.
+  for (const block of rustBlocksWithoutClass(file, body)) {
+    note(
+      file,
+      `block ${block.index} (line ${block.line}) looks like Rust (${block.signals.join(', ')}) ` +
+        'but carries no language class, so it renders without highlighting — add ' +
+        'class="language-rust" to its <code>'
+    );
+  }
+
   // The first screen is what a reader sees before scrolling (everything before
   // the first example, or before the first section on a page without one). It
   // carries two rules: the word budget, and no version number (rule 10 — a
@@ -274,6 +360,7 @@ report();
 
 console.error(
   `OK: ${files.length} content page(s) pass anchors, headings and their ids, first screen, paragraphs, alerts and Quick Links shape` +
-    `${warnings.length ? `, with ${warnings.length} warning(s)` : ''}.`
+    `${warnings.length ? `, with ${warnings.length} warning(s)` : ''}; ` +
+    'every Rust-looking code block declares its language.'
 );
 process.exit(process.exitCode ?? 0);

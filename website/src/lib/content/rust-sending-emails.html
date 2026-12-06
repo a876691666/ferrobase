@@ -15,7 +15,7 @@ tests through an in-memory transport.</p>
 <p><code>App::send_mail</code> is the single production send path. It fires the
 typed <code>on_mailer_send</code> hook once, before the transport sees the
 message.</p>
-<pre><code>use ferrobase_core::Result;
+<pre><code class="language-rust">use ferrobase_core::Result;
 use ferrobase_jobs::mailer::Message;
 
 async fn send_export_mail(app: &amp;ferrobase_core::App) -&gt; Result&lt;()&gt; {
@@ -56,7 +56,7 @@ guard.</p>
 <h2 id="trait">The trait</h2>
 <p>Every transport implements <code>Mailer</code>, and the trait is object safe,
 so <code>Arc&lt;dyn Mailer&gt;</code> is the currency.</p>
-<pre><code>#[async_trait::async_trait]
+<pre><code class="language-rust">#[async_trait::async_trait]
 pub trait Mailer: Send + Sync + std::fmt::Debug {
     async fn send(&amp;self, message: &amp;Message) -&gt; ferrobase_jobs::Result&lt;()&gt;;
     fn name(&amp;self) -&gt; &amp;'static str {
@@ -88,7 +88,7 @@ always sends <code>QUIT</code>.</p>
 <p>A directly constructed <code>SmtpMailer</code> with <code>enabled: false</code>
 refuses to send with
 <code>SMTP is not enabled in the application settings</code>.</p>
-<pre><code>use ferrobase_jobs::mailer::{Mailer, SmtpConfig, SmtpMailer};
+<pre><code class="language-rust">use ferrobase_jobs::mailer::{Mailer, SmtpConfig, SmtpMailer};
 
 let mailer = SmtpMailer::new(
     SmtpConfig::new(&quot;smtp.example.com&quot;, 587)

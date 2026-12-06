@@ -1,7 +1,43 @@
 /* Ferrobase docs: client-side search over the generated page index
-   (window.FERROBASE_DOCS in search-index.js) plus landing-page tabs. */
+   (window.FERROBASE_DOCS in search-index.js), landing-page tabs, and Rust
+   syntax highlighting for blocks the content files explicitly mark. */
 (function () {
   "use strict";
+
+  // --- Rust syntax highlighting (ADR 0011) ---------------------------------
+  //
+  // The engine is vendored next to this file as prism-core.min.js +
+  // prism-rust.min.js. Prism has no auto-detection in this setup on purpose:
+  // only a `<code class="language-rust">` is highlighted, and Prism's own
+  // selector (`code[class*="language-"]`) means every other block — curl, JSON,
+  // HTTP — keeps the exact DOM the build produced. A language Prism has no
+  // grammar for is left encoded-but-untokenised, which is still the original
+  // text once inserted.
+  //
+  // Runs synchronously in the same parse turn as the rest of this file: the
+  // `data-manual` attribute on the core script disables Prism's DOMContentLoaded
+  // handler, so this is the only place highlighting is triggered.
+  //
+  // Degradation: a missing or blocked Prism (CSP, old browser, the script tag
+  // removed) leaves `window.Prism` undefined. Nothing below runs, the blocks
+  // stay plain monochrome HTML, and every other behaviour in this file is
+  // untouched. That is the whole fallback — no shim, no error surface, because
+  // highlighting is decoration and must never break the page.
+  (function highlightRust() {
+    if (typeof window.Prism === "undefined" || !window.Prism) return;
+    if (typeof window.Prism.highlightAllUnder !== "function") return;
+    try {
+      window.Prism.highlightAllUnder(document);
+    } catch (error) {
+      // A single malformed block must not take the rest of the page with it:
+      // Prism throws on a grammar mismatch mid-insert. Failing quiet keeps the
+      // search box, drawers and outline working on a page whose code sample is
+      // unusual.
+      if (window.console && window.console.warn) {
+        window.console.warn("highlight: skipped Rust code blocks", error);
+      }
+    }
+  })();
 
   var base = document.body.getAttribute("data-base") || "";
   var docs = window.FERROBASE_DOCS || [];

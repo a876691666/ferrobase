@@ -4,7 +4,7 @@
 compile to a <code>RouteEntry</code>, and one <code>Selector</code> and one installer put
 them on the same table as the built-in routes.</p>
 
-<pre><code>use std::sync::Arc;
+<pre><code class="language-rust">use std::sync::Arc;
 
 use ferrobase_api::hook_registry::Selector;
 use ferrobase_api::route_decl::install_routes;
@@ -35,7 +35,7 @@ produce that one entry type, so one selector and one installer serve both.</p>
 are one positional pair — <code>GET, "/health"</code>, not
 <code>GET, path = "/health"</code>. The function stays an ordinary async function; the
 macro adds a hidden factory named after it in SHOUTY_SNAKE plus <code>_ROUTE</code>.</p>
-<pre><code>use ferrobase_api::route_decl::RouteEntry;
+<pre><code class="language-rust">use ferrobase_api::route_decl::RouteEntry;
 
 // module, then the HTTP method and its path as one positional pair.
 #[ferrobase_hook_derive::route(module = "ops", GET, "/health")]
@@ -85,7 +85,7 @@ injects no dependencies.</p>
 PocketBase handler reaches it through <code>e.App</code>. The annotated <code>impl</code>
 is emitted with the route attributes stripped, plus a generated
 <code>BillingRoutes::routes() -&gt; Vec&lt;RouteEntry&gt;</code>.</p>
-<pre><code>use ferrobase_api::server::{Response, RouteContext};
+<pre><code class="language-rust">use ferrobase_api::server::{Response, RouteContext};
 use ferrobase_api::ApiError;
 
 #[derive(serde::Deserialize)]
@@ -156,7 +156,7 @@ assert_eq!(entries[2].path, "/api/billing/{id}");</code></pre>
 literal segment. Other routers' syntax is <strong>not</strong> accepted: <code>:id</code>
 and a bare <code>*rest</code> are rejected when the table is validated, with
 <code>BuildError::InvalidPath</code>.</p>
-<pre><code>#[get("/charges/{id}")]        // one segment, read with `#[param("id")]` or ctx.param("id")
+<pre><code class="language-rust">#[get("/charges/{id}")]        // one segment, read with `#[param("id")]` or ctx.param("id")
 #[get("/files/{*path}")]       // catch-all: the rest of the URL, last segment only
 
 // `:id` and a bare `*rest` do not parse:
@@ -179,7 +179,7 @@ from: <code>#[body]</code> (the whole JSON body, needs <code>Deserialize</code>)
 <code>#[query("page")]</code> (a query field, then <code>FromStr</code>).</p>
 <p>The macro strips the attribute and generates a wrapper that pulls the value out of the
 <code>RouteContext</code>, so the method body only ever sees parsed values.</p>
-<pre><code>// On `#[route]`, unpack the context yourself: no parameter attributes here.
+<pre><code class="language-rust">// On `#[route]`, unpack the context yourself: no parameter attributes here.
 #[ferrobase_hook_derive::route(module = "ops", POST, "/health/echo")]
 async fn echo(mut ctx: RouteContext) -&gt; Result&lt;Response, ApiError&gt; {
     let body: serde_json::Value = ctx.json().await?;
@@ -212,7 +212,7 @@ async fn echo(mut ctx: RouteContext) -&gt; Result&lt;Response, ApiError&gt; {
 with one call. <code>install_routes</code> installs every entry the selector accepts, in
 the order given, and <strong>never returns an error</strong>; filtering happens before
 conflict detection.</p>
-<pre><code>pub struct RouteEntry {
+<pre><code class="language-rust">pub struct RouteEntry {
     pub module: &amp;'static str,   // "billing" or "billing::refunds"
     pub method: String,         // upper-case, e.g. "GET" — diagnostics
     pub path: String,           // controller prefix already joined
@@ -231,7 +231,7 @@ pub struct RegisteredRoute {
     pub path: String,
     pub handler: &amp;'static str,
 }</code></pre>
-<pre><code>use std::sync::Arc;
+<pre><code class="language-rust">use std::sync::Arc;
 
 use ferrobase_api::hook_registry::Selector;
 use ferrobase_api::route_decl::{install_routes, RouteEntry};
@@ -269,7 +269,7 @@ does not mean "no conflicts". Unlike <code>InstallReport</code>, the route repor
 <code>InstallCtx</code> keeps the two reports separate because they land on different
 targets, and the builder holds its own <code>App</code> while the context borrows a
 different <code>&amp;mut App</code>.</p>
-<pre><code>use ferrobase_api::hook_registry::{InstallCtx, Selector};
+<pre><code class="language-rust">use ferrobase_api::hook_registry::{InstallCtx, Selector};
 
 // `builder` was built from its own `App`; the context borrows a second one.
 let mut ctx = InstallCtx::new(&amp;mut app);
@@ -295,7 +295,7 @@ function</strong> taking exactly one <code>RouteEvent</code>.</p>
 <p>The macro rejects a non-<code>async</code> function, a method receiver
 (<code>must be applied to a free function, not a method</code>) and any other parameter
 count.</p>
-<pre><code>use ferrobase_api::hook_registry::Selector;
+<pre><code class="language-rust">use ferrobase_api::hook_registry::Selector;
 use ferrobase_api::middleware_decl::install_middlewares;
 
 #[ferrobase_hook_derive::middleware(module = "ops")]
@@ -341,7 +341,7 @@ as the right level.</p>
 <strong>bind → OnServe → freeze → accept → graceful shutdown → terminate</strong>. The
 listener is bound first, so hooks can read the real address (including an ephemeral
 <code>:0</code> port) and a bind failure never runs user hook code.</p>
-<pre><code>use ferrobase_api::server::{ServeEvent, ServerBuilder};
+<pre><code class="language-rust">use ferrobase_api::server::{ServeEvent, ServerBuilder};
 
 let mut builder = ServerBuilder::new(Arc::new(app));
 
@@ -396,7 +396,7 @@ builder.serve().await.expect("server lifecycle");</code></pre>
 (none/optional/guest/record/superuser), with
 <code>RouteContext::{auth, is_superuser, require_auth, require_superuser}</code> and
 PocketBase-matching 401/403 envelopes.</p>
-<pre><code>use ferrobase_api::server::{Response, RouteAuth, RouteContext, RouteSpec};
+<pre><code class="language-rust">use ferrobase_api::server::{Response, RouteAuth, RouteContext, RouteSpec};
 
 async fn ping() -&gt; &amp;'static str {
     "pong"
@@ -448,7 +448,7 @@ the lowest priority.</p>
 <code>ferrobase_api::server::RoutePlugin</code> for routes and <code>OnServe</code>.
 <code>RoutePlugin</code> requires <code>Send + Sync + 'static</code> and has three
 methods.</p>
-<pre><code>use ferrobase_api::server::{RoutePlugin, RouteSpec, ServeEvent};
+<pre><code class="language-rust">use ferrobase_api::server::{RoutePlugin, RouteSpec, ServeEvent};
 
 struct PingPlugin;
 
@@ -499,7 +499,7 @@ adopted: a route-contributing plugin depends on <code>ferrobase-api</code> and t
 instead of leaving you with a route that silently never matches. The check is deliberately
 narrow: same method, same segment count, and exactly one position where one side is static
 and the other is a parameter.</p>
-<pre><code>use ferrobase_api::route_decl::{install_routes, RouteConflict};
+<pre><code class="language-rust">use ferrobase_api::route_decl::{install_routes, RouteConflict};
 
 struct Reports;
 

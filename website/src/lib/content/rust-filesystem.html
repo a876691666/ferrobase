@@ -9,7 +9,7 @@
 
 <h2 id="storage">Getting a storage handle</h2>
 <p><code>app.storage()</code> returns <code>Arc&lt;Storage&gt;</code> for the current settings snapshot. In an async handler, use the <code>spawn_blocking</code> facade instead.</p>
-<pre><code>let storage = app.storage()?;              // Arc&lt;Storage&gt;, cheap to clone
+<pre><code class="language-rust">let storage = app.storage()?;              // Arc&lt;Storage&gt;, cheap to clone
 
 // In an async handler use the spawn_blocking facade instead.
 let async_storage = app.async_storage()?;
@@ -31,7 +31,7 @@ let standalone = ferrobase_files::Storage::local(&quot;/srv/ferrobase/pb_data&qu
 
 <h2 id="save">Save</h2>
 <p><code>Upload::new(bytes, original_name)</code> takes the bytes first. Pass the allowed types in <code>SaveOptions</code>:</p>
-<pre><code>use ferrobase_files::{SaveOptions, Upload};
+<pre><code class="language-rust">use ferrobase_files::{SaveOptions, Upload};
 
 let stored = storage.save(
     &quot;posts_collection&quot;,
@@ -53,7 +53,7 @@ println!(&quot;{} -&gt; {}&quot;, stored.original_name, stored.name);
 <p>Local writes go to a temporary file inside the destination directory and are renamed into place, so a reader never observes a partial object; set <code>LocalOptions::fsync</code> in <code>Storage::local_with_options</code> to add crash durability at the cost of upload latency.</p>
 
 <h2 id="read">Read and stream</h2>
-<pre><code>use std::io::Read;
+<pre><code class="language-rust">use std::io::Read;
 
 let data = storage.read(&quot;posts_collection&quot;, &quot;rec1&quot;, &amp;stored.name)?;
 println!(&quot;{} bytes of {}&quot;, data.size, data.content_type);
@@ -73,7 +73,7 @@ let read = reader.body.read(&amp;mut head)?;</code></pre>
 <p>The reader has no explicit close: dropping the body releases the handle, which is why a plugin should not keep one after the response is sent. <code>Storage::is_remote()</code> reports whether the handle is backed by S3, so code that would otherwise issue an extra metadata call can branch once.</p>
 
 <h2 id="delete">Delete and clean up</h2>
-<pre><code>// Deletes the file, its .attrs sidecar and every generated thumbnail.
+<pre><code class="language-rust">// Deletes the file, its .attrs sidecar and every generated thumbnail.
 storage.delete(&quot;posts_collection&quot;, &quot;rec1&quot;, &amp;stored.name)?;
 
 // Whole record or collection directory; returns the deleted keys.
@@ -94,7 +94,7 @@ let was_removed = storage.delete_empty_record_dir(&quot;posts_collection&quot;, 
 
 <h2 id="thumbs">Thumbnails</h2>
 <p><code>ThumbSize::parse</code> reads the size string and <code>ensure_thumb</code> generates on first use:</p>
-<pre><code>use ferrobase_files::{ThumbOptions, ThumbSize};
+<pre><code class="language-rust">use ferrobase_files::{ThumbOptions, ThumbSize};
 
 let size = ThumbSize::parse(&quot;300x200f&quot;)?;
 if let Some(thumb) = storage.ensure_thumb(
@@ -125,7 +125,7 @@ if let Some(thumb) = storage.ensure_thumb(
 <p>The bucket must already exist — Ferrobase never creates it — and enabling S3 does not copy existing local files. Deleting a record or collection lists the prefix and removes originals, sidecars and thumbnails together; S3 <code>DELETE</code> is idempotent, so a missing object is not an error there.</p>
 <h3 id="protected">Protected files</h3>
 <p>Protected files are an API policy, not a storage feature. <code>ferrobase-files</code> defines the <code>FileTokenSigner</code>/<code>FileTokenVerifier</code> boundary and the files API plugs in the auth crate's JWT implementation. A plugin that mints its own token can call the same signer:</p>
-<pre><code>use std::time::Duration;
+<pre><code class="language-rust">use std::time::Duration;
 
 let token = ferrobase_auth::file_token::sign_file_token(
     &quot;rec1&quot;,
@@ -139,7 +139,7 @@ let token = ferrobase_auth::file_token::sign_file_token(
 <h2 id="object-store">Custom object stores</h2>
 <p>The backend boundary is the <code>ObjectStore</code> trait: <code>exists</code>, <code>attributes</code>, <code>read</code>, <code>open</code>, <code>open_range</code>, <code>write</code>, <code>delete</code>, <code>delete_prefix</code>, <code>list</code> and <code>copy</code>, with default <code>is_remote</code> and <code>is_empty_dir</code> helpers.</p>
 <p>Implementations must reject unsafe keys, return <code>NotFound</code> for missing objects and stream from <code>open</code> when the backend can. Wrap one with <code>Storage::with_object_store(Arc::new(store))</code>.</p>
-<pre><code>use std::sync::Arc;
+<pre><code class="language-rust">use std::sync::Arc;
 use ferrobase_files::{ObjectStore, Storage};
 
 let storage = Storage::with_object_store(Arc::new(my_store));</code></pre>
@@ -147,7 +147,7 @@ let storage = Storage::with_object_store(Arc::new(my_store));</code></pre>
 
 <h2 id="async">Async handlers</h2>
 <p>Storage methods are blocking, which is fine for S3 because the backend starts its own runtime, but it still blocks the caller. Inside an axum handler use <code>app.async_storage()</code>: every call moves to <code>tokio::task::spawn_blocking</code>, so a slow upload or a bucket timeout never occupies a runtime worker.</p>
-<pre><code>let storage = app.async_storage()?;
+<pre><code class="language-rust">let storage = app.async_storage()?;
 
 let stored = storage
     .save(

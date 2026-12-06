@@ -2,7 +2,7 @@
 <p class="lede">Ferrobase extensions are Rust crates compiled into the binary: a
 <code>Plugin</code> receives the typed <code>App</code> and runs in-process, with
 no interpreter in between.</p>
-<pre><code>use ferrobase_core::{App, Config, Plugin, Result};
+<pre><code class="language-rust">use ferrobase_core::{App, Config, Plugin, Result};
 
 struct Greet;
 
@@ -43,7 +43,7 @@ async fn main() -&gt; Result&lt;()&gt; {
 <code>name</code> and an optional <code>register</code> step. Both methods are
 synchronous, and the trait requires <code>Send + Sync</code> because the
 registration is kept for the process lifetime.</p>
-<pre><code>use ferrobase_api::hook_registry::AppInstallExt;
+<pre><code class="language-rust">use ferrobase_api::hook_registry::AppInstallExt;
 use ferrobase_core::events::RecordEvent;
 use ferrobase_core::hook_ctx::{Ctx, Hook};
 use ferrobase_core::{App, Plugin, Result};
@@ -130,7 +130,7 @@ process instead.</p>
 <code>OnServe</code> hook come from the API-level
 <code>ferrobase_api::server::RoutePlugin</code> trait, installed with
 <code>ServerBuilder::route_plugin</code>:</p>
-<pre><code>pub trait RoutePlugin: Send + Sync + 'static {
+<pre><code class="language-rust">pub trait RoutePlugin: Send + Sync + 'static {
     fn name(&amp;self) -&gt; &amp;str;
     fn routes(&amp;self) -&gt; Vec&lt;RouteSpec&gt; { Vec::new() }
     fn on_serve(&amp;self, event: &amp;mut ServeEvent&lt;'_&gt;) -&gt; Result&lt;(), ApiError&gt; { Ok(()) }

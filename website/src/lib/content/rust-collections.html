@@ -12,7 +12,7 @@ dashboard.</p>
       field ids stay stable.</li>
 </ul>
 <h2 id="read">Read the schema</h2>
-<pre><code>let collections = app.collections();
+<pre><code class="language-rust">let collections = app.collections();
 
 for collection in collections.iter() {
     tracing::info!(
@@ -39,7 +39,7 @@ re-derives dependent views (failures there are logged, not fatal). It does not
 assign ids or timestamps and does not run schema validation, so call
 <code>prepare_for_save()</code> and <code>validate()</code> first, exactly as the
 HTTP collections API does.</p>
-<pre><code>use ferrobase_core::{App, Result};
+<pre><code class="language-rust">use ferrobase_core::{App, Result};
 use ferrobase_schema::{Collection, Field};
 
 async fn ensure_widgets(app: &amp;App) -&gt; Result&lt;()&gt; {
@@ -58,7 +58,7 @@ async fn ensure_widgets(app: &amp;App) -&gt; Result&lt;()&gt; {
 <p>For an update, pass the previously persisted value as <code>old</code> so the
 save can rename or drop columns and re-derive views, and validate against it
 instead:</p>
-<pre><code>let old = app.collection(&quot;widgets&quot;).expect(&quot;widgets exists&quot;);
+<pre><code class="language-rust">let old = app.collection(&quot;widgets&quot;).expect(&quot;widgets exists&quot;);
 let mut updated = old.as_ref().clone();
 updated.list_rule = Some(&quot;owner = @request.auth.id&quot;.into());
 updated.prepare_for_save();

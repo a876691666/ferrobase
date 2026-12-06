@@ -14,7 +14,7 @@ not cover: reporting reads, bulk updates, pragmas, raw statements.</p>
 <h2 id="read">Read</h2>
 <p>Hand <code>with_conn</code> a closure; it runs on a pooled connection under the
 query deadline.</p>
-<pre><code>let names: Vec&lt;String&gt; = app
+<pre><code class="language-rust">let names: Vec&lt;String&gt; = app
     .db()
     .with_conn(|conn| {
         let mut stmt = conn.prepare(&quot;SELECT name FROM _collections ORDER BY name&quot;)?;
@@ -56,7 +56,7 @@ shutdown instead of panicking.</p>
 diagnostics and tests.</p>
 
 <h2 id="write">Write</h2>
-<pre><code>let changed = app
+<pre><code class="language-rust">let changed = app
     .db()
     .with_write(|conn| {
         conn.execute(
@@ -81,7 +81,7 @@ write, and fires the matching after-success/error slot.</p>
 to <code>on_model_after_*_error</code> with <code>error.to_string()</code>.</p>
 
 <h2 id="transactions">Transactions</h2>
-<pre><code>app.db()
+<pre><code class="language-rust">app.db()
     .transaction(|tx| {
         tx.execute(&quot;UPDATE posts SET title = ?1 WHERE id = ?2&quot;, (&quot;Hi&quot;, &quot;rec1&quot;))?;
         tx.execute(&quot;UPDATE posts SET updated = ?1 WHERE id = ?2&quot;, (&quot;2026-01-01 00:00:00.000Z&quot;, &quot;rec1&quot;))?;
@@ -102,7 +102,7 @@ transaction.</p>
 calls.</p>
 
 <h2 id="scope">Transaction scope</h2>
-<pre><code>let scope = app.db().begin_transaction_scope().await?;
+<pre><code class="language-rust">let scope = app.db().begin_transaction_scope().await?;
 
 let result = scope
     .run(async {
@@ -138,7 +138,7 @@ record layer does internally.</p>
 <code>ferrobase-filter</code> (the opaque <code>Expr</code> type is re-exported by
 <code>ferrobase_plugin_api</code>, but <code>parse</code> and the resolvers live in
 the filter crate):</p>
-<pre><code>use ferrobase_filter::SimpleResolver;
+<pre><code class="language-rust">use ferrobase_filter::SimpleResolver;
 
 let expr = ferrobase_filter::parse(&quot;title = &#x27;hello&#x27; &amp;&amp; views &gt; 3&quot;).unwrap();
 let mut resolver = SimpleResolver::new().with_column(&quot;title&quot;, &quot;\&quot;title\&quot;&quot;);
