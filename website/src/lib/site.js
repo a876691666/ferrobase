@@ -68,7 +68,10 @@ export const rustItems = [
 // out of `#crud` so one drawer is one endpoint). A parent and its child must
 // not both be listed.
 export const drawerSections = {
-  'api-records': ['list', 'view', 'create', 'update', 'delete', 'files', 'authentication'],
+  // `authentication` stays open on purpose: its h3s are facets of one
+  // explanation (header, rule semantics, request context), not items a reader
+  // picks between — the exact case ADR 0010 D3 calls out as wrong to fold.
+  'api-records': ['list', 'view', 'create', 'update', 'delete', 'files'],
   'api-collections': [
     'list',
     'view',

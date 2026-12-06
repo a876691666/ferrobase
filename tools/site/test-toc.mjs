@@ -980,11 +980,9 @@ test('the method badge on the real pages is the one their examples show', () => 
   assert.deepEqual(records.update, ['PATCH']);
   assert.deepEqual(records.delete, ['DELETE']);
   assert.deepEqual(records.files, [], 'a group of upload variants has no single method');
-  assert.deepEqual(
-    records.authentication,
-    [],
-    'methods shown under its child h3s are not the section own method'
-  );
+  // `#authentication` is not a drawer at all (ADR 0010 D3: one explanation with
+  // facets, not a set of items), so there is no badge to assert on it.
+  assert.equal(records.authentication, undefined, 'a coherent explanation stays open');
   assert.deepEqual(drawers('rust-event-hooks').declaring, [], 'no method on a hooks page');
 });
 
